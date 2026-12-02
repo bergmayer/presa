@@ -22,6 +22,7 @@ pub struct Row {
     pub download_action: Option<&'static str>,
     pub download_id: Option<String>,
     pub download_status: Option<String>,
+    pub album_track_subtitle: Option<String>,
     pub year: Option<u16>,
     pub key: String,
     pub title: String,
@@ -44,16 +45,19 @@ pub struct Column {
     pub revision: u64,
     pub title: String,
     pub rows: Arc<Vec<Row>>,
-    pub alphabet_ascending: Option<bool>,
+    pub alphabet: Vec<char>,
     pub has_view_options: bool,
     pub named_heading: bool,
     pub header_controls: Vec<super::catalog::Control>,
     pub selected: usize,
     pub selected_set: BTreeSet<usize>,
-    pub tracks: Arc<[crate::library::models::Track]>,
+    pub tracks: Arc<Vec<crate::library::models::Track>>,
     pub artwork_visible: bool,
     pub album_grid: bool,
+    pub grid_artwork_size: u8,
     pub album_info: bool,
+    pub album_favorite: Option<bool>,
+    pub downloaded: bool,
     pub bio_search: Option<crate::services::web_search::Provider>,
     pub similar_artists: Vec<crate::library::models::Artist>,
     pub artist_header: Option<(String, String, String)>,
@@ -109,11 +113,23 @@ pub const GRID_COVER_SIZE: f32 = 72.;
 pub const GRID_ROW_HEIGHT: f32 = 138.;
 
 impl Column {
+    pub fn grid_cover_size(&self) -> f32 {
+        GRID_COVER_SIZE + 16. * f32::from(self.grid_artwork_size)
+    }
+
+    pub fn list_cover_size(&self) -> f32 {
+        crate::ui::layout::SMALL_ARTWORK + 16. * f32::from(self.grid_artwork_size)
+    }
+
     pub fn row_height(&self) -> f32 {
         if self.album_grid {
-            GRID_ROW_HEIGHT
+            if self.artwork_visible {
+                GRID_ROW_HEIGHT + self.grid_cover_size() - GRID_COVER_SIZE
+            } else {
+                66.
+            }
         } else if self.artwork_visible {
-            64.
+            self.list_cover_size() + 16.
         } else if !self.tracks.is_empty() {
             48.
         } else {
@@ -299,14 +315,17 @@ fn column(
         has_view_options: false,
         named_heading: false,
         header_controls: vec![],
-        alphabet_ascending: None,
+        alphabet: vec![],
         rows: Arc::new(rows),
         selected,
         selected_set,
-        tracks: Arc::from([]),
+        tracks: Arc::default(),
         artwork_visible: false,
         album_grid: false,
+        grid_artwork_size: 0,
         album_info: false,
+        album_favorite: None,
+        downloaded: false,
         album_page: None,
         bio_search: None,
         similar_artists: Vec::new(),
@@ -335,6 +354,7 @@ pub fn queue(state: &AppState) -> Column {
             .map(|track| Row {
                 download_action: None,
                 download_id: None,
+                album_track_subtitle: None,
                 download_status: None,
                 year: None,
                 key: track.rating_key.clone(),
@@ -359,6 +379,21 @@ pub fn target_column(state: &AppState, index: usize) -> Option<Column> {
     } else {
         columns(state).into_iter().nth(index)
     }
+}
+pub(super) fn catalog_identity(state: &AppState, index: usize) -> Option<String> {
+    let columns = &state.browse_nav()?.columns;
+    columns.get(index)?;
+    let ancestry: Vec<_> = columns[..index]
+        .iter()
+        .map(|c| c.selected_item().map_or("", |i| i.key()))
+        .collect();
+    Some(format!(
+        "{}:{:?}:{:?}:{}",
+        state.library_generation,
+        state.view,
+        state.browse_category,
+        serde_json::to_string(&ancestry).expect("string path")
+    ))
 }
 pub fn columns(state: &AppState) -> Vec<Column> {
     let root = format!(
@@ -385,6 +420,7 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                                 .map(|i| Row {
                                     download_action: None,
                                     download_id: None,
+                                    album_track_subtitle: None,
                                     download_status: None,
                                     year: None,
                                     key: i.key.clone(),
@@ -401,6 +437,10 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                             c.selected_index,
                             c.selected_set.clone(),
                         );
+                        result.alphabet = crate::app::alphabet::sections(state, index)
+                            .into_iter()
+                            .map(|section| section.letter)
+                            .collect();
                         if let Some(source) = state.sources.active.folder() {
                             for (row, item) in c.items.iter().enumerate() {
                                 let dir = if item.is_track() {
@@ -438,7 +478,8 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                                         Default::default()
                                     }
                                 })
-                                .collect();
+                                .collect::<Vec<_>>()
+                                .into();
                         }
                         result
                     })
@@ -446,7 +487,6 @@ pub fn columns(state: &AppState) -> Vec<Column> {
             })
             .unwrap_or_default();
     }
-    let mut ancestry = Vec::new();
     state
         .browse_nav()
         .map(|nav| {
@@ -454,16 +494,12 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                 .iter()
                 .enumerate()
                 .map(|(index, c)| {
-                    let identity = format!(
-                        "{root}:{}",
-                        serde_json::to_string(&ancestry).expect("string path")
+                    let identity = catalog_identity(state, index).expect("existing column");
+                    let album = matches!(
+                        c.play_all_row,
+                        Some(crate::app::state::PlayAllRow::Album { .. })
                     );
-                    ancestry.push(
-                        c.items
-                            .get(c.selected_index)
-                            .map(|i| i.key().to_owned())
-                            .unwrap_or_default(),
-                    );
+                    let hide_artist = c.has_uniform_album_credit();
                     let mut result = column(
                         identity,
                         c.title.clone(),
@@ -476,6 +512,17 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                                 )
                                 .map(|(label, _)| label),
                                 download_id: i.pending_download().map(str::to_owned),
+                                album_track_subtitle: match i {
+                                    BrowseItem::Track {
+                                        artist_name,
+                                        duration_ms,
+                                        ..
+                                    } if album => Some(crate::app::presentation::track_subtitle(
+                                        artist_name.as_deref().filter(|_| !hide_artist),
+                                        *duration_ms,
+                                    )),
+                                    _ => None,
+                                },
                                 download_status: i.pending_download().and_then(|id| {
                                     crate::app::downloads::pending_status(state, id)
                                 }),
@@ -518,31 +565,10 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                             })
                             .collect();
                     }
-                    result.alphabet_ascending = match c.sort_mode {
-                        crate::app::state::ColumnSortMode::ByTitle => Some(c.sort_ascending),
-                        crate::app::state::ColumnSortMode::Default
-                            if !c
-                                .items
-                                .iter()
-                                .any(|i| matches!(i, BrowseItem::Track { .. })) =>
-                        {
-                            alphabet_order(
-                                c.items
-                                    .iter()
-                                    .filter(|item| {
-                                        matches!(
-                                            item,
-                                            BrowseItem::Artist { .. }
-                                                | BrowseItem::Album { .. }
-                                                | BrowseItem::Genre { .. }
-                                                | BrowseItem::Playlist { .. }
-                                        )
-                                    })
-                                    .map(|item| item.title()),
-                            )
-                        }
-                        _ => None,
-                    };
+                    result.alphabet = crate::app::alphabet::sections(state, index)
+                        .into_iter()
+                        .map(|section| section.letter)
+                        .collect();
                     result.named_heading = c.artist_header.is_some()
                         || matches!(
                             c.play_all_row,
@@ -562,13 +588,30 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                             crate::app::artwork_mosaic::key(item).map(|key| (row, key))
                         })
                         .collect();
-                    result.tracks = c.tracks.clone().into();
-                    result.album_grid = crate::app::view_options::album_grid(state, index);
-                    result.artwork_visible = c.artwork_visible || result.album_grid;
+                    result.tracks = c.tracks.clone();
+                    result.grid_artwork_size = crate::app::view_options::artwork_size(state, index);
+                    result.album_grid = crate::app::view_options::library_grid(state, index);
+                    result.artwork_visible = !c.has_album_details() && c.artwork_visible;
                     result.metadata = c.details.is_some();
                     if let Some(crate::app::state::PlayAllRow::Album { rating_key, .. }) =
                         &c.play_all_row
                     {
+                        if !state.downloads.is_offline()
+                            && !state.sources.nav_tasks.contains_key("metadata-write")
+                        {
+                            result.album_favorite =
+                                crate::app::sources::navidrome::commands::favorite_status(
+                                    state,
+                                    &crate::app::sources::navidrome::commands::FavoriteItem::Album(
+                                        rating_key.clone(),
+                                    ),
+                                );
+                        }
+                        result.downloaded = crate::app::downloads::album_download_complete(
+                            state,
+                            rating_key,
+                            c.compilation_tracks.as_deref().unwrap_or(&c.tracks),
+                        );
                         result.album_page = crate::app::details::album_page(state, c)
                             .map(|page| (rating_key.clone(), page));
                     }
@@ -587,8 +630,7 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                         && c.header_selection
                             == crate::app::state::ColumnHeaderSelection::AlbumDetails;
                     if let Some(row) = &c.play_all_row {
-                        result.header_controls =
-                            super::catalog::collection_controls(row, &c.ready_tracks());
+                        result.header_controls = super::catalog::collection_controls(row, c);
                     } else if state.sources.nav_collection
                         == Some(
                             crate::app::sources::navidrome::commands::CollectionKind::AudioMuse(
@@ -602,7 +644,7 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                             &crate::app::state::PlayAllRow::AllTracks {
                                 label: "Play Results".into(),
                             },
-                            &c.ready_tracks(),
+                            c,
                         );
                     }
                     result
@@ -620,35 +662,6 @@ pub fn columns(state: &AppState) -> Vec<Column> {
         })
         .unwrap_or_default()
 }
-/// Match the shared title order, excluding synthetic pinned actions at the call site.
-fn alphabet_order<'a>(titles: impl Iterator<Item = &'a str>) -> Option<bool> {
-    let mut ascending = true;
-    let mut descending = true;
-    let mut previous = None;
-    let mut count = 0;
-    for title in titles {
-        let key = crate::app::handlers::helpers::sort_key(title);
-        if let Some(previous) = previous {
-            ascending &= previous <= key;
-            descending &= previous >= key;
-        }
-        previous = Some(key);
-        count += 1;
-        if !ascending && !descending {
-            return None;
-        }
-    }
-    if count < 2 {
-        None
-    } else if ascending {
-        Some(true)
-    } else if descending {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 pub fn valid(state: &AppState, target: &Target) -> bool {
     target.generation == state.library_generation
         && target_column(state, target.column)
@@ -714,6 +727,61 @@ mod tests {
     }
 
     #[test]
+    fn album_track_subtitles_follow_full_album_credits() {
+        use crate::app::state::{BrowseColumn, PlayAllRow};
+        use crate::library::models::Track;
+        let mut state = AppState::new();
+        state.view = View::Browse;
+        for (second, expected) in [("A", ["1:00", "1:00"]), ("B", ["A · 1:00", "B · 1:00"])] {
+            let tracks = ["A", second]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| Track {
+                    rating_key: index.to_string(),
+                    original_title: Some(name.into()),
+                    duration: Some(60_000),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            let mut column =
+                BrowseColumn::new_with_tracks("Album", state.track_items(&tracks), tracks);
+            column.play_all_row = Some(PlayAllRow::Album {
+                rating_key: "album".into(),
+                title: "Album".into(),
+            });
+            state.artist_nav.columns = vec![column];
+            let projected = columns(&state);
+            let labels: Vec<_> = projected[0]
+                .rows
+                .iter()
+                .filter_map(|row| row.album_track_subtitle.as_deref())
+                .collect();
+            assert_eq!(labels, expected);
+        }
+    }
+
+    #[test]
+    fn long_folder_columns_offer_alphabet_jumps() {
+        let mut state = fixture();
+        assert!(columns(&state)[0].alphabet.is_empty());
+        let folder = &mut state.folder_state.as_mut().unwrap().columns[0];
+        folder.alphabet.take();
+        folder.items = (0..127)
+            .map(|index| FolderItem::folder(format!("b/{index}"), format!("B {index}")))
+            .collect();
+        folder
+            .items
+            .push(FolderItem::folder("z".into(), "東京".into()));
+
+        let projected = columns(&state);
+        assert!(!projected[0].alphabet.is_empty());
+        assert_eq!(
+            crate::app::alphabet::letter_position(&state, 0, '文', false),
+            Some(127)
+        );
+    }
+
+    #[test]
     fn headings_omit_terminal_counts_but_preserve_named_content() {
         let mut col = column(
             "fixture".into(),
@@ -755,6 +823,7 @@ mod tests {
                 vec![Row {
                     download_action: None,
                     download_id: None,
+                    album_track_subtitle: None,
                     download_status: None,
                     year: None,
                     key: "item".into(),
@@ -836,6 +905,7 @@ mod tests {
             FolderItem::track("b".into(), "B".into(), "b".into(), None, None, None),
         ];
         let col = &mut state.folder_state.as_mut().unwrap().columns[0];
+        col.alphabet.take();
         col.items = items;
         col.tracks = [track("a", "Resolved A"), track("b", "Resolved B")]
             .into_iter()
@@ -977,27 +1047,6 @@ pub fn first_content_column(state: &AppState) -> usize {
     )
 }
 
-/// Shared title normalization matches the terminal's alphabetical navigation.
-pub fn jump(column: &Column, letter: char, second: bool) -> Option<usize> {
-    use crate::app::handlers::helpers::sort_letter;
-    let anchor = if second {
-        Some(sort_letter(&column.rows.get(column.selected)?.title, 0)?)
-    } else {
-        None
-    };
-    column.rows.iter().position(|row| {
-        if anchor.is_some_and(|first| sort_letter(&row.title, 0) != Some(first)) {
-            return false;
-        }
-        let c = sort_letter(&row.title, usize::from(second));
-        match letter {
-            '#' => c.is_some_and(|c| c.is_ascii_digit()),
-            '%' => c.is_some_and(|c| !c.is_alphanumeric()),
-            _ => c.is_some_and(|c| c.to_lowercase().eq(letter.to_lowercase())),
-        }
-    })
-}
-
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
@@ -1036,37 +1085,19 @@ mod navigation_tests {
     }
 
     #[test]
-    fn alphabet_rail_tracks_sort_direction_and_excludes_non_alphabetical_views() {
+    fn alphabet_rail_follows_displayed_order_including_shuffle() {
         use crate::app::state::{BrowseColumn, ColumnSortMode};
-        let artist = |name: &str| BrowseItem::Artist {
-            key: name.into(),
-            title: name.into(),
+        let mut state = AppState::new();
+        let mut rows = vec![BrowseItem::AllArtists];
+        rows.extend((0..128).map(|i| BrowseItem::Artist {
+            key: i.to_string(),
+            title: if i < 64 { "Zed" } else { "Air" }.into(),
             thumb: None,
             is_placeholder: false,
-        };
-        let mut state = AppState::new();
-        state.artist_nav.columns = vec![BrowseColumn::new(
-            "artists",
-            vec![
-                BrowseItem::AllArtists,
-                artist("The Air"),
-                artist("Bach"),
-                artist("Coil"),
-            ],
-        )];
-        assert_eq!(columns(&state)[0].alphabet_ascending, Some(true));
+        }));
+        state.artist_nav.columns = vec![BrowseColumn::new("artists", rows)];
         state.artist_nav.columns[0].sort_mode = ColumnSortMode::Shuffled;
-        assert_eq!(columns(&state)[0].alphabet_ascending, None);
-        state.artist_nav.columns[0].sort_mode = ColumnSortMode::ByTitle;
-        state.artist_nav.columns[0].sort_ascending = false;
-        assert_eq!(columns(&state)[0].alphabet_ascending, Some(false));
-        state.artist_nav.columns[0].sort_mode = ColumnSortMode::ByDuration;
-        assert_eq!(columns(&state)[0].alphabet_ascending, None);
-        assert_eq!(
-            alphabet_order(["Coil", "Bach", "Air"].into_iter()),
-            Some(false)
-        );
-        assert_eq!(alphabet_order(["Coil", "Air", "Bach"].into_iter()), None);
+        assert_eq!(columns(&state)[0].alphabet, ['Z', 'A']);
     }
 
     #[test]
@@ -1121,66 +1152,6 @@ mod navigation_tests {
         assert!(crate::app::activity::message(&state).is_some());
         state.playlist_nav.loading = false;
         assert!(crate::app::activity::message(&state).is_none());
-    }
-
-    #[test]
-    fn alphabet_jumps_match_terminal_title_normalization_and_special_groups() {
-        let column = column(
-            "fixture".into(),
-            "Titles".into(),
-            ["The Beatles", "7 Things", "!Song", "ABBA"]
-                .map(|s| Row {
-                    download_action: None,
-                    download_id: None,
-                    download_status: None,
-                    year: None,
-                    key: s.into(),
-                    title: s.into(),
-                    kind: Kind::Track,
-                })
-                .into(),
-            0,
-            Default::default(),
-        );
-        assert_eq!(jump(&column, 'b', false), Some(0));
-        assert_eq!(jump(&column, '#', false), Some(1));
-        assert_eq!(jump(&column, '%', false), Some(2));
-        assert_eq!(jump(&column, 'b', true), None);
-    }
-    #[test]
-    fn shifted_letters_stay_in_the_current_sort_letter_section() {
-        let mut c = column(
-            "fixture".into(),
-            "Artists".into(),
-            [
-                "Air",
-                "Alvvays",
-                "The Alarm",
-                "M83",
-                "McCoy",
-                "Midlake",
-                "Miles Davis",
-            ]
-            .map(|title| Row {
-                download_action: None,
-                download_id: None,
-                download_status: None,
-                year: None,
-                key: title.into(),
-                title: title.into(),
-                kind: Kind::Artist,
-            })
-            .into(),
-            4,
-            Default::default(),
-        );
-        assert_eq!(jump(&c, 'i', true), Some(5));
-        assert_eq!(jump(&c, 'l', true), None);
-        c.selected = 0;
-        assert_eq!(jump(&c, 'l', true), Some(1));
-        c.selected = 2;
-        assert_eq!(jump(&c, 'l', true), Some(1));
-        assert_eq!(jump(&c, 'm', false), Some(3));
     }
 
     #[test]

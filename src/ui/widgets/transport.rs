@@ -23,7 +23,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         .border_style(Style::default().fg(colors.border))
         .style(Style::default().bg(colors.transport_bg));
     let border = if state.playback_mode == crate::app::state::PlaybackMode::Radio
-        && !state.tui_queue_visible
+        && !state.docked_queue.visible()
     {
         border.title(Line::from(crate::app::queue_modes::label(state)).alignment(Alignment::Right))
     } else {
@@ -362,6 +362,7 @@ pub fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
     if area.is_empty() {
         return;
     }
+    state.hit_regions.borrow_mut().footer_area = Some(area);
     let mut x = area.x + u16::from(area.width > 2);
     for (index, (key, icon, _)) in crate::app::tui_navigation::FOOTER.iter().enumerate() {
         if state
@@ -380,6 +381,9 @@ pub fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
             x = x.saturating_add(4);
             rect
         };
+        if rect.is_empty() {
+            continue;
+        }
         frame.render_widget(
             Paragraph::new(*icon).style(if state.tui_footer_focus == Some(index) {
                 colors.focused_row()
@@ -394,7 +398,23 @@ pub fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
             .footer_controls
             .push((rect, index));
     }
-    let message = crate::app::tui_navigation::status(state)
+    let download_notification = state.notifications.toast_message.is_none()
+        && state
+            .current_notification()
+            .is_some_and(|n| n.target.is_some());
+    let footer_has_focus = state.tui_footer_focus.is_some_and(|index| {
+        index == crate::app::tui_navigation::DOWNLOAD_STATUS
+            || state
+                .hit_regions
+                .borrow()
+                .footer_controls
+                .iter()
+                .any(|(rect, i)| *i == index && area.intersects(*rect))
+    });
+    let status = crate::app::tui_navigation::status(state)
+        .filter(|_| !(footer_has_focus && download_notification));
+    let download_link = status.is_none() && download_notification;
+    let message = status
         .or_else(|| {
             state
                 .notifications
@@ -408,11 +428,6 @@ pub fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
                 })
         })
         .unwrap_or_default();
-    let download_link = crate::app::tui_navigation::status(state).is_none()
-        && state.notifications.toast_message.is_none()
-        && state
-            .current_notification()
-            .is_some_and(|n| n.target.is_some());
     let count = state.browse_item_summary().unwrap_or_default();
     let count_width = UnicodeWidthStr::width(count.as_str()) as u16;
     let right = area
@@ -428,7 +443,15 @@ pub fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
     let width = UnicodeWidthStr::width(message.as_str()) as u16;
     let style = Style::default().fg(colors.fg_muted).bg(colors.transport_bg);
     frame.render_widget(
-        Paragraph::new(message).style(style),
+        Paragraph::new(message).style(
+            if download_link
+                && state.tui_footer_focus == Some(crate::app::tui_navigation::DOWNLOAD_STATUS)
+            {
+                colors.focused_row()
+            } else {
+                style
+            },
+        ),
         Rect::new(message_right.saturating_sub(width), area.y, width, 1).intersection(area),
     );
     if download_link && width > 0 {

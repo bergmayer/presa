@@ -37,6 +37,8 @@ pub fn track_list(app: &AppState) -> Option<(&[Track], usize)> {
 }
 
 /// Playback controls share a horizontal row above the vertical recommendations.
+#[cfg(any(feature = "terminal-ui", test))]
+#[cfg(feature = "terminal-ui")]
 pub(crate) fn vertical_selection(index: usize, last: usize, down: bool) -> usize {
     if down && last >= 3 {
         index.saturating_add(1).clamp(3, last)

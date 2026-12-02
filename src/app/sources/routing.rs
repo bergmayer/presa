@@ -40,7 +40,6 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             | MillerAction::LoadGenreAlbumsForMiller { .. }
             | MillerAction::LoadGenreTracksForMiller { .. }
             | MillerAction::LoadPlaylistTracksForMiller { .. }
-            | MillerAction::LoadMorePlaylistTracks { .. }
             | MillerAction::RefreshAlbumTracks { .. }
             | MillerAction::LoadAllLibraryTracksForMiller { .. } => true,
             MillerAction::OpenAlbumDetails
@@ -88,6 +87,7 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             action,
             QueueAction::PlayAlbum { .. }
                 | QueueAction::PlayAlbumNow { .. }
+                | QueueAction::PlayAlbumShuffled { .. }
                 | QueueAction::PlayArtistTracks { .. }
                 | QueueAction::PlayPlaylistNow { .. }
                 | QueueAction::EnqueueAlbum { .. }

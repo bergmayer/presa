@@ -8,7 +8,8 @@ use crate::app::{AppState, Event};
 use crate::ui;
 
 use anyhow::Result;
-use crossterm::event::{self, DisableMouseCapture, Event as CrosstermEvent, MouseEventKind};
+pub use crossterm::event::Event as Input;
+use crossterm::event::{self, DisableMouseCapture, MouseEventKind};
 use crossterm::{SynchronizedUpdate, execute};
 use ratatui::prelude::*;
 use std::io::Stdout;
@@ -17,6 +18,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Translate host input into shared actions. Both terminal hosts use the same handlers.
+pub(crate) fn reduce_input(
+    input: Input,
+    state: &mut AppState,
+    config: &crate::config::Config,
+    events: &mpsc::Sender<Event>,
+) -> Vec<crate::app::Action> {
+    match input {
+        Input::Key(key) => {
+            state.cache_mgmt.last_input_time = Instant::now();
+            crate::app::handlers::key_input::handle_key(key, state, config)
+        }
+        Input::Paste(text) => crate::app::terminal_text::insert(&text, state, config),
+        Input::Mouse(mouse) => {
+            let previous = crate::app::queue_edit::pending(state);
+            let actions = crate::app::handlers::mouse_input::handle_mouse(mouse, state);
+            crate::app::dispatch::finish_event(previous, state, events);
+            actions
+        }
+        Input::Resize(width, height) => {
+            state.terminal_width = width;
+            state.terminal_height = height;
+            state.seek_drag = None;
+            state.volume_drag = false;
+            vec![]
+        }
+        _ => vec![],
+    }
+}
 
 /// Joinable owner of crossterm's blocking input API.
 ///
@@ -40,27 +71,27 @@ impl InputReader {
                         Err(error) => Err(error),
                     };
                     let mapped = match raw_event {
-                        Ok(CrosstermEvent::Key(key)) => Some(Event::Key(key)),
-                        Ok(CrosstermEvent::Paste(text)) => Some(Event::Paste(text)),
-                        Ok(CrosstermEvent::Mouse(mouse)) => Some(Event::Mouse(mouse)),
-                        Ok(CrosstermEvent::Resize(width, height)) => {
-                            Some(Event::Resize(width, height))
-                        }
-                        Err(error) => Some(Event::InputError(error.to_string())),
+                        Ok(
+                            input @ (Input::Key(_)
+                            | Input::Paste(_)
+                            | Input::Mouse(_)
+                            | Input::Resize(_, _)),
+                        ) => Some(Event::Terminal(input)),
+                        Err(error) => Some(Event::TerminalInputFailed(error.to_string())),
                         _ => None,
                     };
 
                     let Some(mut pending) = mapped else {
                         continue;
                     };
-                    let fatal = matches!(pending, Event::InputError(_));
+                    let fatal = matches!(pending, Event::TerminalInputFailed(_));
                     loop {
                         let lossy = matches!(
                             &pending,
-                            Event::Mouse(crossterm::event::MouseEvent {
+                            Event::Terminal(Input::Mouse(crossterm::event::MouseEvent {
                                 kind: MouseEventKind::Moved | MouseEventKind::Drag(_),
                                 ..
-                            })
+                            }))
                         );
                         match event_tx.try_send(pending) {
                             Ok(()) if fatal => return,
@@ -276,7 +307,7 @@ impl EventLoop {
             let player = state.tui_player_raised();
             state.tui_motion.initialize(
                 state.tui_sidebar_visible,
-                state.tui_queue_visible,
+                state.docked_queue.visible(),
                 player,
                 Instant::now(),
             );
@@ -289,7 +320,7 @@ impl EventLoop {
             let player = state.tui_player_raised();
             state.tui_motion.sync(
                 state.tui_sidebar_visible,
-                state.tui_queue_visible,
+                state.docked_queue.visible(),
                 player,
                 now,
             );
@@ -376,7 +407,7 @@ impl EventLoop {
             }
 
             for event in direct_events {
-                if let Event::InputError(error) | Event::WorkerFailed(error) = &event {
+                if let Event::TerminalInputFailed(error) = &event {
                     anyhow::bail!("{error}");
                 }
                 let event_needs_render =

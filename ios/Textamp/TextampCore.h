@@ -5,8 +5,10 @@
 #include <stddef.h>
 typedef struct TextampClient TextampClient;
 typedef struct { uint8_t *data; size_t length; } TextampBytes;
-TextampClient *textamp_start(const char *options, char **error, bool (*output_session)(bool active));
+TextampClient *textamp_start(const char *options, char **error, bool (*output_session)(bool active),
+                             void *context, void (*updates_available)(void *context));
 char *textamp_send(const TextampClient *client, const char *command);
+void textamp_resync(const TextampClient *client);
 TextampBytes textamp_drain(const TextampClient *client);
 TextampBytes textamp_asset(const TextampClient *client, const char *id);
 TextampBytes textamp_character_art(const uint8_t *data, size_t length, const char *mode);

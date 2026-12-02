@@ -1,6 +1,7 @@
 //! Library-specific forms. Drafts are not configuration; checking is read-only.
 use super::*;
 use crate::util::SecretString;
+#[cfg(feature = "terminal-ui")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,7 @@ impl Field {
             selected: false,
         }
     }
+    #[cfg(feature = "terminal-ui")]
     pub(super) fn edit(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('a') {
@@ -349,17 +351,9 @@ pub fn restore_parent(state: &mut AppState) {
                 .find(|choice| match (choice, &parent.choice) {
                     (LibraryChoice::Folder(a), LibraryChoice::Folder(b)) => a.id == b.id,
                     (
-                        LibraryChoice::Navidrome {
-                            source: a,
-                            folder: af,
-                            ..
-                        },
-                        LibraryChoice::Navidrome {
-                            source: b,
-                            folder: bf,
-                            ..
-                        },
-                    ) => a.id == b.id && af == bf,
+                        LibraryChoice::Navidrome { source: a },
+                        LibraryChoice::Navidrome { source: b },
+                    ) => a.id == b.id,
                     _ => false,
                 })
         {
@@ -373,11 +367,25 @@ pub fn restore_parent(state: &mut AppState) {
     }
 }
 
+/// Apply the focused connection form action, then return to its owning setup page.
+pub fn submit(state: &mut AppState) -> Vec<Action> {
+    let actions = activate(state);
+    restore_parent(state);
+    actions
+}
+
+pub fn cancel(state: &mut AppState) {
+    close(state);
+    restore_parent(state);
+}
+
+#[cfg(feature = "terminal-ui")]
 pub fn key(key: KeyEvent, state: &mut AppState) -> Vec<Action> {
     let actions = key_inner(key, state);
     restore_parent(state);
     actions
 }
+#[cfg(feature = "terminal-ui")]
 fn key_inner(key: KeyEvent, state: &mut AppState) -> Vec<Action> {
     if key.code == KeyCode::Esc {
         close(state); // cancels the request and drops draft secrets
@@ -517,11 +525,13 @@ fn key_inner(key: KeyEvent, state: &mut AppState) -> Vec<Action> {
     vec![]
 }
 
+#[cfg(feature = "terminal-ui")]
 pub fn mouse(event: MouseEvent, state: &mut AppState) -> Vec<Action> {
     let actions = mouse_inner(event, state);
     restore_parent(state);
     actions
 }
+#[cfg(feature = "terminal-ui")]
 fn mouse_inner(event: MouseEvent, state: &mut AppState) -> Vec<Action> {
     if event.kind != MouseEventKind::Down(MouseButton::Left) {
         return vec![];

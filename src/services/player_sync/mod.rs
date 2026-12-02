@@ -26,7 +26,7 @@ struct DownloadCopies<'a> {
 impl<'a> DownloadCopies<'a> {
     fn new(store: &'a downloads::Store) -> Self {
         let mut entries: HashMap<_, Vec<_>> = HashMap::new();
-        for (id, entry) in &store.entries {
+        for (id, entry) in store.entries() {
             if !matches!(entry.track.origin, TrackOrigin::Unavailable) && entry.bytes > 0 {
                 entries
                     .entry(&entry.track.origin)
@@ -122,6 +122,7 @@ pub struct Song {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    pub listens: usize,
     pub completed: usize,
     pub total: usize,
     pub copied: usize,
@@ -138,8 +139,28 @@ pub struct Summary {
     pub reused: usize,
     pub removed: usize,
     pub bytes: u64,
+    pub network_bytes: u64,
     pub playlist: PathBuf,
 }
+impl Summary {
+    pub fn activity_description(&self) -> String {
+        format!(
+            "{} copied ({}), {} unchanged, {} removed, {} audio downloaded, {} listens imported, {} unconfirmed",
+            self.copied,
+            crate::util::format_bytes(self.bytes),
+            self.reused,
+            self.removed,
+            crate::util::format_bytes(self.network_bytes),
+            self.listens,
+            self.unconfirmed_listens
+        )
+    }
+}
+
+fn log_transfer(path: &str, reason: &str, source: &str, bytes: u64, outcome: &str) {
+    tracing::info!(target: "textamp::activity", "Player sync · {} · {reason} · {source} ({bytes} bytes) · {outcome}", path.escape_debug());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
     path: String,
@@ -224,6 +245,7 @@ async fn recover_publication(
     );
     check_volume(target, root, &manifest.volume_uuid).await?;
     let dest = safe_path(root, &entry.path).await?;
+    target.inspect(&dest).await?;
     if tokio::fs::try_exists(&dest).await?
         && tokio::fs::metadata(&dest).await?.len() == entry.bytes
         && {
@@ -611,6 +633,11 @@ async fn planned_path(root: &Path, path: &str) -> Result<PathBuf> {
     }
 }
 
+async fn player_file_exists(target: &volumes::Target, path: &Path) -> Result<bool> {
+    target.inspect(path).await?;
+    Ok(tokio::fs::try_exists(path).await?)
+}
+
 pub async fn inventory(volume: &Volume, names: &BTreeMap<String, String>) -> Result<Report> {
     let target = volumes::Target::for_volume(volume, None).await?;
     let mut dirs = tokio::fs::read_dir(&target.path).await?;
@@ -814,7 +841,13 @@ fn matches_layout(existing: &str, planned: &str) -> bool {
                     })
             })
 }
-fn playlist_bytes(songs: &[Song], files: &BTreeMap<String, (bool, String)>) -> Result<Vec<u8>> {
+struct PlannedAudio {
+    reusable: bool,
+    path: String,
+    reason: &'static str,
+}
+
+fn playlist_bytes(songs: &[Song], files: &BTreeMap<String, PlannedAudio>) -> Result<Vec<u8>> {
     let mut text = String::from("#EXTM3U\r\n");
     for song in songs {
         let entry = files
@@ -825,7 +858,7 @@ fn playlist_bytes(songs: &[Song], files: &BTreeMap<String, (bool, String)>) -> R
             song.track.duration.unwrap_or(0) / 1000,
             song.track.track_artist().replace(['\r', '\n'], " "),
             song.track.title.replace(['\r', '\n'], " "),
-            entry.1
+            entry.path
         ));
     }
     Ok(text.into_bytes())
@@ -994,45 +1027,55 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
         "The player does not have enough free space for this playlist"
     );
     let mut report = change_report();
-    let mut reserved = BTreeSet::new();
+    let mut reserved: BTreeSet<_> = manifest
+        .files
+        .values()
+        .map(|entry| entry.path.to_lowercase())
+        .collect();
     let mut reusable_files = BTreeMap::new();
+    let indexed_audio = target.uses_indexed_audio();
     for song in songs() {
         if reusable_files.contains_key(&song.id) {
             continue;
         }
         let metadata = track_signature(&song.track)?;
         let entry = manifest.files.get(&song.id);
-        let same_file = if let Some(old) = entry.filter(|old| old.signature == metadata) {
-            let path = safe_path(&root, &old.path).await?;
-            tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() == old.bytes)
-        } else {
-            false
-        };
+        let base = &paths[&song.id];
+        let same_layout = entry.is_some_and(|old| matches_layout(&old.path, base));
+        let same_file =
+            if indexed_audio && same_layout && entry.is_some_and(|old| old.signature == metadata) {
+                // The MTP index records completed publications. Query the device
+                // for changed paths and recovery, leaving the rest of the catalog alone.
+                true
+            } else if let Some(old) = entry.filter(|old| old.signature == metadata) {
+                let path = safe_path(&root, &old.path).await?;
+                target.inspect(&path).await?;
+                tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() == old.bytes)
+            } else {
+                false
+            };
         let (group, reason) = match entry {
             None => (ADD, ""),
-            Some(old) if !matches_layout(&old.path, &paths[&song.id]) => {
-                (UPDATE, "Album path or track order changed")
-            }
+            Some(_) if !same_layout => (UPDATE, "Album path or track order changed"),
             Some(old) if old.signature != metadata => {
                 (UPDATE, "Server catalog changed; compare audio")
             }
             Some(_) if !same_file => (UPDATE, "Player file is missing or its size changed"),
             _ => (KEEP, ""),
         };
-        let base = &paths[&song.id];
         let mut name = base.clone();
         if let Some(old) = entry.filter(|old| matches_layout(&old.path, base)) {
             name = old.path.clone();
         } else if reserved.contains(&name.to_lowercase())
-            || tokio::fs::try_exists(planned_path(&root, &name).await?).await?
+            || player_file_exists(target, &planned_path(&root, &name).await?).await?
         {
             let (stem, extension) = base.rsplit_once('.').context("Missing file extension")?;
             let hash = format!("{:x}", md5::compute(song.id.as_bytes()));
             name = format!("{stem} [{}].{extension}", &hash[..8]);
             while reserved.contains(&name.to_lowercase())
-                || tokio::fs::try_exists(planned_path(&root, &name).await?).await?
+                || player_file_exists(target, &planned_path(&root, &name).await?).await?
             {
                 let suffix = uuid::Uuid::new_v4().simple().to_string();
                 name = format!("{stem} [{}].{extension}", &suffix[..8]);
@@ -1043,8 +1086,16 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
             .get_mut(group)
             .unwrap()
             .push(report_line(&name, reason));
-        reusable_files.insert(song.id.clone(), (same_file, name));
+        reusable_files.insert(
+            song.id.clone(),
+            PlannedAudio {
+                reusable: same_file,
+                path: name,
+                reason: if reason.is_empty() { group } else { reason },
+            },
+        );
     }
+    let unchanged = report[KEEP].len();
     for (id, entry) in &manifest.files {
         if !desired.contains(id) {
             report.get_mut(REMOVE).unwrap().push(entry.path.clone());
@@ -1098,15 +1149,20 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
     }
     review(report).await?;
     validate_review(target, volume, &manifest, before_recovery.as_ref()).await?;
-    for (id, (reusable, _)) in &reusable_files {
-        if *reusable {
-            check_reviewed_copy(&root, &manifest.files[id]).await?;
+    if !indexed_audio {
+        for (id, plan) in &reusable_files {
+            if plan.reusable {
+                check_reviewed_copy(&root, &manifest.files[id]).await?;
+            }
         }
     }
     let mut status = Progress {
         total: desired.len(),
+        completed: unchanged,
+        reused: unchanged,
         ..Default::default()
     };
+    let previous_tags = manifest.listening_tags.clone();
     for song in songs() {
         manifest
             .listening_tags
@@ -1127,27 +1183,50 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
                             source_id: player.source_id.clone(),
                             song_id: id.to_owned(),
                         },
-                        rating_key: key.clone(),
-                        key,
+                        rating_key: key,
                         ..Default::default()
                     }
                 })
         })
         .await?;
+    if listens > 0 {
+        status.listens = listens;
+        progress(status.clone());
+    }
     let mut summary = Summary {
         listens,
         unconfirmed_listens,
+        reused: unchanged,
+        playlist: publications
+            .first()
+            .map(|(_, path, _, _)| path.clone())
+            .unwrap_or_default(),
         ..Default::default()
     };
+    if unchanged == desired.len()
+        && desired.len() == manifest.files.len()
+        && manifest.retired.is_empty()
+        && desired_playlists == manifest.playlists
+        && publications.iter().all(|(_, _, _, changed)| !changed)
+    {
+        if manifest.listening_tags != previous_tags {
+            save(target, &root, &manifest).await?;
+        }
+        return Ok(summary);
+    }
     let mut done = BTreeSet::new();
     for song in songs() {
         if !done.insert(song.id.clone()) {
             continue;
         }
+        let plan = &reusable_files[&song.id];
+        if plan.reusable && matches_layout(&manifest.files[&song.id].path, &paths[&song.id]) {
+            continue;
+        }
         check_volume(target, &root, &player.volume_uuid).await?;
         let metadata = track_signature(&song.track)?;
         let existing = manifest.files.get(&song.id);
-        let reusable = if let Some(entry) = existing.filter(|_| reusable_files[&song.id].0) {
+        let reusable = if let Some(entry) = existing.filter(|_| plan.reusable) {
             Some((entry, safe_path(&root, &entry.path).await?))
         } else {
             None
@@ -1160,134 +1239,151 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
             .first()
             .and_then(|media| media.part.first()?.size);
         progress(status.clone());
-        if reusable
-            .as_ref()
-            .is_some_and(|(entry, _)| matches_layout(&entry.path, &paths[&song.id]))
-        {
-            status.reused += 1;
-            summary.reused += 1;
-        } else {
-            let name = reusable_files[&song.id].1.clone();
-            let old = existing.cloned();
-            let owned = old.as_ref().filter(|entry| entry.path == name);
-            let destination = safe_path(&root, &name).await?;
-            ensure!(
-                owned.is_some() || !tokio::fs::try_exists(&destination).await?,
-                "Another file now uses {name}. Review the sync again."
-            );
-            let parent = destination.parent().context("Missing audio folder")?;
-            tokio::fs::create_dir_all(parent).await?;
-            let parent = parent.to_owned();
-            let verifying = owned.is_some() && tokio::fs::try_exists(&destination).await?;
+        let name = plan.path.clone();
+        let old = existing.cloned();
+        let owned = old.as_ref().filter(|entry| entry.path == name);
+        let destination = safe_path(&root, &name).await?;
+        target.inspect(&destination).await?;
+        ensure!(
+            owned.is_some() || !tokio::fs::try_exists(&destination).await?,
+            "Another file now uses {name}. Review the sync again."
+        );
+        let parent = destination.parent().context("Missing audio folder")?;
+        tokio::fs::create_dir_all(parent).await?;
+        let parent = parent.to_owned();
+        let verifying = owned.is_some() && tokio::fs::try_exists(&destination).await?;
+        if verifying {
+            target.hydrate(&destination).await?;
+        }
+        let temporary = crate::app::tasks::spawn_blocking(move || {
             if verifying {
-                target.hydrate(&destination).await?;
+                tempfile::NamedTempFile::new()
+            } else {
+                tempfile::NamedTempFile::new_in(parent)
             }
-            let temporary = crate::app::tasks::spawn_blocking(move || {
-                if verifying {
-                    tempfile::NamedTempFile::new()
-                } else {
-                    tempfile::NamedTempFile::new_in(parent)
-                }
-                .map(|file| file.into_temp_path())
-            })
-            .await??;
-            let mut digest = md5::Context::new();
-            let local = if let Some((entry, previous)) = reusable {
-                target.hydrate(&previous).await?;
-                let copied = copy_download(
-                    tokio::fs::File::open(previous).await?,
-                    entry.bytes,
-                    &temporary,
-                    &mut digest,
-                )
-                .await?;
-                Some(copied.context("The previous player copy changed during sync")?)
-            } else if let Some((file, bytes, _)) = downloads
-                .open(
-                    &TrackOrigin::Navidrome {
-                        source_id: match &song.track.origin {
-                            TrackOrigin::Navidrome { source_id, .. } => source_id.clone(),
-                            _ => player.source_id.clone(),
-                        },
-                        song_id: song.id.clone(),
+            .map(|file| file.into_temp_path())
+        })
+        .await??;
+        let mut digest = md5::Context::new();
+        let local = if let Some((entry, previous)) = &reusable {
+            target.hydrate(previous).await?;
+            let copied = copy_download(
+                tokio::fs::File::open(previous).await?,
+                entry.bytes,
+                &temporary,
+                &mut digest,
+            )
+            .await?;
+            Some(copied.context("The previous player copy changed during sync")?)
+        } else if let Some((file, bytes, _)) = downloads
+            .open(
+                &TrackOrigin::Navidrome {
+                    source_id: match &song.track.origin {
+                        TrackOrigin::Navidrome { source_id, .. } => source_id.clone(),
+                        _ => player.source_id.clone(),
                     },
-                    status.expected,
-                    Some(&metadata),
-                )
-                .await
-            {
-                copy_download(file, bytes, &temporary, &mut digest).await?
-            } else {
-                None
-            };
-            let received = match local {
-                Some(bytes) => bytes,
-                None => {
-                    digest = md5::Context::new();
-                    client
-                        .download_to(
-                            &song.id,
-                            &temporary,
-                            |bytes, total| {
-                                status.received = bytes;
-                                status.expected = total;
-                                progress(status.clone());
-                            },
-                            Some(&mut digest),
-                        )
-                        .await?
-                }
-            };
-            ensure!(received > 0, "The server returned an empty audio file");
-            check_volume(target, &root, &player.volume_uuid).await?;
-            let temporary = if verifying {
-                if same_contents(&destination, &temporary, received).await? {
-                    manifest.files.insert(
-                        song.id.clone(),
-                        Entry {
-                            path: name,
-                            bytes: received,
-                            signature: metadata,
+                    song_id: song.id.clone(),
+                },
+                status.expected,
+                Some(&metadata),
+            )
+            .await
+        {
+            copy_download(file, bytes, &temporary, &mut digest).await?
+        } else {
+            None
+        };
+        let source = if local.is_none() {
+            "Network"
+        } else if reusable.is_some() {
+            "Player"
+        } else {
+            "Local download"
+        };
+        let received = match local {
+            Some(bytes) => bytes,
+            None => {
+                digest = md5::Context::new();
+                client
+                    .download_to(
+                        &song.id,
+                        &temporary,
+                        |bytes, total| {
+                            status.received = bytes;
+                            status.expected = total;
+                            progress(status.clone());
                         },
-                    );
-                    save(target, &root, &manifest).await?;
-                    summary.reused += 1;
-                    status.reused += 1;
-                    status.completed += 1;
-                    progress(status.clone());
-                    continue;
-                }
-                let staged = tempfile::NamedTempFile::new_in(destination.parent().unwrap())?
-                    .into_temp_path();
-                ensure!(
-                    tokio::fs::copy(&temporary, &staged).await? == received,
-                    "Incomplete player copy"
-                );
-                check_volume(target, &root, &player.volume_uuid).await?;
-                staged
-            } else {
-                temporary
-            };
-            publish_file(
-                target,
-                &root,
-                &mut manifest,
-                PendingFile {
-                    song_id: Some(song.id.clone()),
-                    entry: Entry {
+                        Some(&mut digest),
+                    )
+                    .await?
+            }
+        };
+        if local.is_none() {
+            summary.network_bytes += received;
+        }
+        ensure!(received > 0, "The server returned an empty audio file");
+        check_volume(target, &root, &player.volume_uuid).await?;
+        let temporary = if verifying {
+            if same_contents(&destination, &temporary, received).await? {
+                manifest.files.insert(
+                    song.id.clone(),
+                    Entry {
                         path: name,
                         bytes: received,
                         signature: metadata,
                     },
-                    digest: format!("{:x}", digest.finalize()),
+                );
+                save(target, &root, &manifest).await?;
+                log_transfer(
+                    &plan.path,
+                    plan.reason,
+                    source,
+                    received,
+                    "Identical; kept player copy",
+                );
+                summary.reused += 1;
+                status.reused += 1;
+                status.completed += 1;
+                progress(status.clone());
+                continue;
+            }
+            let staged =
+                tempfile::NamedTempFile::new_in(destination.parent().unwrap())?.into_temp_path();
+            ensure!(
+                tokio::fs::copy(&temporary, &staged).await? == received,
+                "Incomplete player copy"
+            );
+            check_volume(target, &root, &player.volume_uuid).await?;
+            staged
+        } else {
+            temporary
+        };
+        publish_file(
+            target,
+            &root,
+            &mut manifest,
+            PendingFile {
+                song_id: Some(song.id.clone()),
+                entry: Entry {
+                    path: name,
+                    bytes: received,
+                    signature: metadata,
                 },
-                &temporary,
-            )
-            .await?;
-            status.copied += 1;
-            summary.copied += 1;
-            summary.bytes += received;
-        }
+                digest: format!("{:x}", digest.finalize()),
+            },
+            &temporary,
+        )
+        .await?;
+        log_transfer(
+            &plan.path,
+            plan.reason,
+            source,
+            received,
+            "Copied to player",
+        );
+        status.copied += 1;
+        summary.copied += 1;
+        summary.bytes += received;
         status.completed += 1;
         progress(status.clone());
     }
@@ -1330,6 +1426,7 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
         check_volume(target, &root, &player.volume_uuid).await?;
         let path = safe_path(&root, &manifest.files[&id].path).await?;
         target.remove(&path).await?;
+        tracing::info!(target: "textamp::activity", "Player sync · Removed {}", manifest.files[&id].path.escape_debug());
         manifest.files.remove(&id);
         summary.removed += 1;
     }
@@ -1342,10 +1439,5 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
         .retain(|id, _| manifest.files.contains_key(id));
     manifest.retired.clear();
     save(target, &root, &manifest).await?;
-    summary.playlist = publications
-        .into_iter()
-        .next()
-        .map(|(_, path, _, _)| path)
-        .unwrap_or_default();
     Ok(summary)
 }

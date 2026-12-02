@@ -82,20 +82,6 @@ pub(super) fn gate(store: &Store, key: &str) -> Arc<Gate> {
     gate
 }
 
-async fn cached(
-    ticket: crate::library::cache::Ticket,
-) -> Result<Option<crate::library::cache::Hit<Snapshot>>> {
-    match crate::app::tasks::spawn_blocking(move || ticket.read::<Snapshot>(REFRESH_INTERVAL))
-        .await?
-    {
-        Ok(hit) => Ok(hit),
-        Err(error) => {
-            tracing::warn!("Read playlist cache: {error:#}");
-            Ok(None)
-        }
-    }
-}
-
 /// Open the ordered playlist and retain its last complete snapshot on failure.
 pub(super) async fn tracks(
     session: &Session,
@@ -124,7 +110,20 @@ async fn load_revision(
 ) -> Result<Vec<Track>> {
     let id = session.id(key)?;
     let store = session.cache_store()?;
-    let ticket = store.ticket(&format!("playlist:{id}"));
+    let cache_key = format!("playlist:{id}");
+    let ticket = store.ticket(&cache_key);
+    let cached = || async {
+        match session
+            .cached_listing::<Snapshot>(ticket.clone(), &cache_key)
+            .await
+        {
+            Ok(hit) => hit,
+            Err(error) => {
+                tracing::warn!(%error, "Read playlist cache");
+                None
+            }
+        }
+    };
     let usable = |hit: &crate::library::cache::Hit<Snapshot>| {
         let confirmed = revision
             .as_ref()
@@ -137,7 +136,7 @@ async fn load_revision(
         Ok(guard) => guard,
         Err(_) => {
             if mode != PlaylistLoad::Refresh
-                && let Some(hit) = cached(ticket.clone()).await?
+                && let Some(hit) = cached().await
                 && usable(&hit)
             {
                 return Ok(hit.value.tracks);
@@ -148,7 +147,7 @@ async fn load_revision(
     let previous = if mode == PlaylistLoad::Refresh {
         None
     } else {
-        match cached(ticket.clone()).await? {
+        match cached().await {
             Some(hit) if usable(&hit) => return Ok(hit.value.tracks),
             hit if mode == PlaylistLoad::Browse => hit,
             _ => None,
@@ -512,7 +511,7 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
-    async fn artwork_warming_overlaps_slow_playlist_downloads() {
+    async fn artwork_warming_overlaps_playlists_and_shares_visible_downloads() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let cover_started = Arc::new(tokio::sync::Semaphore::new(0));
@@ -543,6 +542,9 @@ mod pipeline_tests {
                         "/rest/getCoverArt" => {
                             count.fetch_add(1, Ordering::SeqCst);
                             gate.add_permits(1);
+                            if parameters["id"] == "cover" {
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
                             let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
                             let mut output = std::io::Cursor::new(Vec::new());
                             image.write_to(&mut output, image::ImageFormat::Png).unwrap();
@@ -594,24 +596,28 @@ mod pipeline_tests {
                 ..Default::default()
             },
         ];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            warm(
-                &session,
-                &format!("pipeline-{}", address.port()),
-                playlists.clone().into(),
-                albums.clone().into(),
-                true,
-            ),
-        )
-        .await;
-        result
-            .expect("Artwork must not wait for every playlist")
-            .unwrap();
+        let library_key = format!("pipeline-{}", address.port());
+        let (warmed, visible) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let cover = session.key("cover");
+            tokio::join!(
+                warm(
+                    &session,
+                    &library_key,
+                    playlists.clone().into(),
+                    albums.clone().into(),
+                    true,
+                ),
+                session.artwork(&cover, &library_key)
+            )
+        })
+        .await
+        .expect("Artwork and visible cover loads must not wait for every playlist");
+        warmed.unwrap();
+        assert!(visible.unwrap().starts_with(b"\x89PNG"));
         assert_eq!(
             cover_count.load(Ordering::SeqCst),
             2,
-            "The full catalog is warmed and playlist duplicates share images"
+            "Visible requests and playlist warming share a single download per cover"
         );
         warm(
             &session,

@@ -111,6 +111,7 @@ pub fn disabled_reason(
         StopPlayback | NextTrack | PrevTrack | ShowLyrics if state.current_track().is_none() => {
             Some("Nothing is playing")
         }
+        ShowLyrics if !super::lyrics::available(state) => Some("Instrumental track"),
         SeekForward | SeekBackward
             if state.current_track().is_none() || state.playback.duration_ms == 0 =>
         {
@@ -187,13 +188,8 @@ pub fn disabled_reason(
         {
             Some("Focus a library column")
         }
-        SetAlbumLayout(_)
-            if !matches!(
-                column_kind,
-                Some(SortColumnType::Album | SortColumnType::RecentAlbums)
-            ) =>
-        {
-            Some("Focus an album list")
+        SetAlbumLayout(_) if !column_kind.is_some_and(SortColumnType::supports_grid) => {
+            Some("Focus an album or artist list")
         }
         ReverseSort if column.is_some_and(|c| c.sort_mode == ColumnSortMode::Shuffled) => {
             Some("Choose an ordered sort first")
@@ -207,13 +203,18 @@ pub fn disabled_reason(
         ToggleFilter if column.is_some_and(|column| column.details.is_some()) => {
             Some("Focus a list column")
         }
-        ToggleArtwork
-            if !matches!(
-                column_kind,
-                Some(SortColumnType::Track | SortColumnType::AllTracks)
-            ) =>
-        {
+        ToggleArtwork if !column_kind.is_some_and(SortColumnType::supports_artwork) => {
             Some("This column has no artwork option")
+        }
+        AdjustGridArtwork(_)
+            if !state.browse_nav().is_some_and(|nav| {
+                super::view_options::artwork_size_available(state, nav.focused_column)
+            }) =>
+        {
+            Some("Focus a column with artwork")
+        }
+        ToggleAllArtists if column.is_none_or(|c| c.compilation_artist.is_none()) => {
+            Some("Focus an artist’s compilation")
         }
         ToggleCompilationArtists if column_kind != Some(SortColumnType::Artist) => {
             Some("Focus an artist list")
@@ -235,6 +236,7 @@ pub fn disabled_reason(
         {
             Some("Select a track")
         }
+        PlayFocusedAlbumShuffled if state.album_for_playback().is_none() => Some("Select an album"),
         PlayFocusedAlbum if state.focused_album().is_none() => Some("Select an album"),
         OpenInLibrary if super::library_details::selected_destination(state).is_none() => {
             Some("Select music first")
@@ -278,9 +280,11 @@ pub fn menu(command: &PaletteCommandKind) -> &'static str {
                 _ => "Discover",
             }
         }
-        LyricsControl(_) | PlayFocusedTrack | PlayFocusedTrackAndFollowing | PlayFocusedAlbum => {
-            "Playback"
-        }
+        LyricsControl(_)
+        | PlayFocusedTrack
+        | PlayFocusedTrackAndFollowing
+        | PlayFocusedAlbum
+        | PlayFocusedAlbumShuffled => "Playback",
         SearchAppleMusic | SearchSpotify | SearchYouTube | ArtistDetail(_) => "Discover",
         Navidrome(
             super::sources::navidrome::commands::Command::ChoosePlaylist(_)
@@ -358,7 +362,8 @@ pub fn submenu_for(menu: &str, command: &PaletteCommandKind) -> Option<&'static 
             FromTrackContext { .. }
             | PlayFocusedTrack
             | PlayFocusedTrackAndFollowing
-            | PlayFocusedAlbum,
+            | PlayFocusedAlbum
+            | PlayFocusedAlbumShuffled,
         ) => Some("Selection"),
         (
             "Queue",
@@ -380,9 +385,11 @@ pub fn submenu_for(menu: &str, command: &PaletteCommandKind) -> Option<&'static 
             ApplySort(_)
             | ReverseSort
             | ToggleGroupByAlbum
+            | AdjustGridArtwork(_)
             | SetAlbumLayout(_)
             | ToggleArtwork
-            | ToggleCompilationArtists,
+            | ToggleCompilationArtists
+            | ToggleAllArtists,
         ) => Some("View Options"),
         ("View", ToggleFilter) => Some("Browse"),
         ("View", GotoGenres | GotoFolders | GotoSingles | OpenInLibrary | GotoQueue) => {
@@ -430,6 +437,7 @@ pub fn contextual(command: &PaletteCommandKind) -> bool {
             )
             | ArtistDetail(_)
             | PlayFocusedAlbum
+            | PlayFocusedAlbumShuffled
             | ShowArtistBio
             | EnqueueSelectionEnd
             | EnqueueSelectionNext
@@ -525,6 +533,7 @@ pub fn label(command: &PaletteCommandKind, fallback: &str) -> String {
         GotoQueue => "Play Queue",
         GoToRandomAlbum => "Go to Random Album",
         OpenSearch => "Search…",
+        ResetView => "Reset View",
         OpenSettings => "Settings…",
         OpenHelp => "Textamp Help",
         Refresh => "Refresh Library",
@@ -642,6 +651,7 @@ fn synonyms(command: &PaletteCommandKind) -> &'static [&'static str] {
             }
             Command::Collection(_) => &["library collection", "browse server catalog"],
             Command::Analysis => &["audio analysis settings"],
+            Command::StarPlaying { .. } | Command::StarAlbum { .. } => &[],
             Command::Star(true) => &["favorite", "like"],
             Command::Star(false) => &["unfavorite", "unlike"],
             Command::Rating(_) => &["stars", "score"],

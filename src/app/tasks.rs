@@ -65,14 +65,30 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Identifies the exact worker whose unwind prevented its normal completion.
+#[derive(Clone, Debug)]
+pub struct WorkerFailure {
+    pub(crate) task: tokio::task::Id,
+    pub(crate) message: String,
+}
+
+impl WorkerFailure {
+    pub(crate) fn owns(&self, lease: &TaskLease) -> bool {
+        self.task == lease.0.0.id()
+    }
+
+    pub(crate) fn take(&self, lease: &mut Option<TaskLease>) -> bool {
+        if !lease.as_ref().is_some_and(|lease| self.owns(lease)) {
+            return false;
+        }
+        lease.take();
+        true
+    }
+}
+
 impl TaskLease {
     pub fn new<T>(task: &JoinHandle<T>) -> Self {
         Self(Arc::new(AbortOnDrop(task.abort_handle())))
-    }
-    /// Whether two leases own the same asynchronous operation.
-    #[cfg(feature = "desktop")]
-    pub(crate) fn same_task(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
     pub fn cancel(&self) {
         self.0.0.abort();
@@ -159,7 +175,11 @@ where
                 let message = format!("Background task started at {location} panicked");
                 tracing::error!("{message}");
                 if let Some(failures) = failures {
-                    let _ = failures.send(super::Event::WorkerFailed(message)).await;
+                    let failure = WorkerFailure {
+                        task: tokio::task::id(),
+                        message,
+                    };
+                    let _ = failures.send(super::Event::WorkerFailed(failure)).await;
                 }
                 std::panic::resume_unwind(panic)
             }

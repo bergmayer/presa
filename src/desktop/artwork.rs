@@ -172,7 +172,7 @@ mod tests {
             .insert("album".into(), vec![1, 2, 3]);
         assert_eq!(preview(&state), Some(std::sync::Arc::new(vec![1, 2, 3])));
         track.thumb = Some("individual-cover".into());
-        state.artist_nav.columns[0].tracks = vec![track];
+        state.artist_nav.columns[0].tracks = vec![track].into();
         assert_eq!(
             request(&state),
             Some(("track".into(), "individual-cover".into()))

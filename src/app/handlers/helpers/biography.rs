@@ -124,6 +124,9 @@ pub(crate) fn known<'a>(state: &'a AppState, key: &str) -> Option<&'a Biography>
 }
 
 pub fn show(state: &mut AppState, tx: &mpsc::Sender<Event>, key: String, name: String) {
+    if !biography::identifies_artist(&name) {
+        return;
+    }
     state.popups.close_all();
     let existing = known(state, &key);
     let (document, task) = if let Some(document) = existing {
@@ -196,6 +199,9 @@ pub fn column_info(
     }
 }
 pub fn show_info(state: &mut AppState, tx: &mpsc::Sender<Event>, key: String, name: String) {
+    if !biography::identifies_artist(&name) {
+        return;
+    }
     use crate::app::state::{BrowseColumn, BrowseDetails, BrowseItem, PlayAllRow};
     let Some(nav) = state.browse_nav() else {
         return;

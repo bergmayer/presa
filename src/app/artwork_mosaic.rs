@@ -84,6 +84,12 @@ pub fn requests(state: &AppState) -> Vec<(String, String)> {
                             || state
                                 .library
                                 .compilations
+                                .guest_albums
+                                .get(artist)
+                                .is_some_and(|albums| albums.contains(&album.rating_key))
+                            || state
+                                .library
+                                .compilations
                                 .single_artist
                                 .get(artist)
                                 .is_some_and(|albums| {

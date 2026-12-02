@@ -122,11 +122,13 @@ pub fn dispatch(
                 state.queue.sort_mode = QueueSortMode::QueueOrder;
                 state.set_playback_mode(PlaybackMode::Queue);
                 state.list_state.queue_index = 0;
+                state.show_library_playback(None);
                 helpers::play_current_track(event_tx, state, audio);
             }
         }
 
         QueueAction::EnqueueTrack(track) => {
+            state.docked_queue = crate::app::state::DockedQueue::Next;
             crate::app::queue_edit::record(state, "Add track to queue");
             let title = track.title.clone();
             state.playback_buffer_mut().0.push(*track);
@@ -137,17 +139,13 @@ pub fn dispatch(
             // Enqueue the selected search result (at end of queue)
             let follow_up = enqueue_search_result(state);
             follow_ups.extend(follow_up);
-            // Close search popup and navigate to queue
             state.popups.set_search_active(false);
-            state.set_view(View::Queue);
         }
         QueueAction::EnqueueSearchResultNext => {
             // Ctrl+Shift+E: insert search result NEXT in queue (after current track)
             let follow_up = enqueue_search_result_next(state);
             follow_ups.extend(follow_up);
-            // Close search popup and navigate to queue
             state.popups.set_search_active(false);
-            state.set_view(View::Queue);
         }
 
         QueueAction::EnqueueTracksNext(tracks) => {
@@ -191,7 +189,13 @@ pub fn dispatch(
             }
 
             match intent {
-                QueueLoadIntent::ReplaceAndPlay { label, .. } => {
+                QueueLoadIntent::ReplaceAndPlay {
+                    label, shuffled, ..
+                } => {
+                    let mut tracks = tracks;
+                    if shuffled {
+                        rand::seq::SliceRandom::shuffle(tracks.as_mut_slice(), &mut rand::rng());
+                    }
                     let count = tracks.len();
                     helpers::queue_and_play(event_tx, state, audio, tracks, 0);
                     if let Some(label) = label {
@@ -199,6 +203,7 @@ pub fn dispatch(
                     }
                 }
                 QueueLoadIntent::Append { label } => {
+                    state.docked_queue = crate::app::state::DockedQueue::Next;
                     crate::app::queue_edit::record(state, "Add tracks to queue");
                     let added = tracks.len();
                     state.playback_buffer_mut().0.extend(tracks);
@@ -238,11 +243,17 @@ pub fn dispatch(
         QueueAction::ShowHistory(show) => {
             state.scroll.history_offset = None;
             state.scroll.history_click = None;
-            state.showing_queue_history = show;
+            state.docked_queue = if show {
+                crate::app::state::DockedQueue::History
+            } else {
+                crate::app::state::DockedQueue::Next
+            };
             state.history_cursor = 0;
         }
         QueueAction::ClearHistory => {
-            state.listening_history = crate::app::listening_history::save(None)?;
+            state
+                .history_writer
+                .enqueue(crate::app::listening_history::Operation::Clear, event_tx)?;
             state.history_cursor = 0;
         }
         QueueAction::ClearQueue => {
@@ -475,6 +486,7 @@ pub fn dispatch(
             };
 
             if !tracks_to_add.is_empty() {
+                state.docked_queue = crate::app::state::DockedQueue::Next;
                 crate::app::queue_edit::record(state, "Add tracks to queue");
 
                 state.queue.original.clear();
@@ -702,10 +714,6 @@ pub fn dispatch(
             } else if let Some(column) = state.playlist_nav.columns.get(1).filter(|column| {
                 !state.playlist_nav.loading
                     && state.playlist_nav.columns.first().and_then(|root| root.selected_item()).is_some_and(|selected| matches!(&column.play_all_row, Some(crate::app::state::PlayAllRow::Playlist { rating_key, .. }) if rating_key == selected.key()))
-                    && column.lazy.as_ref().is_none_or(|lazy| {
-                    lazy.total
-                        .is_none_or(|total| column.tracks.len() >= total as usize)
-                })
             }) {
                 (
                     state
@@ -1203,6 +1211,7 @@ fn enqueue_search_result(state: &mut AppState) -> Vec<Action> {
             // Get selected track + all following tracks, add directly to queue
             let tracks: Vec<Track> = results.tracks[local_idx..].to_vec();
             if !tracks.is_empty() {
+                state.docked_queue = crate::app::state::DockedQueue::Next;
                 crate::app::queue_edit::record(state, "Add tracks to queue");
                 state.queue.original.clear();
                 state.queue.sort_mode = QueueSortMode::QueueOrder;
@@ -1310,16 +1319,20 @@ mod tests {
             state.queue_play_request_id = 7;
             let load = |request_id| QueueAction::TracksLoaded {
                 intent: QueueLoadIntent::ReplaceAndPlay {
+                    shuffled: false,
                     request_id,
                     label: None,
                 },
                 result: Ok(vec![make_track("album-track", "Album track")]),
             };
             dispatch(&events, load(7), &mut state, &mut audio).unwrap();
+            assert_eq!(state.docked_queue, crate::app::state::DockedQueue::Next);
             assert_eq!(state.queue.tracks[0].rating_key, "album-track");
             dispatch(&events, load(6), &mut state, &mut audio).unwrap();
             dispatch(&events, load(7), &mut state, &mut audio).unwrap();
+            state.docked_queue = crate::app::state::DockedQueue::Closed;
             dispatch(&events, QueueAction::UndoLastRemix, &mut state, &mut audio).unwrap();
+            assert_eq!(state.docked_queue, crate::app::state::DockedQueue::Closed);
             assert!(
                 state
                     .queue
@@ -1330,6 +1343,36 @@ mod tests {
             );
             assert_eq!(state.queue.index, index);
             assert!(state.queue.undo_snapshot.is_none());
+        }
+    }
+
+    #[test]
+    fn docked_queue_reveals_explicit_additions_and_preserves_workspace() {
+        use crate::app::state::DockedQueue;
+        let (events, _) = mpsc::channel(8);
+        let mut audio = AudioPlayer::new_without_audio();
+        let mut state = AppState::new();
+        let workspace = state.view;
+        assert_eq!(state.docked_queue, DockedQueue::Closed);
+        for initial in [DockedQueue::Closed, DockedQueue::History] {
+            state.docked_queue = initial;
+            dispatch(
+                &events,
+                QueueAction::EnqueueTracksNext(vec![]),
+                &mut state,
+                &mut audio,
+            )
+            .unwrap();
+            assert_eq!(state.docked_queue, initial);
+            dispatch(
+                &events,
+                QueueAction::EnqueueTrack(Box::new(make_track("id", "Song"))),
+                &mut state,
+                &mut audio,
+            )
+            .unwrap();
+            assert_eq!(state.docked_queue, DockedQueue::Next);
+            assert_eq!(state.view, workspace);
         }
     }
 

@@ -103,7 +103,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     }
     let now = std::time::Instant::now();
     let whole_workspace = workspace;
-    let queue_progress = state.tui_motion.queue(state.tui_queue_visible, now);
+    let queue_progress = state.tui_motion.queue(state.docked_queue.visible(), now);
     if matches!(
         background_view,
         View::Browse | View::NowPlaying | View::Search
@@ -409,10 +409,10 @@ pub fn render(frame: &mut Frame, state: &AppState) {
                     Block::default()
                         .borders(Borders::ALL)
                         .title(format!("{} · {}", view.title, language))
-                        .title_bottom(format!(
-                            " S follow: {} · L language · R reload · G web · ↑↓ scroll · Esc close ",
-                            if view.follow { "on" } else { "off" }
-                        )),
+                        .title_bottom(match panel.focused_control {
+                            Some(control) => Line::styled(control.label(), t.colors.focused_row()),
+                            None => Line::from(" ←→ Actions · ↑↓ Scroll "),
+                        }),
                 ),
             area,
         );
@@ -440,7 +440,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
                         .borders(Borders::ALL)
                         .title(popup.title.as_str())
                         .title_bottom(if popup.lyrics_query.is_some() {
-                            " G search Google · ↑↓ scroll · Esc close "
+                            " Enter search · ↑↓ scroll · Esc close "
                         } else {
                             " ↑↓ scroll · Esc close "
                         }),
@@ -467,6 +467,23 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         render_confirm_dialog(frame, state, dialog);
     }
 
+    if !state.palette.open && matches!(state.popups.modal(), crate::app::state::Modal::Closed) {
+        let regions = state.hit_regions.borrow();
+        let button = state
+            .tui_library_button
+            .and_then(|button| button.area(&regions));
+        let links = regions
+            .detail_links
+            .iter()
+            .filter(|link| Some(link.destination) == state.tui_player_link)
+            .map(|link| link.area);
+        for rect in button.into_iter().chain(links) {
+            let area = rect.intersection(frame.area());
+            frame
+                .buffer_mut()
+                .set_style(area, t.colors.focused_row().underlined());
+        }
+    }
     if let Some(focus) = &state.tui_artist_focus
         && let Some(link) = state.hit_regions.borrow().artist_links.iter().find(|link| {
             link.key == focus.key
@@ -491,9 +508,16 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     if let Some(rect) = state.hit_regions.borrow().popup_close {
         frame.render_widget(
             Paragraph::new("×").style(
-                Style::default()
-                    .fg(t.colors.fg_accent)
-                    .bg(t.colors.bg_primary),
+                if state.tui_overlay_close.is_some()
+                    && state.tui_overlay_close
+                        == crate::app::tui_navigation::Overlay::current(state)
+                {
+                    t.colors.focused_row().bold()
+                } else {
+                    Style::default()
+                        .fg(t.colors.fg_accent)
+                        .bg(t.colors.bg_primary)
+                },
             ),
             rect,
         );
@@ -504,9 +528,26 @@ fn render_player_sync_column(frame: &mut Frame, state: &AppState, area: Rect) {
     use crate::app::player_sync;
     let colors = &theme().colors;
     let focused = !state.category_column_focused;
+    let title = match state.player_sync.phase.display() {
+        player_sync::Phase::Review { title, .. } => format!(" Review Sync · {title} "),
+        player_sync::Phase::Inventory { .. } => " On this player ".into(),
+        _ => " Audio Player ".into(),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Audio Player ")
+        .title(title)
+        .title_bottom(
+            if player_sync::webdav_filter(state).is_some()
+                && !matches!(
+                    state.player_sync.phase.display(),
+                    player_sync::Phase::Review { .. } | player_sync::Phase::Inventory { .. }
+                )
+            {
+                " ↑↓ Move · Enter Open · Space Select · / Filter · ← Back "
+            } else {
+                " ↑↓ Move · Enter Select · ← Back "
+            },
+        )
         .border_style(Style::default().fg(if focused {
             colors.border_focused
         } else {
@@ -518,46 +559,15 @@ fn render_player_sync_column(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     }
     state.hit_regions.borrow_mut().player_sync_column = Some(inner);
-    let mut details = Vec::new();
-    if player_sync::webdav_filter(state).is_some() {
-        details.push("/ Filter · Enter Open · Space Select · Left Back".into());
-    }
-    if let Some(size) = player_sync::playlist_size_label(state) {
-        details.push(size);
-    }
-    let connection = player_sync::connection(&state.player_sync);
-    if !connection.is_empty() {
-        details.push(connection);
-    }
-    let status = player_sync::status(state);
-    if !status.is_empty() {
-        details.push(status);
-    }
-    let details_height = (details.len() as u16).min(inner.height.saturating_sub(1));
-    for (index, detail) in details
-        .into_iter()
-        .take(usize::from(details_height))
-        .enumerate()
-    {
-        frame.render_widget(
-            Paragraph::new(detail).style(Style::default().fg(colors.fg_secondary)),
-            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-        );
-    }
     let rows = player_sync::column_rows(state);
     let active = state
         .player_sync
         .column_cursor
         .min(rows.len().saturating_sub(1));
-    let height = usize::from(inner.height.saturating_sub(details_height));
+    let height = usize::from(inner.height);
     let offset = (active + 1).saturating_sub(height);
     for (index, (label, command)) in rows.into_iter().enumerate().skip(offset).take(height) {
-        let rect = Rect::new(
-            inner.x,
-            inner.y + details_height + (index - offset) as u16,
-            inner.width,
-            1,
-        );
+        let rect = Rect::new(inner.x, inner.y + (index - offset) as u16, inner.width, 1);
         let style = if focused && index == active {
             Style::default()
                 .fg(colors.selection_text)
@@ -566,6 +576,14 @@ fn render_player_sync_column(frame: &mut Frame, state: &AppState, area: Rect) {
             Style::default().fg(colors.fg_primary)
         } else {
             Style::default().fg(colors.fg_muted)
+        };
+        let style = if focused
+            && matches!(command, Some(player_sync::Command::FocusFilter))
+            && (state.player_sync.report_filter_focused || state.player_sync.webdav_filter_focused)
+        {
+            style.underlined()
+        } else {
+            style
         };
         if let Some(command) = command {
             state
@@ -580,10 +598,16 @@ fn render_player_sync_column(frame: &mut Frame, state: &AppState, area: Rect) {
 
 fn sidebar_header(frame: &mut Frame, state: &AppState, col_area: Rect) {
     let t = theme();
+    use crate::app::tui_navigation::SidebarButton;
+    let focus = state
+        .tui_sidebar_header
+        .filter(|_| state.view == View::Browse);
     if !col_area.is_empty() {
         let toggle = Rect::new(col_area.x, col_area.y, 3.min(col_area.width), 1);
         frame.render_widget(
-            Paragraph::new(" ◧ ").style(if state.tui_sidebar_visible {
+            Paragraph::new(" ◧ ").style(if focus == Some(SidebarButton::Toggle) {
+                t.colors.focused_row().reversed().bold()
+            } else if state.tui_sidebar_visible {
                 t.colors.focused_row()
             } else {
                 Style::default().fg(t.colors.fg_secondary)
@@ -607,7 +631,9 @@ fn sidebar_header(frame: &mut Frame, state: &AppState, col_area: Rect) {
         } else {
             Rect::new(col_area.right() - 3, col_area.y, 3, 1)
         };
-        let style = if enabled {
+        let style = if enabled && focus == Some(SidebarButton::Back) {
+            t.colors.focused_row().underlined().bold()
+        } else if enabled {
             Style::default().fg(t.colors.fg_secondary)
         } else {
             Style::default().fg(t.colors.fg_muted).dim()
@@ -808,7 +834,7 @@ fn render_sidebar(
             format!("{icon} {label}")
         };
         let is_selected = i == state.category_column_index;
-        let show_cursor = is_focused && is_selected;
+        let show_cursor = is_focused && state.tui_sidebar_header.is_none() && is_selected;
         let show_active = !is_focused && is_active;
         let style = if show_cursor {
             t.colors.focused_row()
@@ -909,8 +935,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
     };
     let category_base_offset = state.browse_column_offset();
     let show_alphabet_strip = !search_selected && state.alphabet_strip_visible();
-    let strip_width = 0;
-    let usable_width = full_area.width.saturating_sub(sidebar_width + strip_width);
+    let usable_width = full_area.width.saturating_sub(sidebar_width);
     let ribbon_total = n_meaningful_miller + n_pane;
     let album_open = state
         .browse_nav()
@@ -930,7 +955,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         } else {
             n_pane
         })
-    } else if state.category_column_focused || state.alphabet_strip_focused {
+    } else if state.category_column_focused {
         0
     } else if let Some(nav) = state.browse_nav() {
         nav.focused_column.saturating_sub(category_base_offset)
@@ -1107,7 +1132,10 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
                     &row.label,
                     rect.width as usize,
                 ))
-                .style(style),
+                .style(
+                    t.library_row(if row.playlist_key.is_some() { index } else { 0 })
+                        .patch(style),
+                ),
                 rect,
             );
         }
@@ -1165,9 +1193,8 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         .saturating_sub(usize::from(pane_renders) + usize::from(child_renders));
     let miller_w = (n_visible_miller as u16) * col_width;
 
-    let content_area_x_offset = strip_width;
     let content_area = Rect {
-        x: full_area.x + cat_w + content_area_x_offset,
+        x: full_area.x + cat_w,
         y: full_area.y,
         width: miller_w,
         height: full_area.height,
@@ -1249,7 +1276,12 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
             .borrow()
             .miller_columns
             .as_ref()
-            .and_then(|regions| regions.columns.iter().find(|column| column.col_idx == 0))
+            .and_then(|regions| {
+                regions
+                    .columns
+                    .iter()
+                    .find(|column| column.col_idx == crate::app::alphabet::focused_column(state))
+            })
             .map(|column| column.area);
         if let Some(area) = artist_area.filter(|area| area.width >= 8) {
             render_alphabet_strip(
@@ -1288,7 +1320,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         // of the row, leaving the rest of the row empty.
         let rail_text = "\u{2581}".repeat(total_cells);
         let rail_area = Rect {
-            x: full_area.x + sidebar_width + strip_width,
+            x: full_area.x + sidebar_width,
             y: bar_y,
             width: usable_width,
             height: 1,
@@ -1299,7 +1331,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         // but still in the lower half of the row.
         let thumb_text = "\u{2584}".repeat(filled_w);
         let thumb_area = Rect {
-            x: full_area.x + sidebar_width + strip_width + filled_x as u16,
+            x: full_area.x + sidebar_width + filled_x as u16,
             y: bar_y,
             width: filled_w as u16,
             height: 1,
@@ -1312,7 +1344,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         state.hit_regions.borrow_mut().miller_h_scrollbar =
             Some(crate::app::presentation::MillerHScrollbar {
                 rail: rail_area,
-                thumb_x: full_area.x + sidebar_width + strip_width + filled_x as u16,
+                thumb_x: full_area.x + sidebar_width + filled_x as u16,
                 thumb_w: filled_w as u16,
                 total: ribbon_total,
                 visible: ribbon_visible,
@@ -1562,7 +1594,12 @@ fn render_folder_view(
                     height: area.height,
                 };
                 let block_tmp = Block::default().borders(Borders::ALL);
-                let inner_tmp = block_tmp.inner(col_area);
+                let mut inner_tmp = block_tmp.inner(col_area);
+                if col_idx == crate::app::alphabet::focused_column(state)
+                    && state.alphabet_strip_visible()
+                {
+                    inner_tmp.width = inner_tmp.width.saturating_sub(2);
+                }
                 let close_x = if col_idx > 0 && col_area.width >= 4 {
                     Some(Rect {
                         x: col_area.x + col_area.width.saturating_sub(3),
@@ -1653,7 +1690,12 @@ fn render_folder_view(
                     .title_style(Style::default().fg(title_color));
             }
 
-            let inner = block.inner(col_area);
+            let mut inner = block.inner(col_area);
+            if col_idx == crate::app::alphabet::focused_column(state)
+                && state.alphabet_strip_visible()
+            {
+                inner.width = inner.width.saturating_sub(2);
+            }
             frame.render_widget(block, col_area);
 
             // Tiny "x" close affordance for every drilled-in folder
@@ -1753,7 +1795,8 @@ fn render_folder_view(
                     let visible_items: Vec<ListItem> = display_items
                         .skip(scroll_offset)
                         .take(visible_height)
-                        .map(|(orig_idx, item)| {
+                        .enumerate()
+                        .map(|(offset, (orig_idx, item))| {
                             let is_selected = orig_idx == selected_idx;
 
                             // Check if this item is the currently playing track
@@ -1782,7 +1825,8 @@ fn render_folder_view(
                             } else {
                                 Style::default().fg(t.colors.fg_primary)
                             };
-                            ListItem::new(format!("{}{}", prefix, display_title)).style(style)
+                            ListItem::new(format!("{}{}", prefix, display_title))
+                                .style(t.library_row(scroll_offset + offset).patch(style))
                         })
                         .collect();
 
@@ -1839,11 +1883,13 @@ pub(crate) fn compute_art_grid_row(
     inner_width: u16,
     inner_height: u16,
     cell_width: f32,
+    artwork_size: u8,
 ) -> (u16, u16) {
-    let cover_height = ((super::layout::SMALL_ARTWORK / 20.).round() as u16)
-        .max(1)
-        .min(inner_height.saturating_sub(2))
-        .min((f32::from(inner_width.saturating_sub(2)) * cell_width / 20.) as u16);
+    let cover_height = ((super::layout::SMALL_ARTWORK / 20.).round() as u16
+        + u16::from(artwork_size))
+    .max(1)
+    .min(inner_height.saturating_sub(2))
+    .min((f32::from(inner_width.saturating_sub(2)) * cell_width / 20.) as u16);
 
     (
         (cover_height + 1).min(inner_height).max(1),
@@ -1893,202 +1939,43 @@ fn count_meaningful_miller_cols(state: &AppState) -> usize {
     if n == 0 && nav.loading { 1 } else { n }
 }
 
-/// Render the vertical alphabet jump strip.
-///
-/// 28 letters (`%`, `0`, `a..z`) split into **4 groups of 7**:
-/// `% 0 a b c d e | f g h i j k l | m n o p q r s | t u v w x y z`.
-/// Within a group the letters are tightly packed (one per row); the
-/// 3 inter-group gaps absorb whatever extra height the strip has
-/// beyond `28 + 3 = 31` rows so the four groups stay visually even
-/// while filling the available height.
-///
-/// When the strip is shorter than 31 rows we subsample one letter
-/// per row. Hit regions cover every row so a click in a gap still
-/// resolves to the nearest letter.
+/// Draw populated title buckets in display order. On short terminals, scroll the
+/// rail with keyboard focus so that each destination remains reachable.
 fn render_alphabet_strip(frame: &mut Frame, state: &AppState, area: Rect) {
-    use crate::app::handlers::helpers::ALPHABET_STRIP_LETTERS;
-    let t = theme();
-
-    let inner = area;
-    frame.render_widget(
-        Block::default().style(Style::default().bg(t.colors.bg_primary)),
-        area,
-    );
-
-    if inner.height == 0 || inner.width == 0 {
+    let sections =
+        crate::app::alphabet::sections(state, crate::app::alphabet::focused_column(state));
+    let height = usize::from(area.height);
+    if sections.is_empty() || height == 0 {
         return;
     }
-
-    // Sort-descending puts Z-named artists at the top of the list,
-    // so the strip mirrors that order: Z…A, then 9…0, then % at the
-    // bottom (the last sort key in the natural ordering).
-    let descending = state
-        .artist_nav
-        .columns
-        .first()
-        .is_some_and(|c| !c.sort_ascending);
-
-    let n = ALPHABET_STRIP_LETTERS.len();
-    let h = inner.height as usize;
-    let pad_left = inner.width.saturating_sub(1) / 2;
-
-    let glyph_for = |letter_idx: usize| -> String {
-        let ch = ALPHABET_STRIP_LETTERS[letter_idx];
-        match ch {
-            '0' => "0".to_string(),
-            '%' => "%".to_string(),
-            // The canonical foreign-character bucket key is `'文'`, but
-            // a CJK glyph is double-width and the TUI strip is only one
-            // cell wide internally — `'文'` would render as a clipped /
-            // invisible half-cell. Use Greek capital omega instead: a
-            // single-column glyph that's still clearly non-Latin and is
-            // commonly used as a "miscellaneous / everything-else"
-            // marker. The GUI strip has more room and renders `'文'`
-            // directly there.
-            '文' => "Ω".to_string(),
-            c => c.to_ascii_uppercase().to_string(),
-        }
+    let start = if state.alphabet_strip_focused {
+        (state.alphabet_strip_index + 1)
+            .saturating_sub(height)
+            .min(sections.len().saturating_sub(height))
+    } else {
+        0
     };
-    let style_for = |letter_idx: usize| -> Style {
-        let is_selected = state.view == View::Browse
-            && state.alphabet_strip_focused
-            && state.alphabet_strip_index == letter_idx;
-        if is_selected {
-            t.colors.focused_row()
+    let mut letters = Vec::new();
+    let visible = height.min(sections.len());
+    for (offset, section) in sections.iter().skip(start).take(visible).enumerate() {
+        let index = start + offset;
+        let y = offset * height.saturating_sub(1) / visible.saturating_sub(1).max(1);
+        let cell = Rect::new(area.x, area.y + y as u16, area.width, 1);
+        let style = if state.alphabet_strip_focused && state.alphabet_strip_index == index {
+            theme().colors.focused_row()
         } else {
-            Style::default().fg(t.colors.fg_muted)
-        }
-    };
-
-    // 4 even groups × 7 letters each cover indices 0..28 (% 0 a..z),
-    // plus a separate foreign-character bucket (`'文'`, index 28) sitting
-    // a gap below the last group.
-    const N_GROUPS: usize = 4;
-    const GROUP_SIZE: usize = 7;
-    const N_GAPS: usize = N_GROUPS; // gaps between groups + one before 文
-    const MAIN_LETTERS: usize = N_GROUPS * GROUP_SIZE; // 28
-    const EXTRA_LETTERS: usize = 1; // 文
-    const MIN_HEIGHT: usize = MAIN_LETTERS + EXTRA_LETTERS + N_GAPS; // 33
-
-    // Compute the row for each visual letter index. Returns a
-    // `Vec<usize>` of length `n` mapping visual_idx → row when there
-    // is room for the 4-group + foreign-bucket layout.
-    let letter_rows: Option<Vec<usize>> = if h >= MIN_HEIGHT {
-        let extra = h - MIN_HEIGHT;
-        // Distribute extra rows: half to inter-group gaps (so the
-        // groups visibly separate on tall strips), half to top/bottom
-        // padding (so the strip doesn't pin to top + bottom edges
-        // on very tall windows). When the extra is small, every
-        // available row goes to the gaps first.
-        let cap_gap_extra = extra.min(extra / 2 + (extra % 2));
-        let pad_total = extra - cap_gap_extra;
-        let pad_top = pad_total / 2;
-
-        let gap_avg = 1 + cap_gap_extra / N_GAPS;
-        let gap_extra = cap_gap_extra % N_GAPS;
-
-        let mut rows = Vec::with_capacity(n);
-        let mut row = pad_top;
-        for group in 0..N_GROUPS {
-            for _ in 0..GROUP_SIZE {
-                rows.push(row);
-                row += 1;
-            }
-            // After each group, leave a gap (including after the last
-            // group, which separates the 文 foreign bucket).
-            row += gap_avg + (if group < gap_extra { 1 } else { 0 });
-        }
-        // The lone foreign-bucket letter (文) sits below the gap.
-        rows.push(row);
-        Some(rows)
-    } else {
-        None
-    };
-
-    let mut letters_hit: Vec<(Rect, usize)> = Vec::with_capacity(h);
-
-    if let Some(rows) = letter_rows {
-        // Render each letter at its target row.
-        for (visual_idx, &row) in rows.iter().enumerate().take(n) {
-            let letter_idx = if descending {
-                n - 1 - visual_idx
-            } else {
-                visual_idx
-            };
-            if row < h {
-                let cell = Rect {
-                    x: inner.x,
-                    y: inner.y + row as u16,
-                    width: inner.width,
-                    height: 1,
-                };
-                let line = format!("{}{}", " ".repeat(pad_left as usize), glyph_for(letter_idx));
-                frame.render_widget(Paragraph::new(line).style(style_for(letter_idx)), cell);
-            }
-        }
-
-        // Build hit regions for every row by snapping each row to the
-        // nearest letter row. Avoids a binary search by walking
-        // forward through `rows` (which is monotonic).
-        let mut next_idx = 0usize;
-        for row in 0..h {
-            // Advance `next_idx` while the next letter is closer to
-            // `row` than the current one.
-            while next_idx + 1 < n {
-                let cur = rows[next_idx];
-                let nxt = rows[next_idx + 1];
-                let cur_dist = row.abs_diff(cur);
-                let nxt_dist = row.abs_diff(nxt);
-                if nxt_dist < cur_dist {
-                    next_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            let visual_idx = next_idx;
-            let letter_idx = if descending {
-                n - 1 - visual_idx
-            } else {
-                visual_idx
-            };
-            letters_hit.push((
-                Rect {
-                    x: inner.x,
-                    y: inner.y + row as u16,
-                    width: inner.width,
-                    height: 1,
-                },
-                letter_idx,
-            ));
-        }
-    } else {
-        // Strip is shorter than the 4-group minimum — subsample one
-        // letter per row. Each row both renders a glyph and is its
-        // own hit region.
-        for row in 0..h {
-            let visual_idx = (row * n) / h;
-            let letter_idx = if descending {
-                n - 1 - visual_idx
-            } else {
-                visual_idx
-            };
-            let cell = Rect {
-                x: inner.x,
-                y: inner.y + row as u16,
-                width: inner.width,
-                height: 1,
-            };
-            let line = format!("{}{}", " ".repeat(pad_left as usize), glyph_for(letter_idx));
-            frame.render_widget(Paragraph::new(line).style(style_for(letter_idx)), cell);
-            letters_hit.push((cell, letter_idx));
-        }
+            Style::default().fg(theme().colors.fg_muted)
+        };
+        let glyph = if section.letter == '文' {
+            'Ω'
+        } else {
+            section.letter
+        };
+        frame.render_widget(Paragraph::new(glyph.to_string()).style(style), cell);
+        letters.push((cell, index));
     }
-
-    let mut hr = state.hit_regions.borrow_mut();
-    hr.alphabet_strip = Some(crate::app::presentation::AlphabetStripRegions {
-        area,
-        letters: letters_hit,
-    });
+    state.hit_regions.borrow_mut().alphabet_strip =
+        Some(crate::app::presentation::AlphabetStripRegions { area, letters });
 }
 
 /// Track details with pinned playback controls, artwork, metadata and similar tracks.
@@ -2240,10 +2127,11 @@ pub(crate) fn render_track_details_pane(
     let artist_line = lines.len();
     lines.push((
         Style::default().fg(t.colors.fg_secondary),
-        truncate_middle(track.track_artist(), max_w),
+        truncate_middle(&state.library.compilations.artist_label(track), max_w),
     ));
     lines.push((Style::default(), String::new()));
-    let rows = crate::app::details::track_rows(track);
+    let rows =
+        crate::app::details::track_rows(track, &state.library.compilations.artist_label(track));
     let indent = rows
         .iter()
         .map(|(label, _)| label.len() + 2)
@@ -2280,13 +2168,18 @@ pub(crate) fn render_track_details_pane(
     let info_bot: u16 = info_top.saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX));
     let header_y: u16 = info_bot.saturating_add(1); // 1-row gap after info
     let list_y: u16 = header_y.saturating_add(1);
-    let similar_result = state.track_pane_similar.get(&track.rating_key);
-    let similar_data = similar_result
-        .filter(|_| !state.track_pane_similar_loading.contains(&track.rating_key))
+    let loading_similar = state.track_pane_similar_loading.contains(&track.rating_key);
+    let similar_data = state
+        .track_pane_similar
+        .get(&track.rating_key)
+        .filter(|_| !loading_similar)
         .and_then(|result| result.as_ref().ok());
-    let similar_count: u16 = similar_data
-        .map(|v| u16::try_from(v.len().saturating_mul(2).max(1)).unwrap_or(u16::MAX))
-        .unwrap_or(1); // "Loading…" placeholder occupies 1 row
+    let show_similar = show_similar
+        && !state.downloads.is_offline()
+        && (loading_similar || similar_data.is_some_and(|tracks| !tracks.is_empty()));
+    let similar_count = similar_data.map_or(1, |tracks| {
+        u16::try_from(tracks.len().saturating_mul(2)).unwrap_or(u16::MAX)
+    });
     let content_h: u16 = if show_similar {
         list_y.saturating_add(similar_count)
     } else {
@@ -2451,20 +2344,6 @@ pub(crate) fn render_track_details_pane(
 
         // Similar rows (or placeholder).
         match similar_data {
-            Some(list) if list.is_empty() => {
-                if let Some(sy) = to_screen(list_y) {
-                    frame.render_widget(
-                        Paragraph::new("(no similar tracks found)")
-                            .style(Style::default().fg(t.colors.fg_muted)),
-                        Rect {
-                            x: inner.x,
-                            y: sy,
-                            width: body_w,
-                            height: 1,
-                        },
-                    );
-                }
-            }
             Some(list) => {
                 for (i, sim) in list.iter().enumerate() {
                     let cy = list_y.saturating_add((i as u16).saturating_mul(2));
@@ -2490,7 +2369,7 @@ pub(crate) fn render_track_details_pane(
                         let style = if selected {
                             t.colors.focused_row()
                         } else {
-                            Style::default().fg(color)
+                            t.library_row(i).fg(color)
                         };
                         frame.render_widget(Paragraph::new(shown).style(style), row);
                         similar_rows.push((row, i));
@@ -2500,14 +2379,8 @@ pub(crate) fn render_track_details_pane(
             None => {
                 if let Some(sy) = to_screen(list_y) {
                     frame.render_widget(
-                        Paragraph::new(
-                            crate::app::details::related_message(
-                                similar_result,
-                                state.track_pane_similar_loading.contains(&track.rating_key),
-                            )
-                            .unwrap_or_default(),
-                        )
-                        .style(Style::default().fg(t.colors.fg_muted)),
+                        Paragraph::new("Loading similar music…")
+                            .style(Style::default().fg(t.colors.fg_muted)),
                         Rect {
                             x: inner.x,
                             y: sy,
@@ -2643,7 +2516,9 @@ fn render_browse_miller_columns(
             };
             let block_tmp = Block::default().borders(Borders::ALL);
             let mut inner_tmp = block_tmp.inner(col_area);
-            if col_idx == 0 && state.alphabet_strip_visible() {
+            if col_idx == crate::app::alphabet::focused_column(state)
+                && state.alphabet_strip_visible()
+            {
                 inner_tmp.width = inner_tmp.width.saturating_sub(2);
             }
             if widgets::column_header::has_content_row(col) {
@@ -2678,8 +2553,8 @@ fn render_browse_miller_columns(
                         .saturating_sub(text.height as usize)
                 }),
                 rows_per_item: if is_two_row { 2 } else { 1 },
-                is_art_mode: col.artwork_visible
-                    || crate::app::view_options::album_grid(state, col_idx),
+                is_art_mode: (col.artwork_visible && !col.has_album_details())
+                    || crate::app::view_options::library_grid(state, col_idx),
                 view_options: (state.column_options_type(col_idx).is_some()
                     && col_area.width >= 10)
                     .then(|| {
@@ -2747,7 +2622,7 @@ fn render_browse_miller_columns(
         let title = if is_root {
             format!(" {}{} ", capitalized(root_title), sort_suffix)
         } else if !col.title.is_empty() {
-            if col.grouped_by_album {
+            if col.grouped_by_album() {
                 format!(" Albums - {}{} ", col.title, sort_suffix)
             } else {
                 format!(" {}{} ", capitalized(&col.title), sort_suffix)
@@ -2755,13 +2630,7 @@ fn render_browse_miller_columns(
         } else {
             String::new()
         };
-        // Description results expose the same save command as the palette at
-        // the top of the column, without consuming a track row or changing hit tests.
-        let save_description =
-            col_idx == 1 && crate::app::sources::audiomuse::description_results(state).is_some();
-        let title = if save_description {
-            " [Save as playlist] ".to_owned()
-        } else if col
+        let title = if col
             .items
             .iter()
             .any(|item| matches!(item, BrowseItem::Description { .. }))
@@ -2813,7 +2682,8 @@ fn render_browse_miller_columns(
         }
 
         let mut full_inner = block.inner(col_area);
-        if col_idx == 0 && state.alphabet_strip_visible() {
+        if col_idx == crate::app::alphabet::focused_column(state) && state.alphabet_strip_visible()
+        {
             full_inner.width = full_inner.width.saturating_sub(2);
         }
         frame.render_widget(block, col_area);
@@ -2846,15 +2716,6 @@ fn render_browse_miller_columns(
                 );
             }
         }
-        if save_description && col_area.width >= 6 {
-            state.hit_regions.borrow_mut().description_save = Some(Rect::new(
-                col_area.x + 1,
-                col_area.y,
-                20.min(col_area.width.saturating_sub(5)),
-                1,
-            ));
-        }
-
         // Tiny "x" close affordance in the top-right corner of every
         // closeable column (everything past the hidden root prefix).
         // Painted directly over the border so it rides on top of the
@@ -3019,9 +2880,12 @@ fn render_browse_miller_columns(
             continue;
         }
 
-        let grid = crate::app::view_options::album_grid(state, col_idx);
+        let grid = crate::app::view_options::library_grid(state, col_idx);
         let columns = if grid && inner.width >= 12 && inner.height >= 2 {
-            crate::app::view_options::terminal_grid_columns(inner.width)
+            crate::app::view_options::terminal_album_grid_columns(
+                inner.width,
+                crate::app::view_options::artwork_size(state, col_idx),
+            )
         } else {
             1
         };
@@ -3030,7 +2894,7 @@ fn render_browse_miller_columns(
             .borrow_mut()
             .album_grids
             .push((col_idx, columns, inner));
-        if col.artwork_visible || grid {
+        if (col.artwork_visible && !col.has_album_details()) || grid {
             let col_filter = per_col_result;
             render_album_art_grid(
                 frame,
@@ -3152,6 +3016,7 @@ fn render_browse_miller_columns(
                     .take(visible_item_count)
                     .enumerate()
                     .map(|(visible_pos, (orig_idx, item))| {
+                        let band = t.library_row(scroll_offset + visible_pos);
                         // When the cursor parks on the synthetic
                         // Play row, no real item should render as
                         // "selected" — the play row owns the
@@ -3164,7 +3029,7 @@ fn render_browse_miller_columns(
                             let title = crate::util::truncate_middle(item.title(), width);
                             let text = if is_two_row { vec![Line::from(title), Line::from(status)] }
                                 else { vec![Line::from(crate::util::truncate_middle(&format!("{title} · {status}"), width))] };
-                            return ListItem::new(text).style(Style::default().fg(t.colors.fg_muted)
+                            return ListItem::new(text).style(band.fg(t.colors.fg_muted)
                                 .add_modifier(if is_selected { Modifier::UNDERLINED } else { Modifier::empty() }));
                         }
 
@@ -3255,6 +3120,9 @@ fn render_browse_miller_columns(
                         if is_two_row {
                             // Determine subtitle content based on item type
                             let subtitle_content = match item {
+                                BrowseItem::Track { artist_name, .. } if matches!(col.play_all_row, Some(crate::app::state::PlayAllRow::Album { .. })) => {
+                                    artist_name.clone().unwrap_or_default()
+                                }
                                 BrowseItem::Track { artist_name, album_name, year, .. } => {
                                     match (artist_name.as_ref(), album_name.as_ref()) {
                                         (Some(a), Some(b)) => {
@@ -3359,7 +3227,7 @@ fn render_browse_miller_columns(
                                     line1,
                                     Line::from(Span::styled(format!("     {}", subtitle_display), line2_fg)),
                                 ]);
-                                ListItem::new(text).style(item_bg)
+                                ListItem::new(text).style(band.patch(item_bg))
                             } else {
                                 // Non-track/album item in a two-row column (handle gracefully)
                                 let style = if is_selected && is_focused {
@@ -3371,7 +3239,7 @@ fn render_browse_miller_columns(
                                 } else {
                                     Style::default().fg(t.colors.fg_primary)
                                 };
-                                ListItem::new(format!("{}{}", prefix, display_text)).style(style)
+                                ListItem::new(format!("{}{}", prefix, display_text)).style(band.patch(style))
                             }
                         } else {
                             let style = if is_selected && is_focused {
@@ -3398,9 +3266,9 @@ fn render_browse_miller_columns(
                             if let Some(ref dur) = dur_str {
                                 let title_chars = display_text.chars().count();
                                 let pad = title_width.saturating_sub(title_chars);
-                                ListItem::new(format!("{}{}{} {}", prefix, display_text, " ".repeat(pad), dur)).style(style)
+                                ListItem::new(format!("{}{}{} {}", prefix, display_text, " ".repeat(pad), dur)).style(band.patch(style))
                             } else {
-                                ListItem::new(format!("{}{}", prefix, display_text)).style(style)
+                                ListItem::new(format!("{}{}", prefix, display_text)).style(band.patch(style))
                             }
                         }
                     })
@@ -3422,7 +3290,13 @@ fn render_browse_miller_columns(
                         )
                         .intersection(inner);
                         frame.render_widget(
-                            Paragraph::new(" × ").style(Style::default().fg(t.colors.fg_muted)),
+                            Paragraph::new(" × ").style(
+                                if state.tui_cancel_download.as_deref() == Some(id) {
+                                    t.colors.focused_row()
+                                } else {
+                                    Style::default().fg(t.colors.fg_muted)
+                                },
+                            ),
                             rect,
                         );
                         state
@@ -3639,17 +3513,20 @@ fn render_album_art_grid(
         )
     }
 
-    if crate::app::view_options::album_grid(state, col_idx)
+    if crate::app::view_options::library_grid(state, col_idx)
         && inner.width >= 12
         && inner.height >= 2
     {
         let grid = crate::app::view_options::AlbumGrid {
             first: (0..total_items)
                 .take_while(|&i| {
-                    item_at(i).is_some_and(|(_, item)| !matches!(item, BrowseItem::Album { .. }))
+                    item_at(i).is_some_and(|(_, item)| !crate::app::view_options::grid_item(item))
                 })
                 .count(),
-            columns: crate::app::view_options::terminal_grid_columns(inner.width),
+            columns: crate::app::view_options::terminal_album_grid_columns(
+                inner.width,
+                crate::app::view_options::artwork_size(state, col_idx),
+            ),
         };
         let album_bands = grid.band(total_items - 1) + 1;
         let artists = col
@@ -3658,7 +3535,14 @@ fn render_album_art_grid(
             .filter(|_| display_indices.is_none())
             .map_or(&[][..], |header| header.document.related_artists.as_slice());
         let bands = album_bands + artists.len().div_ceil(grid.columns);
-        let height = inner.height.min(crate::ui::layout::ALBUM_TILE_ROWS);
+        let height = if col.artwork_visible {
+            inner.height.min(
+                crate::ui::layout::ALBUM_TILE_ROWS
+                    + 3 * u16::from(crate::app::view_options::artwork_size(state, col_idx)),
+            )
+        } else {
+            inner.height.min(3)
+        };
         let selected = display_indices
             .and_then(|v| v.iter().position(|&i| i == col.selected_index))
             .unwrap_or(col.selected_index);
@@ -3708,7 +3592,11 @@ fn render_album_art_grid(
             let pinned = band < grid.first;
             let full_height = (band_y(band + 1) - band_y(band)) as u16;
             let heading = u16::from(band == album_bands && full_height > height);
-            let art_height = height.saturating_sub(3).max(1);
+            let art_height = if col.artwork_visible {
+                height.saturating_sub(3).max(1)
+            } else {
+                0
+            };
             let minimum = if pinned { 1 } else { heading + art_height + 1 };
             let h = full_height.min(inner.bottom() - y);
             if h < minimum {
@@ -3763,7 +3651,7 @@ fn render_album_art_grid(
                     Style::default().fg(t.colors.fg_primary)
                 };
                 frame.render_widget(Block::default().style(style), tile);
-                if !pinned && h > 1 {
+                if !pinned && art_height > 0 && h > 1 {
                     let art_width = width.min(art_height * 2);
                     let art = Rect::new(
                         tile.x + (width - art_width) / 2,
@@ -3782,7 +3670,11 @@ fn render_album_art_grid(
                         super::artwork::render_placeholder(
                             frame,
                             art,
-                            super::artwork::Placeholder::Album,
+                            if matches!(item, BrowseItem::Artist { .. }) {
+                                super::artwork::Placeholder::Artist
+                            } else {
+                                super::artwork::Placeholder::Album
+                            },
                         );
                     }
                 }
@@ -3836,7 +3728,14 @@ fn render_album_art_grid(
     // Single source of truth for the art-grid row height — both the
     // renderer and the mouse hit-test go through `compute_art_grid_row`.
     let (art_row_height, art_width) = album.map_or_else(
-        || compute_art_grid_row(inner.width, inner.height, state.cell_width()),
+        || {
+            compute_art_grid_row(
+                inner.width,
+                inner.height,
+                state.cell_width(),
+                crate::app::view_options::artwork_size(state, col_idx),
+            )
+        },
         |page| page.art_row,
     );
 
@@ -3987,9 +3886,13 @@ fn render_album_art_grid(
                 1,
             )
         };
-        if is_selected {
+        {
             frame.render_widget(
-                Block::default().style(selection_style),
+                Block::default().style(if is_selected {
+                    selection_style
+                } else {
+                    t.library_row(display_idx)
+                }),
                 Rect::new(inner.x, row_y, inner.width, row_height),
             );
         }
@@ -4020,7 +3923,9 @@ fn render_album_art_grid(
             let mosaic_key = crate::app::artwork_mosaic::key(item);
             let art_key = mosaic_key.as_deref().or(match item {
                 BrowseItem::Album { key, .. } => Some(key.as_str()),
-                BrowseItem::Artist { key, .. } => Some(key.as_str()),
+                BrowseItem::Artist { key, .. } | BrowseItem::Track { key, .. } => {
+                    Some(key.as_str())
+                }
                 BrowseItem::ArtistInfo { artist_key, .. } => Some(artist_key.as_str()),
                 _ => None,
             });
@@ -4279,7 +4184,7 @@ fn render_managed_libraries(frame: &mut Frame, state: &AppState, area: Rect) {
             && state.settings_state.focus == crate::app::state::SettingsFocus::Content;
         let style = if is_selected { selected() } else { paper() };
         let name = match entry {
-            crate::app::sources::LibraryChoice::Navidrome { name, .. } => name.clone(),
+            crate::app::sources::LibraryChoice::Navidrome { source } => source.name.clone(),
             _ => entry.label(),
         };
         rows.push((lines.len(), index));
@@ -4398,7 +4303,7 @@ fn render_artist_bio_popup(frame: &mut Frame, state: &AppState) {
     let hint = if popup.google_focused {
         " ↑ back · Enter search · G search · Esc close "
     } else if popup.document.source_url.is_some() {
-        " ↑↓ scroll · click artist: library · Tab button · ←→ photos · B source · G search · Esc close "
+        " ↑↓ scroll · click artist: library · Tab button · ←→ photos · Enter source · G search · Esc close "
     } else {
         " ↑↓ scroll · click artist: library · Tab button · G search · Esc close "
     };

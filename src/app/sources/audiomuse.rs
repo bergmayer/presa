@@ -17,7 +17,9 @@ pub struct State {
 }
 pub const SYNC_SLOT: &str = "audiomuse-sync";
 pub fn key(session: &navidrome::Session) -> String {
-    super::sonic::nav_key(&session.source, &session.client.folder)
+    session
+        .source
+        .analysis_key(session.client.folder.as_deref())
 }
 pub fn connection(state: &AppState) -> Option<&Connection> {
     state
@@ -702,7 +704,7 @@ pub async fn dispatch(
             {
                 let action_type = InputDialogAction::SaveDescriptionPlaylist {
                     library_key: key(session),
-                    tracks: column.tracks.clone(),
+                    tracks: column.tracks.to_vec(),
                 };
                 let name: String = column.title.chars().take(120).collect();
                 state.popups.close_all();
@@ -941,10 +943,10 @@ pub async fn dispatch(
             }
         }
         Command::Configure(choice) => {
-            let LibraryChoice::Navidrome { source, folder, .. } = choice else {
+            let LibraryChoice::Navidrome { source } = choice else {
                 return Ok(vec![]);
             };
-            let library_key = super::sonic::nav_key(&source, &folder);
+            let library_key = source.analysis_key(None);
             let saved = state.sources.audiomuse.connections.get(&library_key);
             state
                 .popups

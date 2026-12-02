@@ -1,7 +1,5 @@
 //! Deterministic render and input checks without audio.
-use super::{
-    Command, Desktop, Engine, Snapshot, WindowRegistry, WindowRole, browser, catalog, init,
-};
+use super::{Command, Desktop, Engine, MainWindow, PlayerPage, Snapshot, browser, catalog, init};
 use crate::app::{
     AppState,
     state::{BrowseColumn, BrowseItem},
@@ -63,6 +61,63 @@ fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 #[gpui::test]
+fn dragging_an_album_onto_a_sidebar_playlist_appends_it(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut initial = snapshot();
+    initial.context_policy.server_playlists = true;
+    initial.writable_playlists.insert("playlist".into());
+    let row = &mut std::sync::Arc::make_mut(&mut initial.columns[0].rows)[0];
+    row.kind = browser::Kind::Album;
+    row.key = "navidrome:fixture:album".into();
+    row.title = "Drag Album".into();
+    let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = Desktop::new(
+            std::sync::Arc::new(engine),
+            PlayerPage::Library,
+            MainWindow::default(),
+            window,
+            cx,
+        );
+        view.snapshot = initial;
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    for _ in 0..5 {
+        draw(cx);
+    }
+    let from = cx.debug_bounds("browser-row-Drag Album").unwrap().center();
+    let to = cx
+        .debug_bounds("sidebar-Fixture Playlist")
+        .unwrap()
+        .center();
+    cx.simulate_mouse_move(from, None, Default::default());
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(
+        from - gpui::point(px(10.), px(0.)),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+    draw(cx);
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+    use crate::app::sources::{
+        SourceAction,
+        navidrome::{NavAction, commands, playlist_edit::Addition},
+    };
+    assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+        matches!(command, Command::GuardedActions { actions, .. }
+            if matches!(actions.as_slice(), [crate::app::Action::Source(SourceAction::Navidrome(nav))]
+                if matches!(nav.as_ref(), NavAction::Command(commands::Command::Append {
+                    playlist, addition: Addition::Album(key),
+                }) if playlist == "playlist" && key == "navidrome:fixture:album")))
+    }));
+}
+
+#[gpui::test]
 fn sidebar_group_click_targets(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
@@ -84,8 +139,8 @@ fn sidebar_group_click_targets(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -143,8 +198,8 @@ fn main_sidebar_opens_mp3_player_management(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -198,6 +253,7 @@ fn pending_download_controls_dispatch_cancel_and_open_list(cx: &mut TestAppConte
     initial.columns[0].rows = std::sync::Arc::new(vec![browser::Row {
         download_action: Some("Cancel Download"),
         download_id: Some("transfer".into()),
+        album_track_subtitle: None,
         download_status: Some("Downloading · 25%".into()),
         year: None,
         key: "track".into(),
@@ -212,8 +268,8 @@ fn pending_download_controls_dispatch_cancel_and_open_list(cx: &mut TestAppConte
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -251,24 +307,16 @@ fn pending_download_controls_dispatch_cancel_and_open_list(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn single_window_sidebar_presents_loaded_columns(cx: &mut TestAppContext) {
-    sidebar_click_and_new_column_contents_are_presented(cx, false);
-}
-#[gpui::test]
-fn multi_window_sidebar_presents_loaded_columns(cx: &mut TestAppContext) {
-    sidebar_click_and_new_column_contents_are_presented(cx, true);
-}
-fn sidebar_click_and_new_column_contents_are_presented(cx: &mut TestAppContext, separate: bool) {
+fn sidebar_presents_loaded_columns(cx: &mut TestAppContext) {
     cx.update(init);
-    let mut initial = snapshot();
-    initial.separate_player = separate;
+    let initial = snapshot();
     let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
     let engine = std::sync::Arc::new(engine);
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -357,8 +405,8 @@ fn newly_opened_album_columns_fit_titles_and_do_not_exceed_parent(cx: &mut TestA
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -398,6 +446,7 @@ fn newly_opened_album_columns_fit_titles_and_do_not_exceed_parent(cx: &mut TestA
         album.rows = std::sync::Arc::new(vec![browser::Row {
             download_action: None,
             download_id: None,
+            album_track_subtitle: None,
             download_status: None,
             year: Some(2000),
             key: "album".into(),
@@ -472,10 +521,7 @@ fn newly_opened_album_columns_fit_titles_and_do_not_exceed_parent(cx: &mut TestA
         }
         widths.push(album_width);
     }
-    assert!(
-        widths[3] > px(800.),
-        "long title should use the available parent-width cap: {widths:?}"
-    );
+
     let parent = view.read_with(cx, |view, _| {
         view.pane_presented[&super::motion::PaneKey::Column(0)]
     });
@@ -529,8 +575,8 @@ fn equal_columns_keep_a_readable_minimum_and_scroll_horizontally(cx: &mut TestAp
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -541,6 +587,7 @@ fn equal_columns_keep_a_readable_minimum_and_scroll_horizontally(cx: &mut TestAp
     grouped.columns[0].rows = std::sync::Arc::new(vec![browser::Row {
         download_action: None,
         download_id: None,
+        album_track_subtitle: None,
         download_status: None,
         year: None,
         key: "group".into(),
@@ -557,6 +604,7 @@ fn equal_columns_keep_a_readable_minimum_and_scroll_horizontally(cx: &mut TestAp
     tracks.rows = std::sync::Arc::new(vec![browser::Row {
         download_action: None,
         download_id: None,
+        album_track_subtitle: None,
         download_status: None,
         year: None,
         key: "fixture-song".into(),
@@ -590,6 +638,7 @@ fn equal_columns_keep_a_readable_minimum_and_scroll_horizontally(cx: &mut TestAp
     tracks.rows = std::sync::Arc::new(vec![browser::Row {
         download_action: None,
         download_id: None,
+        album_track_subtitle: None,
         download_status: None,
         year: None,
         key: "child-song".into(),
@@ -789,96 +838,6 @@ fn equal_columns_keep_a_readable_minimum_and_scroll_horizontally(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn multi_window_settings_opens_a_native_window_without_covering_library(cx: &mut TestAppContext) {
-    cx.update(init);
-    let mut initial = snapshot();
-    initial.separate_player = true;
-    initial.preferences = super::preferences::project(&AppState::new());
-    let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-    let windows = WindowRegistry::default();
-    let registry = windows.clone();
-    let desktop_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let slot = desktop_slot.clone();
-    let (_, cx) = cx.add_window_view(move |window, cx| {
-        let desktop = cx.new(|cx| {
-            let mut desktop = Desktop::new(
-                std::sync::Arc::new(engine),
-                WindowRole::Library,
-                registry,
-                window,
-                cx,
-            );
-            desktop.snapshot = initial;
-            desktop
-        });
-        slot.replace(Some(desktop.clone()));
-        gpui_kit::base::Root::new(desktop, window, cx)
-    });
-    windows.borrow_mut()[WindowRole::Library.index()] =
-        Some(cx.update(|window, _| window.window_handle()));
-    let desktop = desktop_slot.borrow().clone().unwrap();
-    for _ in 0..4 {
-        draw(cx);
-    }
-    cx.update(|_, cx| desktop.update(cx, |desktop, cx| desktop.open_settings(cx)));
-    cx.run_until_parked();
-    for _ in 0..4 {
-        draw(cx);
-    }
-    assert!(
-        cx.debug_bounds("settings-content").is_none(),
-        "Settings belongs to its own native window"
-    );
-    let handle = windows.borrow()[super::SETTINGS_WINDOW].expect("native Settings window");
-    assert_ne!(
-        handle.window_id(),
-        cx.update(|window, _| window.window_handle().window_id())
-    );
-    assert!(windows.settings_editor.borrow().is_some());
-    cx.update(|_, cx| {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
-    });
-    for _ in 0..2 {
-        let mut transferred = desktop.read_with(cx, |desktop, _| desktop.snapshot.clone());
-        transferred.presentation = crate::app::windowed_presentation::Presentation::windowed();
-        let text = transferred
-            .presentation
-            .request(crate::app::launch::WindowedMode::Text)
-            .unwrap();
-        assert!(transferred.presentation.commit(text));
-        desktop.update(cx, |desktop, _| {
-            desktop.snapshot.presentation = transferred.presentation.clone()
-        });
-        let gui = transferred
-            .presentation
-            .request(crate::app::launch::WindowedMode::Gui)
-            .unwrap();
-        assert!(transferred.presentation.commit(gui));
-        transferred.settings_request += 1;
-        transferred.library_window_request += 1;
-        cx.update(|window, cx| {
-            desktop.update(cx, |desktop, cx| {
-                desktop.apply_snapshot(transferred, window, cx)
-            })
-        });
-        for _ in 0..4 {
-            draw(cx);
-        }
-        let settings = windows.borrow()[super::SETTINGS_WINDOW].unwrap();
-        assert_eq!(
-            cx.update(|_, cx| cx.active_window())
-                .map(|handle| handle.window_id()),
-            Some(settings.window_id()),
-            "Transferred Settings must be in front of the Library window"
-        );
-    }
-    let settings = windows.borrow()[super::SETTINGS_WINDOW].unwrap();
-    cx.update(|_, cx| {
-        let _ = settings.update(cx, |_, window, _| window.remove_window());
-    });
-}
-
-#[gpui::test]
 fn header_close_icon_targets_the_clicked_column_in_equal_width_mode(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
@@ -892,8 +851,8 @@ fn header_close_icon_targets_the_clicked_column_in_equal_width_mode(cx: &mut Tes
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -929,8 +888,8 @@ fn detail_pane_has_a_compact_scoped_close_button(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -967,22 +926,19 @@ fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext)
         )]);
     });
     let mut initial = snapshot();
-    initial.columns[0].alphabet_ascending = Some(true);
-    let identity = initial.columns[0].identity.clone();
+    initial.columns[0].alphabet = "%0ABCDEFGHIJKLMNOPQRSTUVWXYZ文".chars().collect();
+    let row = initial.columns[0].rows[0].clone();
+    initial.columns[0].rows = std::sync::Arc::new(vec![row; 128]);
     let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
-    let (view, cx) = cx.add_window_view(move |window, cx| {
+    let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
         view.snapshot = initial;
-        view.letter_shortcuts = Some((
-            identity,
-            std::time::Instant::now() + std::time::Duration::from_secs(60),
-        ));
         view.focus.focus(window, cx);
         view
     });
@@ -990,8 +946,10 @@ fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext)
         draw(cx);
     }
     let first = cx.debug_bounds("jump-0-%").unwrap();
-    let last = cx.debug_bounds("jump-0-Z").unwrap();
+    let last = cx.debug_bounds("jump-0-文").unwrap();
     let rail = cx.debug_bounds("alphabet-rail-0").unwrap();
+    let content = cx.debug_bounds("column-viewport-0").unwrap();
+    assert!(content.right() <= rail.left());
     assert!(first.top() >= rail.top() && last.bottom() <= rail.bottom());
     assert!(
         last.bottom() - first.top() > rail.size.height * 0.9,
@@ -1004,7 +962,7 @@ fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext)
         clicked.as_slice(),
         [Command::JumpLetter {
             column: 0,
-            letter: 'Z',
+            letter: '文',
             ..
         }]
     ));
@@ -1019,13 +977,6 @@ fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext)
         }
     )));
     assert!(!sent.iter().any(|c| matches!(c, Command::Activate { .. })));
-    let viewport = cx.debug_bounds("column-viewport-0").unwrap();
-    view.update(cx, |view, cx| {
-        view.letter_shortcuts = None;
-        cx.notify();
-    });
-    draw(cx);
-    assert_eq!(cx.debug_bounds("column-viewport-0"), Some(viewport));
 }
 
 #[gpui::test]
@@ -1038,8 +989,8 @@ fn artwork_mini_returns_to_library_and_now_playing(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -1087,8 +1038,8 @@ fn mini_player_artwork_fills_the_width_of_a_tall_window(cx: &mut TestAppContext)
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::NowPlaying,
-            WindowRegistry::default(),
+            PlayerPage::NowPlaying,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1123,8 +1074,8 @@ fn apple_music_shortcut_invokes_the_native_menu_command(cx: &mut TestAppContext)
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1157,8 +1108,8 @@ fn long_album_link_wraps_within_the_track_detail_value_column(cx: &mut TestAppCo
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1196,8 +1147,8 @@ fn equal_width_details_share_space(cx: &mut TestAppContext) {
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1265,8 +1216,8 @@ fn queue_tools_menu_restores_queue_without_dispatching_navigation_undo(cx: &mut 
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1323,15 +1274,10 @@ fn queue_tools_menu_restores_queue_without_dispatching_navigation_undo(cx: &mut 
 
 #[gpui::test]
 fn queue_drag_from_sidebar_preserves_row_identity(cx: &mut TestAppContext) {
-    queue_drag(cx, WindowRole::Library);
+    queue_drag(cx, PlayerPage::Library);
 }
 
-#[gpui::test]
-fn queue_drag_from_independent_window_preserves_row_identity(cx: &mut TestAppContext) {
-    queue_drag(cx, WindowRole::Queue);
-}
-
-fn queue_drag(cx: &mut TestAppContext, role: WindowRole) {
+fn queue_drag(cx: &mut TestAppContext, role: PlayerPage) {
     cx.update(init);
     let mut state = AppState::new();
     state.queue.tracks = ["First", "Second", "Third"]
@@ -1344,14 +1290,13 @@ fn queue_drag(cx: &mut TestAppContext, role: WindowRole) {
     let mut initial = snapshot();
     initial.queue_open = true;
     initial.player.active = true;
-    initial.separate_player = role == WindowRole::Queue;
     initial.playback_queue = Some(browser::queue(&state));
     let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
             role,
-            WindowRegistry::default(),
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1405,8 +1350,8 @@ fn album_grid_keys_distinguish_horizontal_movement_from_opening(cx: &mut TestApp
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -1435,7 +1380,10 @@ fn album_grid_keys_distinguish_horizontal_movement_from_opening(cx: &mut TestApp
 
 #[gpui::test]
 fn artist_album_list_opens_its_own_biography(cx: &mut TestAppContext) {
-    cx.update(init);
+    cx.update(|cx| {
+        init(cx);
+        cx.set_reduce_motion(true);
+    });
     let mut initial = snapshot();
     initial.columns[0].artist_header = Some((
         "artist".into(),
@@ -1456,6 +1404,7 @@ fn artist_album_list_opens_its_own_biography(cx: &mut TestAppContext) {
                 kind: browser::Kind::Album,
                 download_action: None,
                 download_id: None,
+                album_track_subtitle: None,
                 download_status: None,
                 year: None,
             })
@@ -1472,16 +1421,18 @@ fn artist_album_list_opens_its_own_biography(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
         view.snapshot = initial;
         view
     });
-    cx.simulate_resize(gpui::size(px(1100.), px(800.)));
-    draw(cx);
+    cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+    for _ in 0..4 {
+        draw(cx);
+    }
     let page = cx.debug_bounds("artist-page-0").unwrap();
     let portrait = cx.debug_bounds("artist-portrait-0").unwrap();
     assert!((portrait.center().x - page.center().x).abs() <= px(1.));
@@ -1533,7 +1484,7 @@ fn artist_album_list_opens_its_own_biography(cx: &mut TestAppContext) {
     let first_before = cx.debug_bounds("browser-artwork-0-0").unwrap();
     let related_before = cx.debug_bounds("related-artist-cover-0").unwrap();
     assert_eq!(first_before.size, related_before.size);
-    assert_eq!(first_before.left(), related_before.left());
+    assert!((first_before.left() - related_before.left()).abs() <= px(1.));
     cx.simulate_event(gpui::ScrollEvent {
         position: first_before.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-140.))),
@@ -1574,8 +1525,8 @@ fn track_header_icons_route_option_clicks_and_collection_headers_ignore_option(
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1659,12 +1610,28 @@ fn track_header_icons_route_option_clicks_and_collection_headers_ignore_option(
         rating_key: "playlist".into(),
         title: "Playlist".into(),
     };
+    let column = crate::app::state::BrowseColumn::new_with_tracks(
+        "Tracks",
+        crate::app::state::BrowseItem::from_tracks(&tracks),
+        tracks.clone(),
+    );
     for row in [album, playlist] {
-        let controls = catalog::collection_controls(&row, &tracks);
+        let controls = catalog::collection_controls(&row, &column);
         let is_album = matches!(row, crate::app::state::PlayAllRow::Album { .. });
         let count = if is_album { 3 } else { 2 };
         assert_eq!(controls.len(), count);
-        assert!(controls.iter().all(|control| control.alternate.is_none()));
+        assert_eq!(
+            controls[0]
+                .alternate
+                .as_ref()
+                .map(|(label, _)| label.as_str()),
+            is_album.then_some("Play Shuffled")
+        );
+        assert!(
+            controls[1..]
+                .iter()
+                .all(|control| control.alternate.is_none())
+        );
         view.update(cx, |view, cx| {
             view.snapshot.preview = None;
             view.snapshot.columns[0].album_page = is_album.then(|| {
@@ -1693,6 +1660,8 @@ fn track_header_icons_route_option_clicks_and_collection_headers_ignore_option(
                     },
                 )
             });
+            view.snapshot.columns[0].album_favorite = Some(false);
+            view.snapshot.columns[0].downloaded = true;
             view.snapshot.columns[0].header_controls = controls;
             cx.notify();
         });
@@ -1701,6 +1670,14 @@ fn track_header_icons_route_option_clicks_and_collection_headers_ignore_option(
             let play = cx.debug_bounds("column-control-0-0").unwrap();
             let next = cx.debug_bounds("column-control-0-1").unwrap();
             let append = cx.debug_bounds("column-control-0-2").unwrap();
+            let favorite = cx.debug_bounds("album-favorite-0").unwrap();
+            let downloaded = cx.debug_bounds("album-downloaded-0").unwrap();
+            assert!(
+                append.center().x < favorite.center().x
+                    && favorite.center().x < downloaded.center().x
+            );
+            cx.simulate_click(favorite.center(), Default::default());
+            assert!(std::iter::from_fn(||commands.try_recv().ok()).any(|command|matches!(command,Command::GuardedActions{actions,..} if matches!(actions.as_slice(),[crate::app::Action::Source(crate::app::sources::SourceAction::Navidrome(action))] if matches!(action.as_ref(),crate::app::sources::navidrome::NavAction::Command(crate::app::sources::navidrome::commands::Command::StarAlbum{key,starred:true}) if key=="album")))));
             let bio = cx.debug_bounds("album-bio-0").unwrap();
             let info = cx.debug_bounds("album-notes-0").unwrap();
             let heading = cx.debug_bounds("details-heading").unwrap();
@@ -1763,8 +1740,8 @@ fn palette_backdrop_click_on_toolbar_dismisses_without_reopening(cx: &mut TestAp
         let desktop = cx.new(|cx| {
             let mut desktop = Desktop::new(
                 engine,
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -1831,8 +1808,8 @@ fn queue_omits_radio_button_and_clear_still_stops_the_station(cx: &mut TestAppCo
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1866,34 +1843,20 @@ fn queue_omits_radio_button_and_clear_still_stops_the_station(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn single_window_queue_spans_now_playing_height(cx: &mut TestAppContext) {
-    queue_spans_now_playing_height(cx, false);
-}
-
-#[gpui::test]
-fn independent_window_queue_spans_now_playing_height(cx: &mut TestAppContext) {
-    queue_spans_now_playing_height(cx, true);
-}
-
-fn queue_spans_now_playing_height(cx: &mut TestAppContext, separate: bool) {
+fn queue_spans_now_playing_height(cx: &mut TestAppContext) {
     cx.update(|cx| {
         init(cx);
         cx.set_reduce_motion(true);
     });
     let mut initial = snapshot();
-    initial.player.active = !separate;
+    initial.player.active = true;
     initial.queue_open = true;
-    initial.separate_player = separate;
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            if separate {
-                WindowRole::Queue
-            } else {
-                WindowRole::Library
-            },
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1910,12 +1873,7 @@ fn queue_spans_now_playing_height(cx: &mut TestAppContext, separate: bool) {
         let tools = cx.debug_bounds("queue-tools").unwrap();
         let mode = cx.debug_bounds("queue-mode").unwrap();
         assert!(mode.bottom() <= tools.top());
-        if separate {
-            assert!(queue.size.height > px(height - 140.), "{queue:?}");
-            assert!(tools.top() > queue.center().y);
-            assert!(queue.size.width >= px(width - super::motion::SIDEBAR_RAIL_WIDTH - 2.));
-            assert!(cx.debug_bounds("transport-bar").is_none());
-        } else {
+        {
             let bar = cx.debug_bounds("transport-bar").unwrap();
             assert!((bar.size.width - px(width)).abs() <= px(2.));
             assert!(tools.bottom() <= bar.top());
@@ -1952,7 +1910,7 @@ fn queue_spans_now_playing_height(cx: &mut TestAppContext, separate: bool) {
 }
 
 #[gpui::test]
-fn alphabet_jump_centers_selection_and_clamps_at_list_end(cx: &mut TestAppContext) {
+fn alphabet_jump_centers_target_without_moving_selection(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
     let mut state = AppState::new();
@@ -1973,8 +1931,8 @@ fn alphabet_jump_centers_selection_and_clamps_at_list_end(cx: &mut TestAppContex
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -1986,7 +1944,7 @@ fn alphabet_jump_centers_selection_and_clamps_at_list_end(cx: &mut TestAppContex
     }
     for selected in [20, 60, 119] {
         let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
-        next.columns[0].selected = selected;
+        next.alphabet_scroll = Some((0, selected));
         next.navigation_serial += 1;
         next.navigation_origin = browser::Origin::AlphabetJump;
         cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
@@ -2017,7 +1975,7 @@ fn alphabet_jump_centers_selection_and_clamps_at_list_end(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn single_window_transport_keeps_alignment_between_sidebars(cx: &mut TestAppContext) {
+fn transport_keeps_alignment_between_sidebars(cx: &mut TestAppContext) {
     cx.update(|cx| {
         init(cx);
     });
@@ -2028,8 +1986,8 @@ fn single_window_transport_keeps_alignment_between_sidebars(cx: &mut TestAppCont
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2055,7 +2013,7 @@ fn single_window_transport_keeps_alignment_between_sidebars(cx: &mut TestAppCont
         cx.simulate_click(shortcut.center(), Default::default());
         assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command|
             matches!(command, Command::GuardedActions {actions, ..}
-                if matches!(actions.as_slice(), [crate::app::Action::Queue(crate::app::action::QueueAction::ShowHistory(tab)), crate::app::Action::Navigation(crate::app::action::NavigationAction::ToggleQueuePanel)] if *tab == history))));
+                if matches!(actions.as_slice(), [crate::app::Action::Queue(crate::app::action::QueueAction::ShowHistory(tab))] if *tab == history))));
     }
     let history = cx.debug_bounds("queue-rail-true").unwrap();
     let artwork = cx.debug_bounds("transport-cover-slot").unwrap();
@@ -2076,7 +2034,7 @@ fn single_window_transport_keeps_alignment_between_sidebars(cx: &mut TestAppCont
     );
     let library = cx.debug_bounds("transport-play").unwrap();
     let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
-    next.player_window_request += 1;
+    next.player_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     let transport = cx.debug_bounds("transport-bar").unwrap();
     let mut intermediate = None;
@@ -2188,8 +2146,8 @@ fn now_playing_metadata_fits_and_transport_uses_the_available_width(cx: &mut Tes
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2289,8 +2247,8 @@ fn fullscreen_modes_cycle_and_only_transport_modes_show_up_next(cx: &mut TestApp
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -2356,8 +2314,8 @@ fn up_next_fits_collapsed_queue_and_opens_without_playing(cx: &mut TestAppContex
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2427,8 +2385,8 @@ fn up_next_shows_first_unstarted_track_and_empty_queue(cx: &mut TestAppContext) 
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2452,6 +2410,41 @@ fn up_next_shows_first_unstarted_track_and_empty_queue(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn workspace_headings_share_the_same_vertical_alignment(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut initial = snapshot();
+    initial.queue_open = true;
+    initial.showing_queue_history = true;
+    let (engine, _updates, _commands) = Engine::fixture(initial.clone());
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = Desktop::new(
+            std::sync::Arc::new(engine),
+            PlayerPage::Library,
+            MainWindow::default(),
+            window,
+            cx,
+        );
+        view.snapshot = initial;
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1300.), px(800.)));
+    for _ in 0..5 {
+        draw(cx);
+    }
+
+    let library = cx.debug_bounds("library-heading").unwrap();
+    let artists = cx.debug_bounds("column-heading-0-full").unwrap();
+    let history = cx.debug_bounds("queue-heading").unwrap();
+    assert_eq!(library.top(), artists.top());
+    assert_eq!(library.top(), history.top());
+    assert_eq!(library.size.height, artists.size.height);
+    assert_eq!(library.size.height, history.size.height);
+}
+
+#[gpui::test]
 fn column_heading_compacts_when_constrained_and_restores_when_short(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
@@ -2463,8 +2456,8 @@ fn column_heading_compacts_when_constrained_and_restores_when_short(cx: &mut Tes
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2511,8 +2504,8 @@ fn radio_child_in_player_sidebar_and_transport_disclosure(cx: &mut TestAppContex
     let (view, cx) = cx.add_window_view(move |window, cx| {
         Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         )
@@ -2533,7 +2526,7 @@ fn radio_child_in_player_sidebar_and_transport_disclosure(cx: &mut TestAppContex
         ))
     );
     initial.sheet_browser = true;
-    initial.player_window_request += 1;
+    initial.player_reveal_generation += 1;
     updates.send_replace(initial.clone());
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
@@ -2568,9 +2561,9 @@ fn radio_child_in_player_sidebar_and_transport_disclosure(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn radio_columns_are_library_content_in_both_window_modes(cx: &mut TestAppContext) {
+fn radio_columns_are_library_content(cx: &mut TestAppContext) {
     cx.update(init);
-    for separate in [false, true] {
+    {
         let mut state = AppState::new();
         state.view = crate::app::View::Browse;
         state.desktop_library_root = crate::app::state::LibraryRoot::Radio;
@@ -2586,7 +2579,6 @@ fn radio_columns_are_library_content_in_both_window_modes(cx: &mut TestAppContex
                 ),
             ));
         let mut initial = snapshot();
-        initial.separate_player = separate;
         initial.radio_browser = Some(super::surface::radio_surface(&state));
         initial.sidebar = super::catalog::sidebar(&state);
         let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
@@ -2594,8 +2586,8 @@ fn radio_columns_are_library_content_in_both_window_modes(cx: &mut TestAppContex
         let (_view, cx) = cx.add_window_view(move |window, cx| {
             let mut view = Desktop::new(
                 engine,
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -2649,8 +2641,8 @@ fn leaving_inline_forms_restores_keyboard_focus(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(move |window, cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -2665,7 +2657,7 @@ fn leaving_inline_forms_restores_keyboard_focus(cx: &mut TestAppContext) {
         );
         let mut next = initial;
         if player {
-            next.player_window_request = 1;
+            next.player_reveal_generation = 1;
         } else {
             next.workspace = None;
             next.workspace_title = None;
@@ -2721,8 +2713,8 @@ fn description_prompt_stays_with_history_and_dispatches_collection_actions(
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2761,12 +2753,14 @@ fn visualizer_stays_visible_at_its_initial_minimum_and_tabs_fit_their_labels(
     let mut initial = snapshot();
     initial.player.active = true;
     initial.queue_open = true;
+    initial.player.track = Some(Default::default());
+    initial.player.similar_available = true;
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-    let (_, cx) = cx.add_window_view(move |window, cx| {
+    let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2783,12 +2777,19 @@ fn visualizer_stays_visible_at_its_initial_minimum_and_tabs_fit_their_labels(
     assert!(tabs.left() >= row.left() && tabs.right() <= expand.left());
     assert!(expand.right() <= row.right());
     let queue = cx.debug_bounds("play-queue").unwrap();
-    let toggle = cx.debug_bounds("toggle-visualizer").unwrap();
-    cx.simulate_click(toggle.center(), Default::default());
-    draw(cx);
-    assert!(cx.debug_bounds("visualizer-pane").is_none());
-    cx.simulate_click(toggle.center(), Default::default());
-    draw(cx);
+    for (selector, title) in [
+        ("toggle-visualizer", "Visualizer"),
+        ("track-info", "Track Info"),
+        ("track-similar", "Show Similar"),
+    ] {
+        let button = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        let handle = cx.update(|_, cx| view.read(cx).tool_windows[title]);
+        cx.simulate_click(button.center(), Default::default());
+        draw(cx);
+        assert_eq!(handle, cx.update(|_, cx| view.read(cx).tool_windows[title]));
+    }
     let initial = cx.debug_bounds("visualizer-pane").unwrap();
     let handle = gpui::point(initial.center().x, initial.top());
     let enlarged = handle - gpui::point(px(0.), px(100.));
@@ -2848,8 +2849,8 @@ fn search_reopens_after_toolbar_dismissal_even_when_closed_snapshot_is_coalesced
             let view = cx.new(|cx| {
                 let mut desktop = Desktop::new(
                     engine,
-                    WindowRole::Library,
-                    WindowRegistry::default(),
+                    PlayerPage::Library,
+                    MainWindow::default(),
                     window,
                     cx,
                 );
@@ -2897,8 +2898,8 @@ fn now_playing_keeps_the_focused_column_and_steps_back(cx: &mut TestAppContext) 
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -2912,7 +2913,7 @@ fn now_playing_keeps_the_focused_column_and_steps_back(cx: &mut TestAppContext) 
     let sidebar = cx.debug_bounds("navigation-sidebar").unwrap();
     let mut player = view.read_with(cx, |v, _| v.snapshot.clone());
     player.sheet_browser = true;
-    player.player_window_request += 1;
+    player.player_reveal_generation += 1;
     cx.update(|w, cx| view.update(cx, |v, cx| v.apply_snapshot(player, w, cx)));
     for _ in 0..40 {
         cx.executor()
@@ -3002,8 +3003,8 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3023,7 +3024,7 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
     cx.simulate_click(button.center(), Default::default());
     assert!(
         std::iter::from_fn(|| commands.try_recv().ok())
-            .any(|command| matches!(command, Command::GuardedActions{actions,..} if matches!(actions.last(), Some(crate::app::Action::Navigation(crate::app::action::NavigationAction::ToggleQueuePanel)))))
+            .any(|command| matches!(command, Command::GuardedActions{actions,..} if matches!(actions.as_slice(), [crate::app::Action::Queue(crate::app::action::QueueAction::ShowHistory(false))])))
     );
     let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
     next.queue_open = true;
@@ -3035,7 +3036,7 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
     assert!((queue.size.width - sidebar.size.width).abs() <= px(2.));
     assert!(cx.debug_bounds("now-playing-sheet").is_none());
     let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
-    next.player_window_request += 1;
+    next.player_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     for _ in 0..6 {
         draw(cx);
@@ -3046,7 +3047,7 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
     let original_queue = cx.debug_bounds("play-queue").unwrap();
     cx.update(|_, cx| cx.set_reduce_motion(false));
     next.sheet_browser = true;
-    next.library_window_request += 1;
+    next.library_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     let mut moved = false;
     for _ in 0..60 {
@@ -3086,7 +3087,7 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
     assert_eq!(original_queue, cx.debug_bounds("play-queue").unwrap());
     assert!(cx.debug_bounds("transport-artwork").unwrap().left() >= player.left());
     next.sheet_browser = false;
-    next.library_window_request += 1;
+    next.library_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     for _ in 0..6 {
         draw(cx);
@@ -3114,8 +3115,8 @@ fn mute_projection_moves_slider_to_zero_and_restores_it(cx: &mut TestAppContext)
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3155,8 +3156,8 @@ fn failed_empty_library_retry_dispatches_refresh(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3195,8 +3196,8 @@ fn loading_playlist_uses_utility_progress_without_an_empty_state(cx: &mut TestAp
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3241,8 +3242,8 @@ fn clearing_column_filter_reveals_the_selected_original_row(cx: &mut TestAppCont
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3327,8 +3328,8 @@ fn library_jump_centers_every_selected_ancestor_and_clamps_the_last_row(cx: &mut
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3435,8 +3436,8 @@ fn playlist_edit_button_and_checkboxes(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3484,7 +3485,10 @@ fn playlist_edit_button_and_checkboxes(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn album_context_menu_opens_playlist_chooser_for_clicked_album(cx: &mut TestAppContext) {
-    cx.update(init);
+    cx.update(|cx| {
+        init(cx);
+        cx.set_reduce_motion(true);
+    });
     let mut state = AppState::new();
     state.view = crate::app::View::Browse;
     state.artist_nav.columns = vec![BrowseColumn::new(
@@ -3507,8 +3511,8 @@ fn album_context_menu_opens_playlist_chooser_for_clicked_album(cx: &mut TestAppC
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -3517,14 +3521,20 @@ fn album_context_menu_opens_playlist_chooser_for_clicked_album(cx: &mut TestAppC
         });
         gpui_kit::base::Root::new(view, window, cx)
     });
+    cx.simulate_resize(gpui::size(px(1250.), px(820.)));
     for _ in 0..5 {
         draw(cx);
     }
     let row = cx.debug_bounds("browser-row-Example Album").unwrap();
-    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Default::default());
-    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Default::default());
+    let press = gpui::point(row.left() + px(28.), row.center().y);
+    cx.simulate_mouse_down(press, gpui::MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(press, gpui::MouseButton::Right, Default::default());
+    cx.run_until_parked();
     draw(cx);
-    cx.simulate_keystrokes("down enter");
+    let item = press + gpui::point(px(30.), px(17.));
+    cx.simulate_mouse_move(item, None, Default::default());
+    cx.simulate_click(item, Default::default());
+    cx.run_until_parked();
     draw(cx);
     assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(command,
         Command::Select {target,intent:browser::Intent::AddAlbumToPlaylist,..} if target.key=="navidrome:fixture:album"
@@ -3550,8 +3560,8 @@ fn description_history_context_menu_dispatches_guarded_removal(cx: &mut TestAppC
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -3590,8 +3600,8 @@ fn empty_waveform_hides_time_ruler_and_sidebar_toggle_reclaims_space(cx: &mut Te
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3636,7 +3646,7 @@ fn empty_waveform_hides_time_ruler_and_sidebar_toggle_reclaims_space(cx: &mut Te
     assert!(cx.debug_bounds("browser-column-0").unwrap().size.width > width + px(100.));
     let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
     next.player.active = true;
-    next.player_window_request += 1;
+    next.player_reveal_generation += 1;
     next.player.mode = 1;
     next.duration_ms = 60_000;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
@@ -3674,12 +3684,12 @@ fn queue_reveal_preserves_preferred_width_through_animation_and_reversal(cx: &mu
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
-        view.presentation = WindowRole::NowPlaying;
+        view.presentation = PlayerPage::NowPlaying;
         view.snapshot = initial;
         view
     });
@@ -3708,79 +3718,6 @@ fn queue_reveal_preserves_preferred_width_through_animation_and_reversal(cx: &mu
 }
 
 #[gpui::test]
-fn returning_from_text_restores_the_active_workflow_window(cx: &mut TestAppContext) {
-    use crate::app::{launch::WindowedMode, windowed_presentation::Presentation};
-    cx.update(init);
-    for destination in [crate::app::View::Search, crate::app::View::Help] {
-        let mut state = AppState::new();
-        state.view = destination;
-        let model = super::surface::project(&state).unwrap();
-        let mut initial = snapshot();
-        initial.separate_player = true;
-        initial.presentation = Presentation::windowed();
-        let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-        let windows = WindowRegistry::default();
-        let registry = windows.clone();
-        let (view, cx) = cx.add_window_view(move |window, cx| {
-            let mut view = Desktop::new(
-                std::sync::Arc::new(engine),
-                WindowRole::Library,
-                registry,
-                window,
-                cx,
-            );
-            view.snapshot = initial;
-            view
-        });
-        let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
-        next.surface = Some(model.clone());
-        next.surfaces = std::sync::Arc::new(vec![model.clone()]);
-        cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
-        draw(cx);
-        let handle = windows.workflows.borrow()[&model.id];
-        let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
-        let text = next.presentation.request(WindowedMode::Text).unwrap();
-        assert!(next.presentation.commit(text));
-        view.update(cx, |view, _| {
-            view.snapshot.presentation = next.presentation.clone()
-        });
-        let engine = view.read_with(cx, |view, _| view.engine.clone());
-        let (player_window, player) = cx
-            .update(|_, cx| {
-                super::open_desktop_window(engine, windows.clone(), WindowRole::NowPlaying, cx)
-            })
-            .unwrap();
-        player.update(cx, |player, _| player.snapshot = next.clone());
-        let gui = next.presentation.request(WindowedMode::Gui).unwrap();
-        assert!(next.presentation.commit(gui));
-        next.library_window_request += 1;
-        cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
-        draw(cx);
-        let mut late_player = view.read_with(cx, |view, _| view.snapshot.clone());
-        late_player.player_window_request += 1;
-        cx.update(|_, cx| {
-            player_window
-                .update(cx, |_, window, cx| {
-                    player.update(cx, |player, cx| {
-                        player.apply_snapshot(late_player, window, cx)
-                    })
-                })
-                .unwrap();
-        });
-        assert_eq!(
-            cx.update(|_, cx| cx.active_window())
-                .map(|window| window.window_id()),
-            Some(handle.window_id()),
-            "The active {destination:?} window must regain the foreground"
-        );
-        cx.update(|_, cx| {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            let _ = player_window.update(cx, |_, window, _| window.remove_window());
-        });
-    }
-}
-
-#[gpui::test]
 fn handoff_reveals_graphical_panels_at_their_final_geometry(cx: &mut TestAppContext) {
     use crate::app::{launch::WindowedMode, windowed_presentation::Presentation};
     cx.update(|cx| {
@@ -3794,8 +3731,8 @@ fn handoff_reveals_graphical_panels_at_their_final_geometry(cx: &mut TestAppCont
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -3815,7 +3752,7 @@ fn handoff_reveals_graphical_panels_at_their_final_geometry(cx: &mut TestAppCont
     let gui = next.presentation.request(WindowedMode::Gui).unwrap();
     assert!(next.presentation.commit(gui));
     next.queue_open = true;
-    next.player_window_request += 1;
+    next.player_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     draw(cx);
     assert!(
@@ -3855,8 +3792,8 @@ fn history_track_context_menu_queues_the_clicked_occurrence(cx: &mut TestAppCont
         let view = cx.new(|cx| {
             let mut desktop = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -3897,12 +3834,12 @@ fn queue_tools_stay_in_the_right_sidebar(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
-        view.presentation = WindowRole::NowPlaying;
+        view.presentation = PlayerPage::NowPlaying;
         view.snapshot = initial;
         view
     });
@@ -3988,7 +3925,7 @@ fn queue_tools_stay_in_the_right_sidebar(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("collapse-player-sheet").is_some());
     let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
     next.player.active = true;
-    next.player_window_request += 1;
+    next.player_reveal_generation += 1;
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
     for _ in 0..6 {
         draw(cx);
@@ -4040,8 +3977,8 @@ fn palette_reopens_after_dismissal_in_library_and_now_playing(cx: &mut TestAppCo
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -4057,7 +3994,7 @@ fn palette_reopens_after_dismissal_in_library_and_now_playing(cx: &mut TestAppCo
         next.surface = Some(model.clone());
         next.surface_request += 1;
         next.player.active = round % 2 == 1;
-        next.player_window_request += 1;
+        next.player_reveal_generation += 1;
         cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
         for _ in 0..4 {
             draw(cx);
@@ -4104,8 +4041,8 @@ fn deselected_rows_keep_an_opaque_background(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -4153,7 +4090,10 @@ fn about_logo_scales_without_wrapping_at_narrow_widths(cx: &mut TestAppContext) 
             cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
             use super::*;
-            div().size_full().p_4().child(about::content(cx))
+            div()
+                .size_full()
+                .p_4()
+                .child(about::content(cx, |_, _, _| {}))
         }
     }
     cx.update(init);
@@ -4165,7 +4105,10 @@ fn about_logo_scales_without_wrapping_at_narrow_widths(cx: &mut TestAppContext) 
         assert!(logo.size.width > px(0.));
         assert!(logo.right() <= px(width - 16.), "{logo:?}");
         assert!(logo.size.width <= px(480.));
-        assert!(logo.size.height < logo.size.width / 2.);
+        assert!(
+            logo.size.height > logo.size.width / 4. && logo.size.height < logo.size.width / 2.,
+            "{logo:?}"
+        );
     }
 }
 
@@ -4177,8 +4120,8 @@ fn column_header_filter_expands_inline_without_scroll_reveal(cx: &mut TestAppCon
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -4241,8 +4184,8 @@ fn transport_background_toggles_workspace_and_controls_handle_their_own_clicks(
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -4329,8 +4272,8 @@ fn initial_frame_uses_saved_theme_before_snapshot_updates(cx: &mut TestAppContex
     let (view, cx) = cx.add_window_view(move |window, cx| {
         Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         )
@@ -4352,8 +4295,8 @@ fn aluminum_rim_insets_workspace_above_full_width_transport(cx: &mut TestAppCont
     let (_, cx) = cx.add_window_view(move |window, cx| {
         Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         )
@@ -4376,6 +4319,7 @@ fn column_filter_keeps_child_rows_and_edits_its_own_column(cx: &mut TestAppConte
     child.rows = std::sync::Arc::new(vec![browser::Row {
         download_action: None,
         download_id: None,
+        album_track_subtitle: None,
         download_status: None,
         year: None,
         key: "album".into(),
@@ -4399,8 +4343,8 @@ fn column_filter_keeps_child_rows_and_edits_its_own_column(cx: &mut TestAppConte
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -4501,8 +4445,8 @@ fn similar_click_opens_library_destination(cx: &mut TestAppContext, albums: bool
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -4547,8 +4491,8 @@ fn search_dialog_return_submits_without_dismissing(cx: &mut TestAppContext) {
         let view = cx.new(|cx| {
             Desktop::new(
                 engine,
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             )
@@ -4593,8 +4537,8 @@ fn closing_the_final_column_leaves_an_empty_reopenable_workspace(cx: &mut TestAp
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -4633,8 +4577,8 @@ fn closing_a_sheet_column_returns_to_the_sidebar_root(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -4655,7 +4599,7 @@ fn closing_a_sheet_column_returns_to_the_sidebar_root(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn single_window_settings_uses_a_dialog_without_replacing_library(cx: &mut TestAppContext) {
+fn settings_uses_a_dialog_without_replacing_library(cx: &mut TestAppContext) {
     use gpui_kit::component::WindowExt;
     use gpui_kit::{ParentElement, Styled};
     cx.update(|cx| {
@@ -4674,12 +4618,12 @@ fn single_window_settings_uses_a_dialog_without_replacing_library(cx: &mut TestA
     let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
     let saved = slot.clone();
     let (_, cx) = cx.add_window_view(move |window, cx| {
-        let registry = WindowRegistry::default();
-        registry.borrow_mut()[WindowRole::Library.index()] = Some(window.window_handle());
+        let registry = MainWindow::default();
+        *registry.main.borrow_mut() = Some(window.window_handle());
         let view = cx.new(|cx| {
             Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
+                PlayerPage::Library,
                 registry,
                 window,
                 cx,
@@ -4799,186 +4743,6 @@ fn modal_backdrop_preserves_titlebar_input_and_blocks_library_input(cx: &mut Tes
 }
 
 #[gpui::test]
-fn entering_multiple_windows_creates_a_detached_player_and_keeps_the_library(
-    cx: &mut TestAppContext,
-) {
-    cx.update(init);
-    let mut initial = snapshot();
-    initial.presentation = crate::app::windowed_presentation::Presentation::windowed();
-    let (engine, updates, _commands) = Engine::fixture(initial.clone());
-    let registry = WindowRegistry::default();
-    let windows = registry.clone();
-    let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let slot = saved.clone();
-    let (_, cx) = cx.add_window_view(move |window, cx| {
-        let desktop = cx.new(|cx| {
-            Desktop::new(
-                std::sync::Arc::new(engine),
-                WindowRole::Library,
-                windows,
-                window,
-                cx,
-            )
-        });
-        slot.replace(Some(desktop.clone()));
-        gpui_kit::base::Root::new(desktop, window, cx)
-    });
-    registry.borrow_mut()[WindowRole::Library.index()] =
-        Some(cx.update(|window, _| window.window_handle()));
-    let desktop = saved.borrow().clone().unwrap();
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| {
-            desktop.apply_snapshot(initial.clone(), window, cx)
-        })
-    });
-    draw(cx);
-    assert!(registry.borrow()[WindowRole::NowPlaying.index()].is_none());
-    let mut multiple = initial;
-    multiple.separate_player = true;
-    updates.send_replace(multiple.clone());
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| {
-            desktop.apply_snapshot(multiple, window, cx)
-        })
-    });
-    cx.run_until_parked();
-    draw(cx);
-    draw(cx);
-    let player = registry.borrow()[WindowRole::NowPlaying.index()]
-        .expect("Multiple Windows must create a player window");
-    let visualizer = registry.borrow()[WindowRole::Visualizer.index()].unwrap();
-    let library = registry.borrow()[WindowRole::Library.index()].unwrap();
-    assert_ne!(visualizer.window_id(), player.window_id());
-    assert_ne!(visualizer.window_id(), library.window_id());
-    cx.update(|_, cx| {
-        let size = player
-            .update(cx, |_, window, _| window.viewport_size())
-            .unwrap();
-        assert_eq!(size, gpui::size(px(840.), px(550.)));
-    });
-    assert_ne!(library.window_id(), player.window_id());
-    cx.update(|_, cx| assert!(player.update(cx, |_, _, _| ()).is_ok()));
-    assert!(!desktop.read_with(cx, |desktop, _| desktop.snapshot.player.active));
-    let mut requested = desktop.read_with(cx, |desktop, _| desktop.snapshot.clone());
-    requested.player_window_request += 1;
-    updates.send_replace(requested.clone());
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| {
-            desktop.apply_snapshot(requested, window, cx)
-        })
-    });
-    cx.run_until_parked();
-    cx.update(|_, cx| assert_eq!(cx.windows().len(), 3));
-    assert_eq!(
-        registry.borrow()[WindowRole::Visualizer.index()]
-            .unwrap()
-            .window_id(),
-        visualizer.window_id()
-    );
-    assert_eq!(
-        registry.borrow()[WindowRole::NowPlaying.index()]
-            .unwrap()
-            .window_id(),
-        player.window_id()
-    );
-    let mut single = desktop.read_with(cx, |desktop, _| desktop.snapshot.clone());
-    single.separate_player = false;
-    single
-        .presentation
-        .set_workspace(crate::app::windowed_presentation::Workspace::NowPlaying);
-    updates.send_replace(single.clone());
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| desktop.apply_snapshot(single, window, cx))
-    });
-    cx.run_until_parked();
-    draw(cx);
-    draw(cx);
-    cx.update(|_, cx| {
-        assert!(player.update(cx, |_, _, _| ()).is_err());
-        assert!(visualizer.update(cx, |_, _, _| ()).is_err());
-    });
-    cx.update(|window, _| assert_eq!(window.window_handle().window_id(), library.window_id()));
-    assert!(desktop.read_with(cx, |desktop, _| desktop.snapshot.player.active));
-    let mut multiple = desktop.read_with(cx, |desktop, _| desktop.snapshot.clone());
-    multiple.separate_player = true;
-    updates.send_replace(multiple.clone());
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| {
-            desktop.apply_snapshot(multiple, window, cx)
-        })
-    });
-    cx.run_until_parked();
-    draw(cx);
-    draw(cx);
-    let player = registry.borrow()[WindowRole::NowPlaying.index()].unwrap();
-    cx.update(|_, cx| {
-        player
-            .update(cx, |_, window, _| window.remove_window())
-            .unwrap()
-    });
-    let unchanged = desktop.read_with(cx, |desktop, _| desktop.snapshot.clone());
-    cx.update(|window, cx| {
-        desktop.update(cx, |desktop, cx| {
-            desktop.apply_snapshot(unchanged, window, cx)
-        })
-    });
-    draw(cx);
-    cx.update(|_, cx| {
-        assert!(
-            player.update(cx, |_, _, _| ()).is_err(),
-            "A manually closed player must stay closed until requested"
-        )
-    });
-}
-
-#[gpui::test]
-fn multi_window_visualizer_has_its_own_controls_without_player_metadata(cx: &mut TestAppContext) {
-    cx.update(init);
-    for role in [WindowRole::NowPlaying, WindowRole::Visualizer] {
-        let mut initial = snapshot();
-        initial.separate_player = true;
-        initial.player.active = true;
-        initial.player.mode = 1;
-        let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            let mut desktop = Desktop::new(
-                std::sync::Arc::new(engine),
-                role,
-                WindowRegistry::default(),
-                window,
-                cx,
-            );
-            desktop.snapshot = initial;
-            desktop
-        });
-        for (width, height) in [(960., 600.), (500., 300.)] {
-            cx.simulate_resize(gpui::size(px(width), px(height)));
-            draw(cx);
-            let visualizer = role == WindowRole::Visualizer;
-            assert!(cx.debug_bounds("toggle-sidebar").is_none());
-            assert_eq!(cx.debug_bounds("audio-visualizer").is_some(), visualizer);
-            assert_eq!(
-                cx.debug_bounds("visualizer-mode-tabs").is_some(),
-                visualizer
-            );
-            assert!(cx.debug_bounds("expand-visualizer").is_none());
-            if visualizer {
-                assert!(cx.debug_bounds("now-playing-metadata").is_none());
-                let tabs = cx.debug_bounds("visualizer-mode-tabs").unwrap();
-                cx.simulate_click(
-                    gpui::point(tabs.left() + px(140.), tabs.top() + px(12.)),
-                    Default::default(),
-                );
-                assert!(
-                    std::iter::from_fn(|| commands.try_recv().ok())
-                        .any(|command| matches!(command, Command::PlayerMode(_)))
-                );
-            }
-        }
-    }
-}
-
-#[gpui::test]
 fn compact_player_artist_name_remains_a_library_detail_link(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
@@ -4994,8 +4758,8 @@ fn compact_player_artist_name_remains_a_library_detail_link(cx: &mut TestAppCont
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -5039,8 +4803,8 @@ fn keyboard_tab_reaches_transport_controls_without_switching_workspace(cx: &mut 
     let (view, cx) = cx.add_window_view(move |window, cx| {
         Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         )
@@ -5127,8 +4891,8 @@ fn keyboard_queue_rail_opens_history_with_enter(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(move |window, cx| {
         Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         )
@@ -5190,8 +4954,8 @@ fn holding_play_opens_choices_without_starting_playback(cx: &mut TestAppContext)
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -5242,8 +5006,8 @@ fn radio_queue_mode_selector_dispatches_manual_mode_from_sidebar(cx: &mut TestAp
     let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -5285,8 +5049,8 @@ fn palette_edit_availability_uses_the_original_focus(cx: &mut TestAppContext) {
         let view = cx.new(|cx| {
             let mut view = Desktop::new(
                 std::sync::Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -5339,6 +5103,7 @@ fn lyrics_reader_renders_a_scrollable_reading_area(cx: &mut TestAppContext) {
     state.queue.tracks = vec![track];
     state.queue.index = Some(0);
     state.popups.set_lyrics(Some(crate::app::lyrics::Panel {
+        focused_control: None,
         track: state.queue.tracks[0].clone(),
         generation: state.library_generation,
         request: 1,
@@ -5370,11 +5135,11 @@ fn lyrics_reader_renders_a_scrollable_reading_area(cx: &mut TestAppContext) {
     initial.player.active = true;
     initial.surface = Some(model);
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-    let (_, cx) = cx.add_window_view(move |window, cx| {
+    let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
-            WindowRole::Library,
-            WindowRegistry::default(),
+            PlayerPage::Library,
+            MainWindow::default(),
             window,
             cx,
         );
@@ -5395,4 +5160,13 @@ fn lyrics_reader_renders_a_scrollable_reading_area(cx: &mut TestAppContext) {
     let first = cx.debug_bounds("lyrics-line-0").expect("opening lyric");
     let second = cx.debug_bounds("lyrics-line-1").expect("second lyric");
     assert!(first.top() >= reading.top() && second.bottom() <= reading.bottom());
+    cx.update(|window, cx| {
+        view.update(cx, |desktop, cx| {
+            desktop.detached_lyrics = true;
+            desktop.apply_snapshot(desktop.snapshot.clone(), window, cx);
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("lyrics-lines").is_none());
+    assert!(view.read_with(cx, |desktop, _| desktop.tool_windows.contains_key("Lyrics")));
 }

@@ -486,6 +486,13 @@ impl BrowseItem {
 
     /// Convert a list of Tracks to BrowseItems.
     pub fn from_tracks(tracks: &[Track]) -> Vec<BrowseItem> {
+        Self::from_tracks_with_labels(tracks, |t| t.track_artist().to_owned())
+    }
+
+    fn from_tracks_with_labels(
+        tracks: &[Track],
+        label: impl Fn(&Track) -> String,
+    ) -> Vec<BrowseItem> {
         tracks
             .iter()
             .map(|t| {
@@ -497,7 +504,7 @@ impl BrowseItem {
                 BrowseItem::Track {
                     key: t.rating_key.clone(),
                     title,
-                    artist_name: Some(t.track_artist().to_string()),
+                    artist_name: Some(label(t)),
                     album_name: Some(t.album_name().to_string()),
                     year: t.year.or(t.parent_year),
                     duration_ms: t.duration_ms(),
@@ -561,19 +568,25 @@ impl BrowseItem {
 }
 
 /// Sort modes available to individual Miller columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ColumnSortMode {
     #[default]
     Default, // Alphabetical / track number / playlist order
     ByArtist,
-    ByAlbum,     // Track columns: sort by album name
-    ByTitle,     // Sort by title
-    ByDuration,  // Sort by duration
-    ByDateAdded, // Provider-reported newest-first album order
+    ByAlbum,      // Track columns: sort by album name
+    ByTitle,      // Sort by title
+    ByDuration,   // Sort by duration
+    ByDateAdded,  // Provider-reported newest-first album order
+    ByLastPlayed, // Provider-reported most-recently-played album order
     Shuffled,
 }
 
 impl ColumnSortMode {
+    pub fn newest_first(self) -> bool {
+        matches!(self, Self::ByDateAdded | Self::ByLastPlayed)
+    }
+
     /// Human-readable suffix for column headers (empty for Default).
     pub fn header_suffix(&self, descending: bool) -> &'static str {
         match (self, descending) {
@@ -589,6 +602,8 @@ impl ColumnSortMode {
             (ColumnSortMode::ByDuration, true) => "by duration \u{2193}",
             (ColumnSortMode::ByDateAdded, false) => "by date added ↑",
             (ColumnSortMode::ByDateAdded, true) => "by date added ↓",
+            (ColumnSortMode::ByLastPlayed, false) => "by last played ↑",
+            (ColumnSortMode::ByLastPlayed, true) => "by last played ↓",
             (ColumnSortMode::Shuffled, _) => "shuffled",
         }
     }
@@ -605,6 +620,8 @@ pub enum SortColumnType {
     Album,
     /// Albums with an authoritative provider date-added order.
     RecentAlbums,
+    /// Albums with an authoritative provider playback order.
+    PlayedAlbums,
     /// Track column: Default, ByTitle, ByDuration, Shuffled
     Track,
     /// All-tracks / playlist track column: Default, ByArtist, ByAlbum, ByTitle, ByDuration, Shuffled
@@ -612,6 +629,30 @@ pub enum SortColumnType {
 }
 
 impl SortColumnType {
+    pub fn is_album(self) -> bool {
+        matches!(self, Self::Album | Self::RecentAlbums | Self::PlayedAlbums)
+    }
+
+    pub fn preference_key(self) -> &'static str {
+        match self {
+            Self::Artist => "artists",
+            Self::Playlist => "playlists",
+            Self::Album => "albums",
+            Self::RecentAlbums => "recent-albums",
+            Self::PlayedAlbums => "played-albums",
+            Self::Track => "tracks",
+            Self::AllTracks => "all-tracks",
+        }
+    }
+
+    pub fn supports_grid(self) -> bool {
+        self.is_album() || self == Self::Artist
+    }
+
+    pub fn supports_artwork(self) -> bool {
+        self != Self::Playlist
+    }
+
     /// Available sort modes for this column type.
     pub fn available_modes(&self) -> &'static [ColumnSortMode] {
         match self {
@@ -630,6 +671,12 @@ impl SortColumnType {
             SortColumnType::RecentAlbums => &[
                 ColumnSortMode::Default,
                 ColumnSortMode::ByDateAdded,
+                ColumnSortMode::ByTitle,
+                ColumnSortMode::ByArtist,
+                ColumnSortMode::Shuffled,
+            ],
+            SortColumnType::PlayedAlbums => &[
+                ColumnSortMode::ByLastPlayed,
                 ColumnSortMode::ByTitle,
                 ColumnSortMode::ByArtist,
                 ColumnSortMode::Shuffled,
@@ -663,7 +710,7 @@ impl SortColumnType {
                     "Year"
                 }
             }
-            SortColumnType::RecentAlbums => "Default",
+            SortColumnType::RecentAlbums | SortColumnType::PlayedAlbums => "Default",
             SortColumnType::Track => "Track #",
             SortColumnType::AllTracks => {
                 if is_playlist {
@@ -684,6 +731,7 @@ pub enum SortPopupOption {
     Artwork,
     GroupByAlbum,
     CompilationOnlyArtists,
+    ShowAllArtists,
     AlbumList,
     AlbumGrid,
 }
@@ -704,6 +752,8 @@ pub struct SortPopupState {
     /// Whether this is a playlist track column (affects GroupByAlbum availability).
     pub is_playlist: bool,
     pub is_downloads: bool,
+    pub artist_compilation: bool,
+    pub compilation_album: bool,
     /// Context-specific label for the "Default" sort mode.
     pub default_label: &'static str,
 }
@@ -726,6 +776,8 @@ impl SortPopupState {
             options: Vec::new(),
             is_playlist,
             is_downloads: false,
+            artist_compilation: false,
+            compilation_album: false,
             default_label: column_type.default_label(is_playlist),
         };
         popup.rebuild_options(current_mode);
@@ -741,6 +793,11 @@ impl SortPopupState {
     pub fn rebuild_options(&mut self, current_mode: ColumnSortMode) {
         let old_selection = self.options.get(self.selected_index).copied();
         self.options.clear();
+        if self.compilation_album {
+            self.options.push(SortPopupOption::ShowAllArtists);
+            self.selected_index = 0;
+            return;
+        }
 
         self.default_label = self.column_type.default_label(self.is_playlist);
         let modes = self.column_type.available_modes();
@@ -752,22 +809,12 @@ impl SortPopupState {
             self.options.push(SortPopupOption::Direction);
         }
 
-        if matches!(
-            self.column_type,
-            SortColumnType::Album
-                | SortColumnType::RecentAlbums
-                | SortColumnType::Track
-                | SortColumnType::AllTracks
-        ) {
-            if matches!(
-                self.column_type,
-                SortColumnType::Album | SortColumnType::RecentAlbums
-            ) {
-                self.options
-                    .extend([SortPopupOption::AlbumGrid, SortPopupOption::AlbumList]);
-            } else {
-                self.options.push(SortPopupOption::Artwork);
-            }
+        if self.column_type.supports_grid() {
+            self.options
+                .extend([SortPopupOption::AlbumGrid, SortPopupOption::AlbumList]);
+        }
+        if self.column_type.supports_artwork() {
+            self.options.push(SortPopupOption::Artwork);
         }
 
         // "Group by album" toggles a playlist's track list between
@@ -791,6 +838,12 @@ impl SortPopupState {
             self.options.push(SortPopupOption::CompilationOnlyArtists);
         }
 
+        if self.artist_compilation {
+            self.options.push(SortPopupOption::ShowAllArtists);
+        }
+        self.options
+            .sort_by_key(|option| super::view_options::order(*option));
+
         // Try to preserve selection
         if let Some(old) = old_selection
             && let Some(pos) = self.options.iter().position(|o| *o == old)
@@ -799,7 +852,11 @@ impl SortPopupState {
             return;
         }
         // Fallback: select current mode
-        self.selected_index = modes.iter().position(|m| *m == current_mode).unwrap_or(0);
+        self.selected_index = self
+            .options
+            .iter()
+            .position(|option| *option == SortPopupOption::SortMode(current_mode))
+            .unwrap_or(0);
     }
 }
 
@@ -879,24 +936,29 @@ pub struct BrowseColumn {
     pub title: String,
     /// Items in this column
     pub items: Vec<BrowseItem>,
+    pub(crate) alphabet: crate::library::folder::ColumnAlphabet,
     /// Currently selected index
     pub selected_index: usize,
     /// Full Track objects for track columns (used for playback with media info)
-    pub tracks: Vec<crate::library::models::Track>,
+    pub tracks: std::sync::Arc<Vec<Track>>,
     /// Original items before shuffle/sort (None if in original order)
     original_items: Option<Vec<BrowseItem>>,
+    ungrouped_items: Option<Vec<BrowseItem>>,
     /// Original tracks before shuffle/sort (None if in original order)
-    original_tracks: Option<Vec<crate::library::models::Track>>,
+    original_tracks: Option<std::sync::Arc<Vec<Track>>>,
     /// Sort mode for this column.
     pub sort_mode: ColumnSortMode,
     /// Sort direction: true = ascending (default)
     pub sort_ascending: bool,
     /// Newest-first album keys reported by the provider, retained across other sorts.
     pub date_added_order: Option<Vec<String>>,
+    pub last_played_order: Option<Vec<String>>,
     /// Album artwork visibility for this column.
     pub artwork_visible: bool,
-    /// Playlist tracks grouped by album
-    pub grouped_by_album: bool,
+    pub compilation_artist: Option<String>,
+    pub show_all_artists: bool,
+    pub compilation_tracks: Option<std::sync::Arc<Vec<Track>>>,
+    pub artist_track_keys: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     /// Album group indices into tracks.
     pub album_groups: Option<Vec<Vec<usize>>>,
     pub recommendation_focus: Option<(usize, usize)>,
@@ -925,45 +987,44 @@ pub struct BrowseColumn {
     /// Anchor for shift+click range select — the row of the last
     /// non-shift click. `None` until the first click.
     pub selection_anchor: Option<usize>,
-
-    /// When `Some`, this column is a lazy-paginated playlist tracks
-    /// column. The GUI's scroll handler reads this to decide
-    /// whether to fire `LoadMorePlaylistTracks`. `None` for every
-    /// other column type.
-    pub lazy: Option<LazyPlaylist>,
-}
-
-/// Pagination state for playlist-tracks columns whose source list is
-/// too big to fetch in one round-trip (smart playlists like "Recently
-/// Added" can resolve to tens of thousands of tracks).
-#[derive(Debug, Clone)]
-pub struct LazyPlaylist {
-    /// server rating key — used to re-issue a fetch for the next page.
-    pub key: String,
-    /// Total tracks the server says exist for this column. Once the
-    /// in-memory `tracks.len()` reaches this number the GUI stops
-    /// firing `LoadMorePlaylistTracks`. `None` means "we don't yet
-    /// know how many" (server didn't return `totalSize`).
-    pub total: Option<u32>,
-    /// True while a page fetch is in flight so the scroll handler
-    /// doesn't fire duplicate requests.
-    pub loading: bool,
 }
 
 impl BrowseColumn {
+    /// Check the full album, independent of filters and the visible row window.
+    pub(crate) fn has_uniform_album_credit(&self) -> bool {
+        if !matches!(self.play_all_row, Some(PlayAllRow::Album { .. })) {
+            return false;
+        }
+        let mut credits = self.items.iter().filter_map(|item| match item {
+            BrowseItem::Track { artist_name, .. } => {
+                Some(artist_name.as_deref().unwrap_or("").trim())
+            }
+            _ => None,
+        });
+        credits
+            .next()
+            .is_some_and(|first| credits.all(|credit| credit.eq_ignore_ascii_case(first)))
+    }
+
     pub fn new(title: impl Into<String>, items: Vec<BrowseItem>) -> Self {
         Self {
             title: title.into(),
             items,
+            alphabet: Default::default(),
             selected_index: 0,
-            tracks: vec![],
+            tracks: Default::default(),
             original_items: None,
+            ungrouped_items: None,
             original_tracks: None,
             sort_mode: ColumnSortMode::Default,
             sort_ascending: true,
             date_added_order: None,
+            last_played_order: None,
             artwork_visible: false,
-            grouped_by_album: false,
+            compilation_artist: None,
+            show_all_artists: false,
+            compilation_tracks: None,
+            artist_track_keys: None,
             recommendation_focus: None,
             recommendation_pages: [0; 2],
             album_groups: None,
@@ -976,7 +1037,6 @@ impl BrowseColumn {
             playlist_positions: Vec::new(),
             selected_set: std::collections::BTreeSet::new(),
             selection_anchor: None,
-            lazy: None,
         }
     }
 
@@ -984,20 +1044,26 @@ impl BrowseColumn {
     pub fn new_with_tracks(
         title: impl Into<String>,
         items: Vec<BrowseItem>,
-        tracks: Vec<crate::library::models::Track>,
+        tracks: impl Into<std::sync::Arc<Vec<Track>>>,
     ) -> Self {
         Self {
             title: title.into(),
             items,
+            alphabet: Default::default(),
             selected_index: 0,
-            tracks,
+            tracks: tracks.into(),
             original_items: None,
+            ungrouped_items: None,
             original_tracks: None,
             sort_mode: ColumnSortMode::Default,
             sort_ascending: true,
             date_added_order: None,
+            last_played_order: None,
             artwork_visible: false,
-            grouped_by_album: false,
+            compilation_artist: None,
+            show_all_artists: false,
+            compilation_tracks: None,
+            artist_track_keys: None,
             recommendation_focus: None,
             recommendation_pages: [0; 2],
             album_groups: None,
@@ -1010,14 +1076,18 @@ impl BrowseColumn {
             playlist_positions: Vec::new(),
             selected_set: std::collections::BTreeSet::new(),
             selection_anchor: None,
-            lazy: None,
         }
     }
 
     /// Replace loaded content while retaining control state and selection identities.
-    pub fn replace_content(&mut self, items: Vec<BrowseItem>, tracks: Vec<Track>) {
+    pub fn replace_content(
+        &mut self,
+        items: Vec<BrowseItem>,
+        tracks: impl Into<std::sync::Arc<Vec<Track>>>,
+    ) {
+        let tracks = tracks.into();
         if self.playlist_editing
-            && self.grouped_by_album
+            && self.grouped_by_album()
             && !tracks
                 .iter()
                 .map(|t| &t.rating_key)
@@ -1038,18 +1108,20 @@ impl BrowseColumn {
             .map(|item| item.key().to_owned());
         let sort = self.sort_mode;
         let ascending = self.sort_ascending;
-        let grouped = self.grouped_by_album;
+        let grouped = self.grouped_by_album();
+        self.alphabet.take();
         self.items = items;
         self.tracks = tracks;
         self.clear_originals();
         self.sort_mode = crate::app::state::ColumnSortMode::Default;
         self.sort_ascending = true;
-        self.grouped_by_album = false;
         self.album_groups = None;
+        self.ungrouped_items = None;
         self.apply_sort(sort);
         if self.sort_ascending != ascending {
+            self.alphabet.take();
             self.items.reverse();
-            self.tracks.reverse();
+            std::sync::Arc::make_mut(&mut self.tracks).reverse();
             self.sort_ascending = ascending;
         }
         if grouped {
@@ -1118,13 +1190,7 @@ impl BrowseColumn {
     pub fn shuffle(&mut self) {
         use rand::seq::SliceRandom;
         self.sort_mode = ColumnSortMode::Shuffled;
-        // Save originals (fresh copy each time for re-shuffle)
-        self.original_items = Some(self.items.clone());
-        self.original_tracks = if self.tracks.is_empty() {
-            None
-        } else {
-            Some(self.tracks.clone())
-        };
+        self.save_originals();
 
         // Count pinned items at start (AllArtists, AllTracks, Compilations, CompilationTracks, ArtistInfo)
         let start = self.pinned_count();
@@ -1150,6 +1216,7 @@ impl BrowseColumn {
         new_items.extend(indices.iter().map(|&i| orig_items[i].clone()));
         // Append placeholder tail (unchanged order)
         new_items.extend(orig_items[end..].iter().cloned());
+        self.alphabet.take();
         self.items = new_items;
 
         if let Some(ref orig_tracks) = self.original_tracks {
@@ -1163,7 +1230,7 @@ impl BrowseColumn {
                     new_tracks.push(t.clone());
                 }
             }
-            self.tracks = new_tracks;
+            self.tracks = new_tracks.into();
         }
 
         self.selected_index = 0;
@@ -1179,6 +1246,7 @@ impl BrowseColumn {
     /// Restore original order (clears sort mode to Default).
     pub fn unshuffle(&mut self) {
         if let Some(items) = self.original_items.take() {
+            self.alphabet.take();
             self.items = items;
         }
         if let Some(tracks) = self.original_tracks.take() {
@@ -1206,6 +1274,7 @@ impl BrowseColumn {
         }
         // Count how many pinned items are at the start
         let start = self.pinned_count();
+        self.alphabet.take();
         self.items[start..].sort_by_cached_key(|item| match item {
             BrowseItem::Album { artist, year, .. } => (artist.to_lowercase(), *year),
             BrowseItem::Track { artist_name, .. } => (
@@ -1215,7 +1284,8 @@ impl BrowseColumn {
             _ => (String::new(), None),
         });
         if start < self.tracks.len() {
-            self.tracks[start..].sort_by_cached_key(|track| track.track_artist().to_lowercase());
+            std::sync::Arc::make_mut(&mut self.tracks)[start..]
+                .sort_by_cached_key(|track| track.track_artist().to_lowercase());
         }
         self.sort_mode = ColumnSortMode::ByArtist;
         self.selected_index = 0;
@@ -1230,10 +1300,12 @@ impl BrowseColumn {
         self.save_originals();
         let start = self.pinned_count();
         // Sort items
+        self.alphabet.take();
         self.items[start..].sort_by_cached_key(|item| item.title().to_lowercase());
         // Sort tracks in parallel
         if start < self.tracks.len() {
-            self.tracks[start..].sort_by_cached_key(|t| t.title.to_lowercase());
+            std::sync::Arc::make_mut(&mut self.tracks)[start..]
+                .sort_by_cached_key(|t| t.title.to_lowercase());
         }
         self.sort_mode = ColumnSortMode::ByTitle;
         self.selected_index = 0;
@@ -1248,6 +1320,7 @@ impl BrowseColumn {
         self.save_originals();
         let start = self.pinned_count();
         // Sort items
+        self.alphabet.take();
         self.items[start..].sort_by(|a, b| {
             let a_dur = if let BrowseItem::Track { duration_ms, .. } = a {
                 *duration_ms
@@ -1263,7 +1336,7 @@ impl BrowseColumn {
         });
         // Sort tracks in parallel
         if start < self.tracks.len() {
-            self.tracks[start..].sort_by_key(|a| a.duration_ms());
+            std::sync::Arc::make_mut(&mut self.tracks)[start..].sort_by_key(|a| a.duration_ms());
         }
         self.sort_mode = ColumnSortMode::ByDuration;
         self.selected_index = 0;
@@ -1278,6 +1351,7 @@ impl BrowseColumn {
         self.save_originals();
         let start = self.pinned_count();
         // Sort items
+        self.alphabet.take();
         self.items[start..].sort_by_cached_key(|item| match item {
             BrowseItem::Track {
                 album_name,
@@ -1291,7 +1365,8 @@ impl BrowseColumn {
         });
         // Sort tracks in parallel
         if start < self.tracks.len() {
-            self.tracks[start..].sort_by_cached_key(|t| (t.album_name().to_lowercase(), t.index));
+            std::sync::Arc::make_mut(&mut self.tracks)[start..]
+                .sort_by_cached_key(|t| (t.album_name().to_lowercase(), t.index));
         }
         self.sort_mode = ColumnSortMode::ByAlbum;
         self.selected_index = 0;
@@ -1304,8 +1379,8 @@ impl BrowseColumn {
             .enumerate()
             .skip(start)
             .filter(|(index, _)| {
-                let rows = if self.grouped_by_album {
-                    self.original_items.as_deref().unwrap_or(&self.items)
+                let rows = if self.grouped_by_album() {
+                    self.ungrouped_items.as_deref().unwrap_or(&self.items)
                 } else {
                     &self.items
                 };
@@ -1330,7 +1405,7 @@ impl BrowseColumn {
 
     /// Apply the selected column sort mode.
     pub fn apply_sort(&mut self, mode: ColumnSortMode) {
-        if self.sort_mode != mode && mode != ColumnSortMode::ByDateAdded {
+        if self.sort_mode != mode && !mode.newest_first() {
             self.sort_ascending = true;
         }
         match mode {
@@ -1340,16 +1415,23 @@ impl BrowseColumn {
             ColumnSortMode::ByTitle => self.sort_by_title(),
             ColumnSortMode::ByDuration => self.sort_by_duration(),
             ColumnSortMode::ByAlbum => self.sort_by_album(),
-            ColumnSortMode::ByDateAdded => self.sort_by_date_added(),
+            ColumnSortMode::ByDateAdded | ColumnSortMode::ByLastPlayed => {
+                self.sort_by_provider_date(mode)
+            }
         }
     }
 
     /// Restore the provider's newest-first order, without inferring dates from titles.
-    pub fn sort_by_date_added(&mut self) {
-        if self.sort_mode == ColumnSortMode::ByDateAdded {
+    fn sort_by_provider_date(&mut self, mode: ColumnSortMode) {
+        if self.sort_mode == mode {
             return;
         }
-        let Some(order) = &self.date_added_order else {
+        let order = match mode {
+            ColumnSortMode::ByDateAdded => &self.date_added_order,
+            ColumnSortMode::ByLastPlayed => &self.last_played_order,
+            _ => return,
+        };
+        let Some(order) = order else {
             return;
         };
         let positions: std::collections::HashMap<_, _> = order
@@ -1360,15 +1442,16 @@ impl BrowseColumn {
             .collect();
         self.save_originals();
         let start = self.pinned_count();
+        self.alphabet.take();
         self.items[start..]
             .sort_by_key(|item| positions.get(item.key()).copied().unwrap_or(usize::MAX));
-        self.sort_mode = ColumnSortMode::ByDateAdded;
+        self.sort_mode = mode;
         self.sort_ascending = false;
         self.selected_index = start;
     }
 
     /// Save originals if not already saved (used by sort methods).
-    fn save_originals(&mut self) {
+    pub(crate) fn save_originals(&mut self) {
         if self.original_items.is_none() {
             self.original_items = Some(self.items.clone());
             self.original_tracks = if self.tracks.is_empty() {
@@ -1396,25 +1479,30 @@ impl BrowseColumn {
             .count()
     }
 
+    pub fn grouped_by_album(&self) -> bool {
+        self.album_groups.is_some()
+    }
+
     /// Group tracks by album for playlist columns.
     ///
-    /// Saves originals, replaces items with BrowseItem::Album entries,
+    /// Replaces track rows with BrowseItem::Album entries,
     /// and stores track index groups in `album_groups`.
     pub fn group_by_album(&mut self) {
+        self.group_by_album_key(|track| super::downloads::album_key(track).into_owned());
+    }
+
+    pub(super) fn group_by_album_key(&mut self, key: impl Fn(&Track) -> String) {
         use std::collections::HashMap;
 
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() || self.grouped_by_album() {
             return;
         }
-
-        self.save_originals();
-        self.grouped_by_album = true;
 
         // Group track indices by album key, preserving first-seen order
         let mut key_to_group: HashMap<String, usize> = HashMap::new();
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for (i, track) in self.tracks.iter().enumerate() {
-            let album_key = super::downloads::album_key(track).into_owned();
+            let album_key = key(track);
             if let Some(&group_idx) = key_to_group.get(&album_key) {
                 groups[group_idx].1.push(i);
             } else {
@@ -1440,21 +1528,19 @@ impl BrowseColumn {
             album_groups.push(indices);
         }
 
-        self.items = album_items;
+        self.alphabet.take();
+        self.ungrouped_items = Some(std::mem::replace(&mut self.items, album_items));
         self.album_groups = Some(album_groups);
         self.selected_index = 0;
     }
 
     /// Restore original track view from album grouping.
     pub fn ungroup_by_album(&mut self) {
-        self.grouped_by_album = false;
         self.album_groups = None;
 
-        if let Some(items) = self.original_items.take() {
+        if let Some(items) = self.ungrouped_items.take() {
+            self.alphabet.take();
             self.items = items;
-        }
-        if let Some(tracks) = self.original_tracks.take() {
-            self.tracks = tracks;
         }
         self.selected_index = 0;
     }
@@ -1516,6 +1602,7 @@ impl MillerState<BrowseColumn> {
             col.title = title.into();
             let old_idx = col.selected_index;
             let selected_key = col.selected_item().map(|item| item.key().to_owned());
+            col.alphabet.take();
             col.items = items;
             col.selected_index = selected_key
                 .and_then(|key| col.items.iter().position(|item| item.key() == key))
@@ -1532,6 +1619,7 @@ impl MillerState<BrowseColumn> {
 /// State for the multi-artist radio picker popup.
 #[derive(Debug, Clone)]
 pub struct ArtistRadioPickerState {
+    pub launch_focused: bool,
     pub query: String,
     pub filtered_artists: Vec<Artist>,
     pub selected_artists: Vec<Artist>,
@@ -1753,6 +1841,7 @@ pub struct ScrollPins {
     pub history_offset: Option<usize>,
     pub history_click: Option<(String, std::time::Instant)>,
     pub queue_click_time: Option<std::time::Instant>,
+    #[cfg(feature = "terminal-ui")]
     pub queue_drag: Option<super::queue_pointer::Drag>,
     pub similar: Option<usize>,
     pub related: Option<usize>,
@@ -1787,6 +1876,8 @@ pub enum Modal {
 #[derive(Debug, Clone, Default)]
 pub struct Popups {
     modal: Modal,
+    input_instance: u64,
+    confirmation_instance: u64,
     pub library_picker_index: usize,
 }
 
@@ -1879,7 +1970,7 @@ impl Popups {
     modal_accessors!(
         input_dialog,
         input_dialog_mut,
-        set_input_dialog,
+        replace_input_dialog,
         take_input_dialog,
         Input,
         InputDialog
@@ -1892,6 +1983,18 @@ impl Popups {
         Library,
         crate::app::sources::dialogs::Dialog
     );
+    pub fn set_input_dialog(&mut self, dialog: Option<InputDialog>) {
+        if dialog.is_some() {
+            self.input_instance = self.input_instance.wrapping_add(1);
+        }
+        self.replace_input_dialog(dialog);
+    }
+    pub fn input_instance(&self) -> Option<u64> {
+        self.input_dialog().map(|_| self.input_instance)
+    }
+    pub fn confirmation_instance(&self) -> Option<u64> {
+        self.confirm_dialog().map(|_| self.confirmation_instance)
+    }
     pub fn library_picker_active(&self) -> bool {
         matches!(self.base(), Modal::LibraryPicker)
     }
@@ -1939,6 +2042,7 @@ impl Popups {
     pub fn set_confirm_dialog(&mut self, dialog: Option<ConfirmDialog>) {
         self.take_confirm_dialog();
         if let Some(dialog) = dialog {
+            self.confirmation_instance = self.confirmation_instance.wrapping_add(1);
             self.modal = Modal::Confirmation {
                 dialog: Box::new(dialog),
                 parent: Box::new(match std::mem::take(&mut self.modal) {
@@ -1988,6 +2092,7 @@ pub struct ArtworkState {
     pub fetch: ArtworkFetch,
     pub grid_cache: HashMap<String, Vec<u8>>,
     grid_cache_order: std::collections::VecDeque<String>,
+    grid_item_revisions: HashMap<String, u64>,
     grid_cache_bytes: usize,
     pub grid_generation: u64,
     pub grid_revision: u64,
@@ -2003,7 +2108,13 @@ impl ArtworkState {
     const MAX_GRID_CACHE_ENTRIES: usize = 256;
     const MAX_GRID_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
+    /// Revision of this cover, independent of arrivals for other albums.
+    pub fn grid_item_revision(&self, key: &str) -> Option<u64> {
+        self.grid_item_revisions.get(key).copied()
+    }
+
     pub fn remove_grid_art(&mut self, key: &str) {
+        self.grid_item_revisions.remove(key);
         if let Some(previous) = self.grid_cache.remove(key) {
             self.grid_cache_bytes = self.grid_cache_bytes.saturating_sub(previous.len());
             self.grid_cache_order.retain(|item| item != key);
@@ -2021,6 +2132,8 @@ impl ArtworkState {
         self.remove_grid_art(&key);
         self.grid_cache_bytes = self.grid_cache_bytes.saturating_add(data.len());
         self.grid_revision = self.grid_revision.wrapping_add(1);
+        self.grid_item_revisions
+            .insert(key.clone(), self.grid_revision);
         self.grid_cache.insert(key.clone(), data);
         self.grid_cache_order.push_back(key);
 
@@ -2031,6 +2144,7 @@ impl ArtworkState {
                 self.clear_grid_art();
                 break;
             };
+            self.grid_item_revisions.remove(&oldest);
             if let Some(removed) = self.grid_cache.remove(&oldest) {
                 self.grid_cache_bytes = self.grid_cache_bytes.saturating_sub(removed.len());
             }
@@ -2059,6 +2173,7 @@ impl ArtworkState {
         self.grid_generation = self.grid_generation.wrapping_add(1);
         self.grid_revision = self.grid_revision.wrapping_add(1);
         self.grid_cache.clear();
+        self.grid_item_revisions.clear();
         self.grid_cache_order.clear();
         self.grid_cache_bytes = 0;
     }
@@ -2280,18 +2395,44 @@ impl TuiWorkspace {
     }
 }
 
-/// Root application state.
+/// The playback pane shared by presentations that can dock it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockedQueue {
+    #[default]
+    Closed,
+    Next,
+    History,
+}
+
+impl DockedQueue {
+    pub fn visible(self) -> bool {
+        self != Self::Closed
+    }
+
+    pub fn history(self) -> bool {
+        self == Self::History
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if !visible {
+            *self = Self::Closed;
+        } else if !self.visible() {
+            *self = Self::Next;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub downloads: super::downloads::State,
     pub player_sync: super::player_sync::State,
     pub staged_settings: Option<super::settings_transfer::Draft>,
+    #[cfg(feature = "terminal-ui")]
     pub terminal_text_selection: Option<(super::terminal_text::Target, std::ops::Range<usize>)>,
     pub presentation_anchors: Option<super::view_continuity::BrowseAnchors>,
     pub browse_viewport: Option<super::view_continuity::BrowseAnchors>,
     pub windowed_presentation: super::windowed_presentation::Presentation,
     /// Remembered GUI arrangement, retained while the Text presentation is active.
-    pub gui_multiple_windows: bool,
     pub sources: crate::app::sources::SourceState,
     // Connection
     pub active_library: Option<String>,
@@ -2311,6 +2452,8 @@ pub struct AppState {
 
     // Navigation
     pub view: View,
+    /// Frontend destination for an explicit library playback start.
+    pub library_playback_view: Option<View>,
     pub previous_view: Option<View>,
     pub help_scroll: u16,
     pub browse_category: BrowseCategory,
@@ -2327,7 +2470,8 @@ pub struct AppState {
     /// but are filtered out of `category_rows()`.
     pub hidden_sections: Vec<BrowseCategory>,
     pub desktop_library_root: LibraryRoot,
-    pub tui_queue_visible: bool,
+    pub docked_queue: DockedQueue,
+    pub view_reset_generation: u64,
     /// Visibility of the terminal library sidebar.
     pub tui_sidebar_visible: bool,
     pub tui_motion: super::tui_motion::Motion,
@@ -2340,8 +2484,14 @@ pub struct AppState {
     /// Standalone Shift state reported by enhanced terminal keyboard input.
     pub tui_shift_held: bool,
     /// Terminal header cursor, separate from the retained item selection.
+    #[cfg(feature = "terminal-ui")]
     pub tui_artist_focus: Option<super::presentation::ArtistLink>,
     pub tui_footer_focus: Option<usize>,
+    pub tui_cancel_download: Option<String>,
+    pub tui_library_button: Option<super::tui_navigation::LibraryButton>,
+    pub tui_player_link: Option<super::library_details::Destination>,
+    pub tui_overlay_close: Option<super::tui_navigation::Overlay>,
+    pub tui_sidebar_header: Option<super::tui_navigation::SidebarButton>,
     pub tui_rail_focus: Option<super::tui_navigation::RailControl>,
     pub tui_queue_type_focused: bool,
     pub tui_transport_focus: Option<super::transport_controls::TransportControl>,
@@ -2352,6 +2502,7 @@ pub struct AppState {
     pub desktop_frontend: bool,
     pub desktop_hidden_library_roots: Vec<LibraryRoot>,
     pub desktop_player_visible: bool,
+    pub desktop_visualizer_window: bool,
     /// Whether the host presents visualizers and needs their audio analysis.
     pub visualizers_available: bool,
     /// Whether the host uses a navigable playback waveform without visualizers.
@@ -2360,6 +2511,9 @@ pub struct AppState {
     pub remix_allow_same_artist: bool,
     pub show_compilation_only_artists: bool,
     pub album_grid: bool,
+    pub artist_grid: bool,
+    pub column_grids: HashMap<String, bool>,
+    pub column_artwork_sizes: HashMap<String, u8>,
     pub singles_track_limit: u32,
     pub revealed_compilation_artist: Option<String>,
     pub desktop_collapsed_sections: Vec<String>,
@@ -2378,13 +2532,15 @@ pub struct AppState {
     pub playback: PlaybackState,
     pub queue: QueueState,
     pub listening_history: super::listening_history::History,
-    pub showing_queue_history: bool,
+
     pub history_cursor: usize,
     pub play_recorded: bool,
+    pub(crate) history_writer: super::listening_history::Writer,
     /// Last-wins generation for async "replace queue and play" loads.
     pub queue_play_request_id: u64,
     /// Whether user is currently dragging the seek indicator
-    pub seek_drag: Option<ratatui::layout::Rect>,
+    #[cfg(feature = "terminal-ui")]
+    pub seek_drag: Option<(ratatui::layout::Rect, u64)>,
     pub volume_drag: bool,
     /// Consecutive playback errors (for auto-skip with limit)
     pub consecutive_playback_errors: u32,
@@ -2507,7 +2663,7 @@ pub struct AppState {
 
     /// Alphabet jump strip (Library category only). Whether the strip
     /// has keyboard focus, and which letter index is highlighted.
-    /// Index space matches `ALPHABET_STRIP_LETTERS`: 0=%, 1=0, 2..=27=a..z.
+    /// Index into the displayed alphabet destinations for the focused column.
     pub alphabet_strip_focused: bool,
     pub alphabet_strip_index: usize,
 
@@ -2517,6 +2673,7 @@ pub struct AppState {
     /// selected and never queried before. Empty `Vec` means the API
     /// returned no similar tracks (distinct from "not yet loaded").
     pub track_pane_similar: HashMap<String, Result<Vec<Track>, String>>,
+    pub instrumental_tracks: std::collections::HashSet<String>,
     pub inline_lyrics: Option<super::lyrics::InlineLyrics>,
     /// Track keys whose similar-tracks fetch is currently in flight.
     pub track_pane_similar_loading: std::collections::HashSet<String>,
@@ -2588,6 +2745,7 @@ pub struct AppState {
 
     /// Last successfully rendered hit-test geometry, installed by the event loop.
     /// Populated each frame by render code, consumed by mouse_input handlers.
+    #[cfg(feature = "terminal-ui")]
     pub hit_regions: crate::app::presentation::HitRegions,
 
     // Library switch loading state
@@ -2610,7 +2768,7 @@ pub struct AppState {
     /// pane simply renders nothing for that frame and reappears when
     /// a Track is focused again.
     pub track_pane_open: bool,
-    pub now_playing_details_visible: bool,
+    pub player_sheet: Option<super::details::PlayerSheet>,
 
     /// Per-service "external search enabled" toggles, mirrored from
     /// `config.ui.enable_*_search`. Renderers (palette / context menu
@@ -2913,6 +3071,17 @@ impl MillerState<StationColumn> {
 }
 
 impl AppState {
+    pub(crate) fn seek_dragging(&self) -> bool {
+        #[cfg(feature = "terminal-ui")]
+        {
+            self.seek_drag.is_some()
+        }
+        #[cfg(not(feature = "terminal-ui"))]
+        {
+            false
+        }
+    }
+
     /// Requested windowed mode, including a presentation handoff that is still preparing.
     pub fn application_mode(&self) -> Option<super::launch::ApplicationMode> {
         self.windowed_presentation
@@ -2923,6 +3092,12 @@ impl AppState {
     pub fn artwork_mode(&self) -> ArtworkMode {
         self.artwork.mode
     }
+    pub fn track_items(&self, tracks: &[Track]) -> Vec<BrowseItem> {
+        BrowseItem::from_tracks_with_labels(tracks, |track| {
+            self.library.compilations.artist_label(track).into_owned()
+        })
+    }
+
     pub fn initialize_column_artwork(&self, column: &mut BrowseColumn) {
         column.artwork_visible =
             column_artwork_key(self.browse_category, std::slice::from_ref(column), 0)
@@ -2930,8 +3105,12 @@ impl AppState {
                     self.artwork
                         .column_visibility
                         .get(&key)
+                        .or_else(|| {
+                            legacy_column_artwork_key(&key)
+                                .and_then(|legacy| self.artwork.column_visibility.get(legacy))
+                        })
                         .copied()
-                        .unwrap_or(true)
+                        .unwrap_or_else(|| default_column_artwork(&key))
                 })
                 .unwrap_or(false);
     }
@@ -2995,6 +3174,7 @@ impl AppState {
         self.jump_history.clear();
         self.revealed_compilation_artist = None;
         self.radio_task = None;
+        self.instrumental_tracks.clear();
         self.library_generation = self.library_generation.wrapping_add(1);
         self.sources.nav_tasks.clear();
         self.sources.random_albums = Default::default();
@@ -3035,11 +3215,11 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             staged_settings: None,
+            #[cfg(feature = "terminal-ui")]
             terminal_text_selection: None,
             presentation_anchors: None,
             browse_viewport: None,
             windowed_presentation: Default::default(),
-            gui_multiple_windows: false,
             sources: Default::default(),
 
             downloads: Default::default(),
@@ -3056,6 +3236,7 @@ impl AppState {
             pending_library_details: None,
 
             view: View::Browse,
+            library_playback_view: None,
             previous_view: None,
             help_scroll: 0,
             browse_category: BrowseCategory::Library,
@@ -3064,7 +3245,8 @@ impl AppState {
             category_column_index: 0,
             hidden_sections: BrowseCategory::hidden_by_default().to_vec(),
             desktop_library_root: LibraryRoot::Artists,
-            tui_queue_visible: true,
+            docked_queue: DockedQueue::Closed,
+            view_reset_generation: 0,
             tui_sidebar_visible: true,
             tui_motion: Default::default(),
             tui_description_submit_focused: false,
@@ -3075,21 +3257,31 @@ impl AppState {
             tui_shift_held: false,
             tui_column_header: None,
             tui_footer_focus: None,
+            tui_overlay_close: None,
+            tui_cancel_download: None,
+            tui_library_button: None,
+            tui_player_link: None,
+            tui_sidebar_header: None,
             tui_rail_focus: None,
             tui_queue_type_focused: false,
             tui_transport_focus: None,
+            #[cfg(feature = "terminal-ui")]
             tui_artist_focus: None,
             tui_queue_workspace: TuiWorkspace::Library,
             tui_browsing_player: false,
             desktop_frontend: false,
             desktop_hidden_library_roots: vec![],
             desktop_player_visible: false,
+            desktop_visualizer_window: false,
             visualizers_available: true,
             playback_waveform_available: false,
             desktop_player_fullscreen: DesktopFullscreenView::Closed,
             remix_allow_same_artist: false,
             show_compilation_only_artists: false,
             album_grid: true,
+            artist_grid: false,
+            column_grids: Default::default(),
+            column_artwork_sizes: Default::default(),
             singles_track_limit: crate::services::singles::DEFAULT_LIMIT,
             revealed_compilation_artist: None,
             desktop_collapsed_sections: vec![],
@@ -3103,10 +3295,12 @@ impl AppState {
                 tracing::warn!("Could not load listening history: {e}");
                 Default::default()
             }),
-            showing_queue_history: false,
+
             history_cursor: 0,
             play_recorded: false,
+            history_writer: Default::default(),
             queue_play_request_id: 0,
+            #[cfg(feature = "terminal-ui")]
             seek_drag: None,
             volume_drag: false,
             consecutive_playback_errors: 0,
@@ -3161,6 +3355,7 @@ impl AppState {
             alphabet_strip_focused: false,
             alphabet_strip_index: 0,
             track_pane_similar: HashMap::new(),
+            instrumental_tracks: Default::default(),
             inline_lyrics: None,
             track_pane_similar_loading: std::collections::HashSet::new(),
             select_mode: false,
@@ -3181,12 +3376,13 @@ impl AppState {
             palette: PaletteState::default(),
             marquee: MarqueeState::default(),
             marquee_subtitle: MarqueeState::default(),
+            #[cfg(feature = "terminal-ui")]
             hit_regions: crate::app::presentation::HitRegions::default(),
             library_loading: false,
 
             scroll: ScrollPins::default(),
             track_pane_open: false,
-            now_playing_details_visible: false,
+            player_sheet: None,
             external_search: ExternalSearchSettings::default(),
             web_search_provider: Default::default(),
             last_playlist_destinations: Default::default(),
@@ -3404,7 +3600,13 @@ impl AppState {
         let nav = self.browse_nav()?;
         let col = nav.columns.get(col_idx)?;
         if col.has_album_details() {
-            return None;
+            return col
+                .compilation_artist
+                .as_ref()
+                .map(|_| SortColumnType::Track);
+        }
+        if col.compilation_tracks.is_some() {
+            return Some(SortColumnType::AllTracks);
         }
         if super::downloads::is_root_column(self, col_idx) {
             Some(if self.downloads.group_by_album {
@@ -3419,6 +3621,8 @@ impl AppState {
             .any(|i| matches!(i, BrowseItem::Artist { .. }))
         {
             Some(SortColumnType::Artist)
+        } else if col.last_played_order.is_some() {
+            Some(SortColumnType::PlayedAlbums)
         } else if col
             .items
             .iter()
@@ -3436,12 +3640,13 @@ impl AppState {
             .any(|item| matches!(item, BrowseItem::Playlist { .. }))
             || (self.browse_category == BrowseCategory::Playlists
                 && col_idx == 0
-                && col.lazy.is_none())
+                && !matches!(col.play_all_row, Some(PlayAllRow::Playlist { .. })))
         {
             Some(SortColumnType::Playlist)
-        } else if col.grouped_by_album {
+        } else if col.grouped_by_album() {
             Some(SortColumnType::Album)
-        } else if col.lazy.is_some() || matches!(col.items.first(), Some(BrowseItem::Track { .. }))
+        } else if matches!(col.play_all_row, Some(PlayAllRow::Playlist { .. }))
+            || matches!(col.items.first(), Some(BrowseItem::Track { .. }))
         {
             Some(if self.is_special_track_column(nav, col_idx) {
                 SortColumnType::AllTracks
@@ -3469,13 +3674,7 @@ impl AppState {
     /// render-side condition so keyboard handlers can reach the strip
     /// only when it's actually on screen.
     pub fn alphabet_strip_visible(&self) -> bool {
-        self.browse_category == BrowseCategory::Library
-            && self.sources.nav_collection.is_none()
-            && self.artist_nav.columns.first().is_some_and(|c| {
-                !c.has_album_details()
-                    && !c.items.is_empty()
-                    && c.sort_mode != ColumnSortMode::Shuffled
-            })
+        super::alphabet::visible(self, super::alphabet::focused_column(self))
     }
 
     /// The track currently highlighted in the focused Miller column,
@@ -3554,6 +3753,17 @@ impl AppState {
         }
     }
 
+    pub fn album_for_playback(&self) -> Option<(String, String)> {
+        self.focused_album().or_else(|| {
+            match self.browse_nav()?.focused()?.play_all_row.as_ref()? {
+                PlayAllRow::Album { rating_key, title } => {
+                    Some((rating_key.clone(), title.clone()))
+                }
+                _ => None,
+            }
+        })
+    }
+
     /// Visible ordered track list and highlighted row for palette commands.
     /// Never fall back to a retained navigation column from another view.
     pub fn palette_track_list(&self) -> Option<(&[Track], usize)> {
@@ -3601,7 +3811,7 @@ impl AppState {
     }
 
     pub fn palette_target_track(&self) -> Option<Track> {
-        if self.view == View::Queue && self.showing_queue_history && !self.palette.player_context {
+        if self.view == View::Queue && self.docked_queue.history() && !self.palette.player_context {
             return self
                 .listening_history
                 .get(self.history_cursor)?
@@ -3817,14 +4027,29 @@ impl AppState {
             || (self.view == View::Queue && self.tui_queue_workspace == TuiWorkspace::NowPlaying)
     }
 
+    pub fn show_library_playback(&mut self, default: Option<View>) {
+        if let Some(view) = self.library_playback_view.or(default) {
+            self.set_view(view);
+        }
+    }
+
     pub fn set_view(&mut self, view: View) {
-        if view != View::Queue {
+        if view != View::NowPlaying {
+            self.player_sheet = None;
+        }
+        if view == View::Queue {
+            self.docked_queue.set_visible(true);
+        } else {
             self.tui_queue_type_focused = false;
         }
         self.fullscreen = crate::app::state::FullscreenView::Closed;
         if self.view == view {
             return;
         }
+        self.tui_player_link = None;
+        self.tui_cancel_download = None;
+        self.tui_library_button = None;
+        self.tui_sidebar_header = None;
         if view != View::Browse {
             self.tui_description_focused = false;
             self.tui_description_submit_focused = false;
@@ -4295,6 +4520,25 @@ impl AppState {
     }
 }
 
+pub fn default_column_artwork(key: &str) -> bool {
+    matches!(
+        key,
+        "type:albums"
+            | "type:recent-albums"
+            | "type:played-albums"
+            | "type:artist-details"
+            | "type:album-details"
+    )
+}
+
+pub fn legacy_column_artwork_key(key: &str) -> Option<&'static str> {
+    match key {
+        "type:recent-albums" | "type:played-albums" => Some("type:albums"),
+        "type:all-tracks" => Some("type:tracks"),
+        _ => None,
+    }
+}
+
 pub fn column_artwork_key(
     _category: BrowseCategory,
     columns: &[BrowseColumn],
@@ -4306,10 +4550,24 @@ pub fn column_artwork_key(
             BrowseDetails::Artist(_) => "artist-details",
             BrowseDetails::Album { .. } => "album-details",
         }
+    } else if column.last_played_order.is_some() {
+        "played-albums"
+    } else if column.date_added_order.is_some() {
+        "recent-albums"
     } else {
         column.items.iter().find_map(|item| match item {
             BrowseItem::Album { .. } => Some("albums"),
-            BrowseItem::Track { .. } => Some("tracks"),
+            BrowseItem::Artist { .. } => Some("artists"),
+            BrowseItem::Track { .. } => Some(
+                if matches!(
+                    column.play_all_row,
+                    Some(PlayAllRow::Playlist { .. } | PlayAllRow::AllTracks { .. })
+                ) {
+                    "all-tracks"
+                } else {
+                    "tracks"
+                },
+            ),
             _ => None,
         })?
     };
@@ -4785,6 +5043,7 @@ pub enum PaletteCommandKind {
     GotoNowPlaying,
     OpenHelp,
     OpenSettings,
+    ResetView,
     OpenSearch,
     SaveQueue,
     ImportPlaylist,
@@ -4833,8 +5092,10 @@ pub enum PaletteCommandKind {
     /// Toggle album-art tiles on the focused album column.
     ToggleArtwork,
     ToggleCompilationArtists,
+    ToggleAllArtists,
     /// Toggle group-by-album on a playlist tracks column.
     ToggleGroupByAlbum,
+    AdjustGridArtwork(i8),
     /// Play just the focused track (replace queue with this one
     /// track). Context-aware: only surfaced when the focused row is
     /// a Track.
@@ -4852,6 +5113,7 @@ pub enum PaletteCommandKind {
     /// queue with its tracks). Surfaced when a Browse album row is
     /// focused.
     PlayFocusedAlbum,
+    PlayFocusedAlbumShuffled,
     /// Open the Artist Bio popup for whatever artist the current
     /// row resolves to (track → its artist; album → album artist;
     /// artist row → that artist; falls back to now-playing).
@@ -5024,6 +5286,7 @@ pub struct PlaybackState {
     /// Identity of the current URL/preparation effect. This advances before
     /// transcode negotiation so a late decision cannot start an old track.
     pub preparation_id: u64,
+    pub(crate) paused_buffering_attempt: Option<u64>,
     pub status: PlayStatus,
     pub position_ms: u64,
     pub duration_ms: u64,
@@ -5042,6 +5305,7 @@ impl Default for PlaybackState {
         Self {
             request_id: 0,
             preparation_id: 0,
+            paused_buffering_attempt: None,
             status: PlayStatus::Stopped,
             position_ms: 0,
             duration_ms: 0,
@@ -5342,19 +5606,19 @@ pub enum TextampSetting {
 pub enum SettingsPage {
     #[default]
     Themes,
-    Audio,
+    Behavior,
     Sidebar,
-    Services,
+    Caches,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 4] = [Self::Themes, Self::Audio, Self::Sidebar, Self::Services];
+    pub const ALL: [Self; 4] = [Self::Themes, Self::Behavior, Self::Sidebar, Self::Caches];
     pub fn name(self) -> &'static str {
         match self {
             Self::Themes => "Appearance",
-            Self::Audio => "Audio",
+            Self::Behavior => "Behavior",
             Self::Sidebar => "Sidebar",
-            Self::Services => "Search",
+            Self::Caches => "Caches",
         }
     }
     pub fn step(self, forward: bool) -> Self {
@@ -5400,22 +5664,7 @@ impl AppState {
                 )
                 .collect();
         }
-        if page == SettingsPage::Services {
-            return [
-                SearchTarget::AppleMusic,
-                SearchTarget::Spotify,
-                SearchTarget::YouTube,
-            ]
-            .into_iter()
-            .map(ExternalSearch)
-            .chain(
-                crate::services::web_search::Provider::ALL
-                    .into_iter()
-                    .map(WebSearch),
-            )
-            .collect();
-        }
-        if page == SettingsPage::Audio {
+        if page == SettingsPage::Behavior {
             let mut items = Vec::new();
             if self
                 .sources
@@ -5426,6 +5675,20 @@ impl AppState {
                 items.push(Transcode);
             }
             items.push(RemixAllowSameArtist);
+            items.extend(
+                [
+                    SearchTarget::AppleMusic,
+                    SearchTarget::Spotify,
+                    SearchTarget::YouTube,
+                ]
+                .into_iter()
+                .map(ExternalSearch)
+                .chain(
+                    crate::services::web_search::Provider::ALL
+                        .into_iter()
+                        .map(WebSearch),
+                ),
+            );
             return items;
         }
         Vec::new()
@@ -5436,6 +5699,7 @@ impl AppState {
 #[derive(Debug, Clone, Default)]
 pub struct SettingsState {
     pub about_taps: u8,
+    pub activity_open: bool,
     pub activity_history: Option<std::sync::Arc<str>>,
     pub page: SettingsPage,
     /// Return from a connection or rename form to its library setup page.
@@ -5461,6 +5725,21 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    /// The About artwork reveals diagnostics after four activations.
+    pub fn activate_artwork(count: &mut u8) -> bool {
+        *count = (*count + 1) % 4;
+        *count == 0
+    }
+
+    pub fn close_activity(&mut self) -> bool {
+        if !self.activity_open {
+            return false;
+        }
+        self.activity_open = false;
+        self.scroll = 0;
+        true
+    }
+
     /// One flat category list; app pages and library management share navigation.
     pub const CATEGORY_COUNT: usize = SettingsPage::ALL.len() + 2;
 
@@ -5483,6 +5762,7 @@ impl SettingsState {
             return;
         }
         self.about_taps = 0;
+        self.activity_open = false;
         self.activity_history = None;
         self.section = if index == 0 {
             SettingsSection::Libraries
@@ -5511,6 +5791,16 @@ pub struct InputDialog {
 /// What action to take when input dialog is confirmed.
 #[derive(Debug, Clone)]
 pub enum InputDialogAction {
+    PlayerPlaylistFilter,
+    PlayerName {
+        volume_uuid: String,
+        source_id: String,
+    },
+    PlayerPlaylist {
+        volume_uuid: String,
+        source_id: String,
+        name: String,
+    },
     SinglesTrackLimit,
     AudioMuseSearch(crate::audiomuse::Feature),
     SaveDescriptionPlaylist {
@@ -5548,7 +5838,9 @@ impl InputDialogAction {
         match self {
             Self::AudioMuseSearch(_) => "Search",
             Self::CreatePlaylist { .. } => "Create",
-            Self::FolderLocation => "Continue",
+            Self::PlayerPlaylistFilter => "Filter",
+            Self::PlayerPlaylist { .. } => "Set Up Player",
+            Self::FolderLocation | Self::PlayerName { .. } => "Continue",
             Self::ImportPlaylist { .. } => "Import",
             Self::ExportPlaylist { .. } => "Export",
             _ => "Save",
@@ -5680,7 +5972,6 @@ pub enum ConfirmAction {
     RemoveFolder(String),
 
     RefreshCache,
-    ClearLibraryCache,
     ClearSourceCache(crate::app::sources::LibraryChoice),
     ClearArtworkCache(crate::app::sources::LibraryChoice),
 
@@ -5696,6 +5987,7 @@ pub struct ListFilterState {
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub loading: bool,
     pub results: Option<ListFilterResults>,
+    pub(crate) task: Option<crate::app::tasks::TaskLease>,
     /// Index into matched_indices (which filtered result is selected).
     pub selected: usize,
     /// Source index to retain when the records change without a query edit.
@@ -5717,6 +6009,7 @@ impl Default for ListFilterState {
             results: None,
             selected: 0,
             refresh_anchor: None,
+            task: None,
             category: BrowseCategory::Library,
             column: 0,
         }
@@ -5727,6 +6020,7 @@ impl ListFilterState {
     /// Invalidate pending workers without interrupting the application thread.
     pub fn advance_version(&mut self) {
         use std::sync::atomic::Ordering;
+        self.task = None;
         self.version = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     }
 

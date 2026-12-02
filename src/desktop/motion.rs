@@ -10,6 +10,139 @@ pub const COLUMN_DURATION: Duration = Duration::from_millis(180);
 pub const PLAYER_DURATION: Duration = Duration::from_millis(360);
 pub const TRANSPORT_HEIGHT: f32 = 72.;
 pub const FOOTER_HEIGHT: f32 = 20.;
+const GRID_RESIZE_SETTLE: Duration = Duration::from_millis(60);
+const GRID_REFLOW: Duration = Duration::from_millis(220);
+
+pub(super) struct GridLayout {
+    pub width: Pixels,
+    pub columns: usize,
+    last_resize: std::time::Instant,
+    reflow: Option<GridReflow>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GridReflow {
+    from: crate::app::view_options::AlbumGrid,
+    to: crate::app::view_options::AlbumGrid,
+    anchor: usize,
+    started: std::time::Instant,
+}
+
+impl GridLayout {
+    pub fn new(width: Pixels, columns: usize, now: std::time::Instant) -> Self {
+        Self {
+            width,
+            columns,
+            last_resize: now,
+            reflow: None,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        width: Pixels,
+        columns: usize,
+        grid: crate::app::view_options::AlbumGrid,
+        anchor: usize,
+        animate: bool,
+        now: std::time::Instant,
+    ) -> (bool, bool) {
+        let resized = width != self.width;
+        if f32::from(width).round() != f32::from(self.width).round() {
+            self.last_resize = now;
+        }
+        self.width = width;
+        if columns == self.columns {
+            return (resized, false);
+        }
+        if animate && now.duration_since(self.last_resize) < GRID_RESIZE_SETTLE {
+            return (resized, true);
+        }
+        self.columns = columns;
+        self.reflow = (animate && grid.columns > 1).then_some(GridReflow {
+            from: grid,
+            to: crate::app::view_options::AlbumGrid { columns, ..grid },
+            anchor,
+            started: now,
+        });
+        (true, false)
+    }
+
+    pub fn reflow(&self, now: std::time::Instant) -> Option<(GridReflow, f32)> {
+        let reflow = self.reflow?;
+        let t =
+            now.saturating_duration_since(reflow.started).as_secs_f32() / GRID_REFLOW.as_secs_f32();
+        (t < 1.).then(|| (reflow, (1. - t).powi(3)))
+    }
+}
+
+impl GridReflow {
+    pub fn tile_offset(
+        self,
+        position: usize,
+        width: Pixels,
+        height: Pixels,
+        remaining: f32,
+    ) -> (Point<Pixels>, f32) {
+        let center = |grid: crate::app::view_options::AlbumGrid| {
+            (position - grid.start(grid.band(position))) as f32 / grid.columns as f32
+                + 0.5 / grid.columns as f32
+        };
+        let relative_band = |grid: crate::app::view_options::AlbumGrid| {
+            grid.band(position) as f32 - grid.band(self.anchor) as f32
+        };
+        let rows = relative_band(self.from) - relative_band(self.to);
+        (
+            point(
+                width * (center(self.from) - center(self.to)) * remaining,
+                height * rows.clamp(-2., 2.) * remaining,
+            ),
+            if rows.abs() > 2. { 1. - remaining } else { 1. },
+        )
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn album_grid_reflows_once_after_width_settles() {
+    use crate::app::view_options::AlbumGrid;
+    let start = std::time::Instant::now();
+    let mut layout = GridLayout::new(px(560.), 4, start);
+    let grid = AlbumGrid {
+        first: 0,
+        columns: 4,
+    };
+    let drag = start + Duration::from_millis(40);
+    assert_eq!(
+        layout.observe(px(710.), 5, grid, 16, true, drag),
+        (true, true)
+    );
+    let stop = drag + Duration::from_millis(20);
+    assert_eq!(
+        layout.observe(px(836.), 6, grid, 16, true, stop),
+        (true, true)
+    );
+    assert_eq!(layout.columns, 4);
+    let ready = stop + GRID_RESIZE_SETTLE;
+    assert_eq!(
+        layout.observe(px(836.), 6, grid, 16, true, ready),
+        (true, false)
+    );
+    assert_eq!(layout.columns, 6);
+    let (reflow, remaining) = layout.reflow(ready).unwrap();
+    assert_eq!(
+        reflow.tile_offset(16, px(836.), px(120.), remaining).0.y,
+        px(0.)
+    );
+    let (offset, opacity) = reflow.tile_offset(19, px(836.), px(120.), remaining);
+    assert!(offset.x > px(0.));
+    assert_eq!(offset.y, px(-120.));
+    assert_eq!(opacity, 1.);
+    let (_, halfway) = layout.reflow(ready + GRID_REFLOW / 2).unwrap();
+    assert!(halfway > 0. && halfway < remaining);
+    assert!(layout.reflow(ready + GRID_REFLOW).is_none());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PaneKey {
     Column(usize),

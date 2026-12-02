@@ -6,7 +6,6 @@
 
 pub use crate::app::event_core::*;
 
-use crossterm::event::{KeyEvent, MouseEvent};
 use tokio::sync::mpsc;
 
 /// Top-level application event.
@@ -15,18 +14,12 @@ use tokio::sync::mpsc;
 /// type into the shared `mpsc::Sender<Event>`.
 #[derive(Debug, Clone)]
 pub enum Event {
-    // Terminal input ----------------------------------------------------
-    /// Raw terminal key press.
-    Key(KeyEvent),
-    /// Literal text from bracketed paste or a native input method.
-    Paste(String),
-    /// Raw terminal mouse event.
-    Mouse(MouseEvent),
-    /// Terminal resized to (cols, rows).
-    Resize(u16, u16),
-    /// The terminal input source failed; stop instead of spinning forever.
-    InputError(String),
-    WorkerFailed(String),
+    #[cfg(feature = "terminal-ui")]
+    Terminal(crate::tui::Input),
+    WorkerFailed(super::tasks::WorkerFailure),
+    #[cfg(feature = "terminal-ui")]
+    TerminalInputFailed(String),
+    HistorySaved(u64, Result<super::listening_history::History, String>),
     RadioResult {
         generation: u64,
         navigation_generation: Option<u64>,

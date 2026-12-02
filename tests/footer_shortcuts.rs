@@ -1,3 +1,4 @@
+mod common;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend};
 use textamp::app::{
@@ -82,7 +83,7 @@ fn narrow_footer_keeps_navigation_and_status_out_of_each_others_hit_targets() {
 fn queue_rows_are_centered_and_footer_has_its_own_separator() {
     for width in [50, 100, 140] {
         let mut app = AppState::new();
-        app.tui_queue_visible = true;
+        app.docked_queue.set_visible(true);
         app.terminal_width = width;
         app.terminal_height = 32;
         let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
@@ -123,7 +124,7 @@ fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
             app.view = view;
             for key in ['2', 'u'] {
                 for _ in 0..2 {
-                    let before = app.tui_queue_visible;
+                    let before = app.docked_queue.visible();
                     let actions = key_input::handle_key(
                         KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
                         &mut app,
@@ -139,7 +140,7 @@ fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
                         &mut app,
                     )
                     .unwrap();
-                    assert_eq!(app.tui_queue_visible, !before);
+                    assert_eq!(app.docked_queue.visible(), !before);
                     assert_eq!(app.view, view);
                 }
             }
@@ -162,7 +163,7 @@ fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
 fn sidebar_trash_targets_the_visible_queue_tab() {
     use textamp::app::action::QueueAction;
     let mut app = AppState::new();
-    app.tui_queue_visible = true;
+    app.docked_queue.set_visible(true);
     app.set_view(View::Queue);
     app.queue.tracks = vec![Default::default()].into();
     app.listening_history = vec![textamp::app::listening_history::Play::from_track(
@@ -170,7 +171,11 @@ fn sidebar_trash_targets_the_visible_queue_tab() {
     )]
     .into();
     for history in [false, true] {
-        app.showing_queue_history = history;
+        app.docked_queue = if history {
+            textamp::app::state::DockedQueue::History
+        } else {
+            textamp::app::state::DockedQueue::Next
+        };
         draw(&mut app, 120);
         let rect = app.hit_regions.queue_clear.unwrap();
         let actions = mouse_input::handle_mouse(
@@ -194,8 +199,8 @@ fn sidebar_trash_targets_the_visible_queue_tab() {
 fn history_track_click_selects_the_occurrence_for_keyboard_commands() {
     use textamp::app::{action::QueueAction, listening_history::Play, track_context::ContextKind};
     let mut app = AppState::new();
-    app.tui_queue_visible = true;
-    app.showing_queue_history = true;
+    app.docked_queue.set_visible(true);
+    app.docked_queue = textamp::app::state::DockedQueue::History;
     let plays = vec![
         Play::from_track(&Default::default()),
         Play::from_track(&Default::default()),
@@ -228,7 +233,7 @@ fn history_track_click_selects_the_occurrence_for_keyboard_commands() {
 #[test]
 fn queue_type_header_is_clickable_and_keyboard_reachable() {
     let mut app = AppState::new();
-    app.tui_queue_visible = true;
+    app.docked_queue.set_visible(true);
     app.set_view(View::Queue);
     app.tui_queue_type_focused = true;
     draw(&mut app, 140);
@@ -268,7 +273,7 @@ fn queue_tools_menu_supports_arrows_mouse_and_live_capabilities() {
         state::{NowPlayingFocus, PaletteCommandKind},
     };
     let mut app = AppState::new();
-    app.tui_queue_visible = true;
+    app.docked_queue.set_visible(true);
     app.set_view(View::Queue);
     app.tui_queue_type_focused = true;
     draw(&mut app, 100);
@@ -330,7 +335,7 @@ fn downloaded_size_does_not_hide_focused_transport_help() {
     for width in [100, 140] {
         let mut app = AppState::new();
         let track = textamp::library::models::Track::from_folder("fixture", "song.wav");
-        app.downloads.store.entries.insert(
+        app.downloads.store.insert_entry(
             Store::id("fixture", &track),
             Entry {
                 library: "fixture".into(),
@@ -378,9 +383,22 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
             items,
             vec![track],
         )];
+        app.category_column_focused = false;
         app.set_status("Downloaded another song".into());
         app.notifications.status_target = Some(NotificationTarget::Downloads);
         draw(&mut app, width);
+        let key = |code, state: &mut AppState| {
+            key_input::handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                state,
+                &Config::default(),
+            )
+        };
+        key(KeyCode::Right, &mut app);
+        assert_eq!(app.tui_cancel_download.as_deref(), Some("transfer"));
+        assert!(
+            matches!(key(KeyCode::Enter, &mut app).as_slice(), [Action::System(textamp::app::action::SystemAction::Downloads(downloads::Command::Cancel(id)))] if id == "transfer")
+        );
         let cancel = app.hit_regions.download_cancel[0].0;
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -408,5 +426,49 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
             .position(|entry| entry.0 == KeyCode::Char('f'));
         draw(&mut app, width);
         assert!(app.hit_regions.download_status.is_none());
+        // The download notification follows the footer's last visible control.
+        app.tui_footer_focus = app
+            .hit_regions
+            .footer_controls
+            .iter()
+            .rev()
+            .find(|(rect, _)| {
+                app.hit_regions
+                    .footer_area
+                    .is_some_and(|area| area.intersects(*rect))
+            })
+            .map(|(_, index)| *index);
+        draw(&mut app, width);
+        assert!(app.hit_regions.download_status.is_some());
+        key(KeyCode::Right, &mut app);
+        assert!(matches!(
+            key(KeyCode::Enter, &mut app).as_slice(),
+            [Action::System(
+                textamp::app::action::SystemAction::Downloads(downloads::Command::Open)
+            )]
+        ));
     }
+}
+
+#[test]
+fn saved_play_in_a_sibling_music_folder_requires_current_catalog_membership() {
+    let mut state = common::navidrome_state();
+    let textamp::app::sources::ActiveSource::Navidrome(session) = &mut state.sources.active else {
+        unreachable!()
+    };
+    session.client.folder = Some("B".into());
+    state.active_library = Some("navidrome:fixture:B".into());
+    let track = textamp::library::models::Track {
+        origin: textamp::library::track::TrackOrigin::Navidrome {
+            source_id: "fixture".into(),
+            song_id: "song".into(),
+        },
+        rating_key: "fixture-song".into(),
+        ..Default::default()
+    };
+    let mut play = textamp::app::listening_history::Play::from_track(&track);
+    play.library = Some("navidrome:fixture:A".into());
+    assert!(play.resolve(&state).is_none());
+    state.library.all_tracks = vec![track].into();
+    assert!(play.resolve(&state).is_some());
 }

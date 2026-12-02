@@ -98,37 +98,6 @@ pub fn render(frame: &mut Frame, state: &RenderState) {
                     .library_option_pages
                     .push((slots[i], *page));
             }
-            let size = state
-                .settings_state
-                .cache_entries
-                .iter()
-                .find(|(c, _)| {
-                    c.cache_store()
-                        .ok()
-                        .zip(options.choice.cache_store().ok())
-                        .is_some_and(|(a, b)| a.same_scope(&b))
-                })
-                .map(|(_, size)| match size {
-                    Ok(n) => crate::util::format_bytes(*n),
-                    Err(_) => "Unavailable".into(),
-                })
-                .unwrap_or_else(|| "Measuring...".into());
-            let artwork_size = options
-                .choice
-                .artwork_key()
-                .and_then(|key| {
-                    state
-                        .settings_state
-                        .artwork_cache_entries
-                        .get(&key)
-                        .copied()
-                })
-                .map_or_else(
-                    || "Measuring...".to_string(),
-                    |(count, bytes)| {
-                        format!("{} ({count} files)", crate::util::format_bytes(bytes))
-                    },
-                );
             let heading = match options.page {
                 OptionsPage::General => format!(
                     "{}\n{}\n{}",
@@ -140,11 +109,27 @@ pub fn render(frame: &mut Frame, state: &RenderState) {
                     "{}\nOptional analysis and music discovery",
                     options.choice.label()
                 ),
-                OptionsPage::Cache => format!(
-                    "{}\nMetadata: {size}  Artwork: {artwork_size}\n{}",
-                    options.choice.label(),
-                    crate::app::sources::cache::status(&options.choice, state)
-                ),
+                OptionsPage::Cache => {
+                    use crate::app::sources::{LibraryChoice, cache};
+                    let summary = cache::summary(state, options.choice.clone());
+                    let mut lines = vec![
+                        options.choice.label(),
+                        format!(
+                            "Metadata: {}  Artwork: {}",
+                            summary.metadata, summary.artwork
+                        ),
+                    ];
+                    if matches!(options.choice, LibraryChoice::Navidrome { .. })
+                        && let Some(key) = options.choice.artwork_key()
+                    {
+                        lines.push(format!(
+                            "Last full sync: {}",
+                            cache::last_full_sync(state, &key)
+                        ));
+                    }
+                    lines.push(summary.status);
+                    lines.join("\n")
+                }
             };
             frame.render_widget(
                 Paragraph::new(heading)

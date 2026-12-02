@@ -4,6 +4,7 @@ use crate::app::event::{ArtworkEvent, PlaylistEvent};
 use crate::library::track::TrackOrigin;
 
 pub(super) mod browse;
+pub(crate) use browse::album_tracks as cached_album_tracks;
 pub(super) mod discovery;
 pub(super) mod media;
 pub use media::{play, scrobble};
@@ -161,7 +162,7 @@ pub fn intercept(
     if let Some(actions) = discovery::intercept(action, state, tx, &session) {
         return Some(actions);
     }
-    match action.clone() {
+    match action {
         Action::System(SystemAction::RefreshCategory(_)) => catalog::load(state, tx),
         Action::Data(DataAction::LoadInitialData | DataAction::LoadArtists) => {
             catalog::open(state, tx)
@@ -181,33 +182,39 @@ pub fn intercept(
             super::remix::remix(state, tx, action.clone());
         }
         Action::System(SystemAction::LoadAlbumArt(batch)) => {
-            media::art_batch(state, tx, &session, batch)
+            media::art_batch(state, tx, &session, batch.clone())
         }
         Action::Queue(
-            QueueAction::PlayAlbum { rating_key } | QueueAction::PlayAlbumNow { rating_key, .. },
+            QueueAction::PlayAlbum { rating_key }
+            | QueueAction::PlayAlbumNow { rating_key, .. }
+            | QueueAction::PlayAlbumShuffled { rating_key },
         ) => {
             state.queue_play_request_id = state.queue_play_request_id.wrapping_add(1);
             let intent = QueueLoadIntent::ReplaceAndPlay {
+                shuffled: matches!(action, Action::Queue(QueueAction::PlayAlbumShuffled { .. })),
                 request_id: state.queue_play_request_id,
                 label: None,
             };
-            load_album(state, tx, session, rating_key, intent);
+            load_album(state, tx, session, rating_key.clone(), intent);
         }
         Action::Queue(QueueAction::PlayArtistTracks { artist_key }) => {
             state.queue_play_request_id = state.queue_play_request_id.wrapping_add(1);
             let intent = QueueLoadIntent::ReplaceAndPlay {
+                shuffled: false,
                 request_id: state.queue_play_request_id,
                 label: None,
             };
-            load_artist(state, tx, session, artist_key, intent);
+            load_artist(state, tx, session, artist_key.clone(), intent);
         }
         Action::Queue(QueueAction::EnqueueAlbum { rating_key, title }) => {
             load_album(
                 state,
                 tx,
                 session,
-                rating_key,
-                QueueLoadIntent::Append { label: title },
+                rating_key.clone(),
+                QueueLoadIntent::Append {
+                    label: title.clone(),
+                },
             );
         }
         Action::Queue(QueueAction::EnqueueArtistTracks {
@@ -218,8 +225,10 @@ pub fn intercept(
                 state,
                 tx,
                 session,
-                artist_key,
-                QueueLoadIntent::Append { label: artist_name },
+                artist_key.clone(),
+                QueueLoadIntent::Append {
+                    label: artist_name.clone(),
+                },
             );
         }
         Action::Queue(QueueAction::EnqueueAlbumNext { rating_key, title }) => {
@@ -227,8 +236,10 @@ pub fn intercept(
                 state,
                 tx,
                 session,
-                rating_key,
-                QueueLoadIntent::InsertNext { label: title },
+                rating_key.clone(),
+                QueueLoadIntent::InsertNext {
+                    label: title.clone(),
+                },
             );
         }
         Action::Queue(QueueAction::EnqueueArtistTracksNext {
@@ -239,8 +250,10 @@ pub fn intercept(
                 state,
                 tx,
                 session,
-                artist_key,
-                QueueLoadIntent::InsertNext { label: artist_name },
+                artist_key.clone(),
+                QueueLoadIntent::InsertNext {
+                    label: artist_name.clone(),
+                },
             );
         }
         Action::Queue(QueueAction::PlayPlaylistNow {
@@ -253,8 +266,10 @@ pub fn intercept(
                 .library
                 .playlists
                 .iter()
-                .find(|playlist| playlist.rating_key == playlist_key)
+                .find(|playlist| &playlist.rating_key == playlist_key)
                 .cloned();
+            let playlist_key = playlist_key.clone();
+            let title = title.clone();
             spawn(state, tx, "playlist-play", async move {
                 let result = super::playlists::tracks(&session, &playlist_key, playlist.as_ref())
                     .await
@@ -262,6 +277,7 @@ pub fn intercept(
                 Ok(vec![
                     QueueAction::TracksLoaded {
                         intent: QueueLoadIntent::ReplaceAndPlay {
+                            shuffled: false,
                             request_id,
                             label: Some(title),
                         },
@@ -273,7 +289,7 @@ pub fn intercept(
         }
         Action::Queue(QueueAction::SaveQueueAsPlaylist(name)) => {
             let tracks = state.playback_tracks().to_vec();
-            save_playlist(state, tx, session, name, Some(tracks.into()));
+            save_playlist(state, tx, session, name.clone(), Some(tracks.into()));
         }
 
         _ => return super::super::routing::navidrome_fallback(action),

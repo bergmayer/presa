@@ -13,6 +13,9 @@ use ratatui::prelude::*;
 use ratatui_image::{Resize, StatefulImage, picker::Picker, protocol::StatefulProtocol};
 
 use crate::app::state::ArtworkMode;
+#[cfg(feature = "desktop")]
+use crate::media::character_art::character_render;
+use crate::media::character_art::{BrailleRender, build_braille_render};
 
 // Kitty uploads are emitted once per protocol. Compositing can discard the cell
 // carrying an upload even when later frames still reference its image ID.
@@ -33,17 +36,95 @@ pub(crate) fn with_kitty_uploads<T>(draw: impl FnOnce() -> T) -> (T, Vec<u8>) {
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 fn collect_kitty_upload(frame: &mut Frame, area: Rect) {
     KITTY_UPLOADS.with(|slot| {
-        if let Some(uploads) = slot.borrow_mut().as_mut()
-            && let Some(cell) = frame.buffer_mut().cell_mut((area.x, area.y))
-            && cell.symbol().starts_with("\x1b_G")
-            && let Some(end) = cell.symbol().find("\x1b[s")
-        {
-            uploads.extend_from_slice(&cell.symbol().as_bytes()[..end]);
-            let placement = cell.symbol()[end..].to_owned();
-            cell.set_symbol(&placement);
+        let mut slot = slot.borrow_mut();
+        let Some(uploads) = slot.as_mut() else { return };
+        // ratatui-image encodes an entire placeholder row into its first
+        // cell. Give each visible cell its own position before Ratatui
+        // composites dialogs, scrolls columns or diffs the next frame.
+        for y in area.top()..area.bottom() {
+            let Some(cell) = frame.buffer_mut().cell_mut((area.left(), y)) else {
+                continue;
+            };
+            let symbol = cell.symbol();
+            let Some((prefix, placeholders)) = symbol.split_once("\u{10eeee}") else {
+                continue;
+            };
+            let Some((upload, color)) = prefix.split_once("\x1b[s\x1b[38;2;") else {
+                continue;
+            };
+            let Some(rgb) = color.strip_suffix('m') else {
+                continue;
+            };
+            let mut components = rgb.split(';').filter_map(|s| s.parse::<u8>().ok());
+            let (Some(r), Some(g), Some(b)) =
+                (components.next(), components.next(), components.next())
+            else {
+                continue;
+            };
+            let mut marks = placeholders.chars();
+            let (Some(row), Some(_), Some(high)) = (marks.next(), marks.next(), marks.next())
+            else {
+                continue;
+            };
+            let width = 1 + marks.take_while(|c| *c == '\u{10eeee}').count();
+            uploads.extend_from_slice(upload.as_bytes());
+            for (x, column) in KITTY_DIACRITICS
+                .iter()
+                .take(width.min(usize::from(area.width)))
+                .enumerate()
+            {
+                let cell = &mut frame.buffer_mut()[(area.x + x as u16, y)];
+                cell.set_skip(false);
+                cell.set_fg(Color::Rgb(r, g, b));
+                cell.set_symbol(&format!("\u{10eeee}{row}{column}{high}"));
+            }
         }
     });
 }
+
+// Kitty graphics protocol's rowcolumn-diacritics.txt, in protocol order.
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+#[rustfmt::skip]
+const KITTY_DIACRITICS: &[char] = &[
+    '\u{305}', '\u{30D}', '\u{30E}', '\u{310}', '\u{312}', '\u{33D}', '\u{33E}', '\u{33F}',
+    '\u{346}', '\u{34A}', '\u{34B}', '\u{34C}', '\u{350}', '\u{351}', '\u{352}', '\u{357}',
+    '\u{35B}', '\u{363}', '\u{364}', '\u{365}', '\u{366}', '\u{367}', '\u{368}', '\u{369}',
+    '\u{36A}', '\u{36B}', '\u{36C}', '\u{36D}', '\u{36E}', '\u{36F}', '\u{483}', '\u{484}',
+    '\u{485}', '\u{486}', '\u{487}', '\u{592}', '\u{593}', '\u{594}', '\u{595}', '\u{597}',
+    '\u{598}', '\u{599}', '\u{59C}', '\u{59D}', '\u{59E}', '\u{59F}', '\u{5A0}', '\u{5A1}',
+    '\u{5A8}', '\u{5A9}', '\u{5AB}', '\u{5AC}', '\u{5AF}', '\u{5C4}', '\u{610}', '\u{611}',
+    '\u{612}', '\u{613}', '\u{614}', '\u{615}', '\u{616}', '\u{617}', '\u{657}', '\u{658}',
+    '\u{659}', '\u{65A}', '\u{65B}', '\u{65D}', '\u{65E}', '\u{6D6}', '\u{6D7}', '\u{6D8}',
+    '\u{6D9}', '\u{6DA}', '\u{6DB}', '\u{6DC}', '\u{6DF}', '\u{6E0}', '\u{6E1}', '\u{6E2}',
+    '\u{6E4}', '\u{6E7}', '\u{6E8}', '\u{6EB}', '\u{6EC}', '\u{730}', '\u{732}', '\u{733}',
+    '\u{735}', '\u{736}', '\u{73A}', '\u{73D}', '\u{73F}', '\u{740}', '\u{741}', '\u{743}',
+    '\u{745}', '\u{747}', '\u{749}', '\u{74A}', '\u{7EB}', '\u{7EC}', '\u{7ED}', '\u{7EE}',
+    '\u{7EF}', '\u{7F0}', '\u{7F1}', '\u{7F3}', '\u{816}', '\u{817}', '\u{818}', '\u{819}',
+    '\u{81B}', '\u{81C}', '\u{81D}', '\u{81E}', '\u{81F}', '\u{820}', '\u{821}', '\u{822}',
+    '\u{823}', '\u{825}', '\u{826}', '\u{827}', '\u{829}', '\u{82A}', '\u{82B}', '\u{82C}',
+    '\u{82D}', '\u{951}', '\u{953}', '\u{954}', '\u{F82}', '\u{F83}', '\u{F86}', '\u{F87}',
+    '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}', '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}',
+    '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}',
+    '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}',
+    '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}', '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}',
+    '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}', '\u{1DE0}', '\u{1DE1}',
+    '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}',
+    '\u{20E9}', '\u{20F0}', '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}',
+    '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}',
+    '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}', '\u{2DF1}', '\u{2DF2}',
+    '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}',
+    '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}',
+    '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}',
+    '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}',
+    '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}',
+    '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}',
+    '\u{1D244}',
+];
 
 /// Placeholder identity matching the graphical frontend's artwork icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -349,29 +430,6 @@ impl ArtworkRenderer {
 // Braille Image Rendering
 // ============================================================================
 
-/// Render an image as Braille characters in the given area.
-///
-/// Uses adaptive thresholding: computes the median luminance of the resized image
-/// so that roughly half the dots are lit, producing dense output regardless of
-/// whether the source image is dark or bright.
-///
-/// Each terminal cell maps to a 2x4 pixel block using Unicode Braille patterns (U+2800..U+28FF).
-/// Dot bit mapping per cell:
-///   Col 0: bits 0,1,2,6 (rows 0-3)
-///   Col 1: bits 3,4,5,7 (rows 0-3)
-#[derive(Clone, Copy)]
-struct BrailleCell {
-    symbol: char,
-    foreground: Color,
-    background: Option<Color>,
-}
-
-struct BrailleRender {
-    width: u16,
-    height: u16,
-    cells: Vec<BrailleCell>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct BrailleRenderKey {
     image_id: u64,
@@ -386,171 +444,6 @@ fn artwork_id(key: &str, data: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn build_braille_render(
-    img: &DynamicImage,
-    max_width: u16,
-    max_height: u16,
-) -> Option<BrailleRender> {
-    use image::GenericImageView;
-
-    if max_width == 0 || max_height == 0 {
-        return None;
-    }
-
-    // Preserve the source aspect ratio and center the result inside `area`.
-    // Braille cells contain 2 × 4 pixels.
-    let (src_w, src_h) = img.dimensions();
-    if src_w == 0 || src_h == 0 {
-        return None;
-    }
-    let area_px_w = max_width as u32 * 2;
-    let area_px_h = max_height as u32 * 4;
-    let (dest_px_w, dest_px_h) = if src_w * area_px_h <= src_h * area_px_w {
-        // Height-limited.
-        ((src_w * area_px_h / src_h).max(1), area_px_h)
-    } else {
-        // Width-limited.
-        (area_px_w, (src_h * area_px_w / src_w).max(1))
-    };
-    let dest_w = ((dest_px_w / 2) as u16).clamp(1, max_width);
-    let dest_h = ((dest_px_h / 4) as u16).clamp(1, max_height);
-    let pixel_w = dest_w as u32 * 2;
-    let pixel_h = dest_h as u32 * 4;
-
-    let resized = img.resize_exact(pixel_w, pixel_h, image::imageops::FilterType::Triangle);
-
-    // Build luminance histogram for adaptive thresholding
-    let mut histogram = [0u32; 256];
-    let mut total_pixels = 0;
-    for y in 0..pixel_h {
-        for x in 0..pixel_w {
-            let pixel = resized.get_pixel(x, y);
-            if pixel[3] < 128 {
-                continue;
-            }
-            total_pixels += 1;
-            let lum =
-                (pixel[0] as u32 * 299 + pixel[1] as u32 * 587 + pixel[2] as u32 * 114) / 1000;
-            histogram[lum.min(255) as usize] += 1;
-        }
-    }
-
-    // Find the median luminance — threshold where ~50% of pixels are above
-    let target = total_pixels / 2;
-    let mut cumulative = 0u32;
-    let mut threshold = 128u32;
-    for (lum, &count) in histogram.iter().enumerate() {
-        cumulative += count;
-        if cumulative >= target {
-            threshold = lum as u32;
-            break;
-        }
-    }
-    // Clamp threshold so we never go fully black or fully white
-    threshold = threshold.clamp(15, 240);
-
-    // Braille dot bit positions:
-    // (0,0)→bit0  (1,0)→bit3
-    // (0,1)→bit1  (1,1)→bit4
-    // (0,2)→bit2  (1,2)→bit5
-    // (0,3)→bit6  (1,3)→bit7
-    let bit_map: [[u8; 4]; 2] = [
-        [0, 1, 2, 6], // col 0, rows 0-3
-        [3, 4, 5, 7], // col 1, rows 0-3
-    ];
-
-    let mut cells = Vec::with_capacity(dest_width_len(dest_w, dest_h));
-
-    for row in 0..dest_h as u32 {
-        for col in 0..dest_w as u32 {
-            let px = col * 2;
-            let py = row * 4;
-
-            let mut pattern: u8 = 0;
-            let mut fg_r: u32 = 0;
-            let mut fg_g: u32 = 0;
-            let mut fg_b: u32 = 0;
-            let mut bright_count: u32 = 0;
-            let mut bg_r: u32 = 0;
-            let mut bg_g: u32 = 0;
-            let mut bg_b: u32 = 0;
-            let mut dark_count: u32 = 0;
-
-            let has_transparency = (0..2).any(|dx| {
-                (0..4).any(|dy| {
-                    px + dx >= pixel_w
-                        || py + dy >= pixel_h
-                        || resized.get_pixel(px + dx, py + dy)[3] < 128
-                })
-            });
-            for dx in 0..2u32 {
-                for dy in 0..4u32 {
-                    let x = px + dx;
-                    let y = py + dy;
-                    if x < pixel_w && y < pixel_h {
-                        let pixel = resized.get_pixel(x, y);
-                        if pixel[3] < 128 {
-                            continue;
-                        }
-                        let r = pixel[0] as u32;
-                        let g = pixel[1] as u32;
-                        let b = pixel[2] as u32;
-                        let lum = (r * 299 + g * 587 + b * 114) / 1000;
-                        if has_transparency || lum >= threshold {
-                            pattern |= 1 << bit_map[dx as usize][dy as usize];
-                            fg_r += r;
-                            fg_g += g;
-                            fg_b += b;
-                            bright_count += 1;
-                        } else {
-                            bg_r += r;
-                            bg_g += g;
-                            bg_b += b;
-                            dark_count += 1;
-                        }
-                    }
-                }
-            }
-
-            let ch = char::from_u32(0x2800 + pattern as u32).unwrap_or(' ');
-            let fg_color = if let Some(count) = std::num::NonZeroU32::new(bright_count) {
-                Color::Rgb(
-                    (fg_r / count.get()) as u8,
-                    (fg_g / count.get()) as u8,
-                    (fg_b / count.get()) as u8,
-                )
-            } else {
-                Color::Rgb(0, 0, 0)
-            };
-            let bg_color = if let Some(count) = std::num::NonZeroU32::new(dark_count) {
-                Color::Rgb(
-                    (bg_r / count.get()) as u8,
-                    (bg_g / count.get()) as u8,
-                    (bg_b / count.get()) as u8,
-                )
-            } else {
-                fg_color
-            };
-
-            cells.push(BrailleCell {
-                symbol: ch,
-                foreground: fg_color,
-                background: (!has_transparency).then_some(bg_color),
-            });
-        }
-    }
-
-    Some(BrailleRender {
-        width: dest_w,
-        height: dest_h,
-        cells,
-    })
-}
-
-fn dest_width_len(width: u16, height: u16) -> usize {
-    usize::from(width).saturating_mul(usize::from(height))
-}
-
 fn paint_braille_render(frame: &mut Frame, area: Rect, rendered: &BrailleRender) {
     let origin_x = area.x + area.width.saturating_sub(rendered.width) / 2;
     let origin_y = area.y + area.height.saturating_sub(rendered.height) / 2;
@@ -563,9 +456,10 @@ fn paint_braille_render(frame: &mut Frame, area: Rect, rendered: &BrailleRender)
                 continue;
             }
             let target = &mut buffer[(origin_x + column, origin_y + row)];
-            target.set_char(cell.symbol).set_fg(cell.foreground);
-            if let Some(background) = cell.background {
-                target.set_bg(background);
+            let [r, g, b] = cell.foreground;
+            target.set_char(cell.symbol).set_fg(Color::Rgb(r, g, b));
+            if let Some([r, g, b]) = cell.background {
+                target.set_bg(Color::Rgb(r, g, b));
             }
         }
     }
@@ -839,68 +733,6 @@ pub(crate) fn native_images_available() -> bool {
     })
 }
 
-#[cfg(any(feature = "desktop", feature = "mobile"))]
-fn character_render(data: &[u8], mode: ArtworkMode) -> Option<(u16, u16, Vec<BrailleCell>)> {
-    let image = image::load_from_memory(data).ok()?;
-    let result = match mode {
-        ArtworkMode::Braille => {
-            let render = build_braille_render(&image, 48, 24)?;
-            (render.width, render.height, render.cells)
-        }
-        ArtworkMode::Halfblocks => {
-            let scaled = image.thumbnail(48, 48).to_rgb8();
-            let width = scaled.width() as u16;
-            let height = scaled.height().div_ceil(2) as u16;
-            let cells = (0..height)
-                .flat_map(|y| (0..width).map(move |x| (x, y)))
-                .map(|(x, y)| {
-                    let top = scaled.get_pixel(u32::from(x), u32::from(y) * 2).0;
-                    let bottom = scaled
-                        .get_pixel(
-                            u32::from(x),
-                            (u32::from(y) * 2 + 1).min(scaled.height() - 1),
-                        )
-                        .0;
-                    BrailleCell {
-                        symbol: '▀',
-                        foreground: Color::Rgb(top[0], top[1], top[2]),
-                        background: Some(Color::Rgb(bottom[0], bottom[1], bottom[2])),
-                    }
-                })
-                .collect();
-            (width, height, cells)
-        }
-        ArtworkMode::Auto => return None,
-    };
-    Some(result)
-}
-
-/// Colored character cells for hosts that draw ANSI artwork without a terminal emulator.
-#[cfg(feature = "mobile")]
-pub(crate) type RgbCharacterCell = (char, [u8; 3], [u8; 3]);
-
-/// Encode a character grid with explicit RGB foreground and background colors.
-#[cfg(feature = "mobile")]
-pub(crate) fn character_cells(
-    data: &[u8],
-    mode: ArtworkMode,
-) -> Option<(u16, u16, Vec<RgbCharacterCell>)> {
-    let (width, height, cells) = character_render(data, mode)?;
-    let cells = cells
-        .into_iter()
-        .map(|cell| {
-            let Color::Rgb(r, g, b) = cell.foreground else {
-                return None;
-            };
-            let Color::Rgb(br, bg, bb) = cell.background.unwrap_or(Color::Rgb(0, 0, 0)) else {
-                return None;
-            };
-            Some((cell.symbol, [r, g, b], [br, bg, bb]))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((width, height, cells))
-}
-
 /// Encode the character artwork as SVG for a graphical image widget. Braille
 /// shares the terminal encoder; half blocks use the same two-color cell geometry.
 #[cfg(feature = "desktop")]
@@ -917,12 +749,8 @@ pub(crate) fn character_svg(data: &[u8], mode: ArtworkMode) -> Option<Vec<u8>> {
     for (index, cell) in cells.iter().enumerate() {
         let x = index % usize::from(width) * 10;
         let y = index / usize::from(width) * 20;
-        let Color::Rgb(br, bg, bb) = cell.background.unwrap_or(Color::Rgb(0, 0, 0)) else {
-            return None;
-        };
-        let Color::Rgb(fr, fg, fb) = cell.foreground else {
-            return None;
-        };
+        let [br, bg, bb] = cell.background.unwrap_or([0, 0, 0]);
+        let [fr, fg, fb] = cell.foreground;
         write!(
             svg,
             r#"<rect x="{x}" y="{y}" width="10" height="20" fill="rgb({br},{bg},{bb})"/>"#

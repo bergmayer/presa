@@ -144,7 +144,10 @@ pub fn render_current_track(frame: &mut Frame, state: &AppState, area: Rect) {
         );
         let mut y = inner.y.saturating_add(title_height).saturating_add(1);
         let label_width = 9.min(inner.width / 3);
-        for (label, value) in crate::app::details::now_playing_rows(track) {
+        for (label, value) in crate::app::details::now_playing_rows(
+            track,
+            &state.library.compilations.artist_label(track),
+        ) {
             if y >= inner.bottom() || value.is_empty() {
                 continue;
             }
@@ -284,7 +287,7 @@ fn render_track_list(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     }
     frame.render_widget(Block::default().bg(t.colors.bg_secondary), area);
-    let title = if state.showing_queue_history {
+    let title = if state.docked_queue.history() {
         "History"
     } else {
         "Next"
@@ -301,7 +304,7 @@ fn render_track_list(frame: &mut Frame, state: &AppState, area: Rect) {
         Rect::new(area.x, area.y, area.width.saturating_sub(1), 1),
     );
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-    let count = if state.showing_queue_history {
+    let count = if state.docked_queue.history() {
         state.listening_history.len()
     } else {
         state.playback_tracks().len()
@@ -310,7 +313,7 @@ fn render_track_list(frame: &mut Frame, state: &AppState, area: Rect) {
     if count > usize::from(inner.height / 2) {
         inner.width = inner.width.saturating_sub(1);
     }
-    if state.showing_queue_history {
+    if state.docked_queue.history() {
         state.hit_regions.borrow_mut().queue_content = None;
         let rows = inner.height as usize / 2;
         let offset = state
@@ -1450,7 +1453,7 @@ pub(crate) fn queue_rail(frame: &mut Frame, state: &AppState, area: Rect) {
             rect,
             label,
             focus.map_or(
-                state.tui_queue_visible && state.showing_queue_history == history,
+                state.docked_queue.visible() && state.docked_queue.history() == history,
                 |control| {
                     control
                         == if history {
@@ -1469,7 +1472,7 @@ pub(crate) fn queue_rail(frame: &mut Frame, state: &AppState, area: Rect) {
             .push((rect, history));
     }
     let bottom = area.bottom();
-    let clear = state.tui_queue_visible && area.height >= 5;
+    let clear = state.docked_queue.visible() && area.height >= 5;
     let tools_end = bottom - u16::from(clear);
     if clear {
         let rect = row(bottom - 1);

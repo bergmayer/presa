@@ -4,15 +4,18 @@ pub(crate) mod column_heading;
 pub mod help_text;
 mod lockfile;
 mod logging;
+mod panic_guard;
 pub mod paths;
 mod secret;
+#[cfg(feature = "terminal-ui")]
 mod terminal;
 mod text;
 
 pub use lockfile::{LockError, ProcessLock};
 pub use logging::{activity_error, activity_history_text, setup_logging};
+pub(crate) use panic_guard::catch_expected_panic;
 pub use secret::SecretString;
-pub(crate) use terminal::catch_expected_panic;
+#[cfg(feature = "terminal-ui")]
 pub use terminal::{
     AppTerminal, TerminalSession, install_panic_hook, restore_terminal, setup_terminal,
 };

@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn column_transition_settles_without_accepting_clicks_on_hidden_controls() {
         let mut state = AppState::new();
-        state.tui_queue_visible = false;
+        state.docked_queue.set_visible(false);
         state.tui_sidebar_visible = false;
         state.artist_nav.reset("Before", vec![item("one")]);
         let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();

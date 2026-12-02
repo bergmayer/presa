@@ -1,5 +1,8 @@
 //! Viewer controls preserve the underlying navigation and playback state.
-use crate::app::{Action, AppState, action::NavigationAction, state::VisualizerTab};
+#[cfg(feature = "terminal-ui")]
+use crate::app::{Action, action::NavigationAction};
+use crate::app::{AppState, state::VisualizerTab};
+#[cfg(feature = "terminal-ui")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 pub fn mode(state: &AppState) -> usize {
@@ -26,6 +29,7 @@ pub fn select(state: &mut AppState, index: usize) {
         state.visualizer_tab = *tab;
     }
 }
+#[cfg(feature = "terminal-ui")]
 pub fn key(key: KeyEvent, state: &mut AppState) -> Vec<Action> {
     let count = VisualizerTab::ALL.len() + 1;
     match key.code {
@@ -43,6 +47,7 @@ pub fn key(key: KeyEvent, state: &mut AppState) -> Vec<Action> {
     }
     vec![]
 }
+#[cfg(feature = "terminal-ui")]
 pub fn mouse(event: MouseEvent, state: &mut AppState) -> Vec<Action> {
     if event.kind == MouseEventKind::Down(MouseButton::Left) {
         let point = ratatui::layout::Position::new(event.column, event.row);

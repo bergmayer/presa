@@ -38,6 +38,7 @@ fn mouse(state: &mut AppState, kind: MouseEventKind, x: u16, y: u16) -> Vec<Acti
 fn queue_state(view: View) -> AppState {
     let mut state = AppState::new();
     state.view = view;
+    state.docked_queue.set_visible(true);
     state.queue.tracks = (0..10)
         .map(|i| textamp::library::models::Track {
             title: format!("Track {i}"),
@@ -175,7 +176,7 @@ fn closing_the_single_library_column_shows_the_root_beside_the_player() {
 fn unavailable_transport_and_queue_buttons_are_dim_and_inert() {
     use textamp::app::transport_controls::TransportControl;
     let mut state = AppState::new();
-    state.tui_queue_visible = true;
+    state.docked_queue.set_visible(true);
     let terminal = render(&mut state);
     let controls = state
         .hit_regions
@@ -266,7 +267,7 @@ fn clicking_artwork_never_selects_or_plays_a_queue_row() {
     let mut state = queue_state(View::Queue);
     state.tui_queue_workspace = textamp::app::state::TuiWorkspace::NowPlaying;
     render(&mut state);
-    let rect = state.hit_regions.queue_content.as_ref().unwrap().art_area;
+    let rect = state.hit_regions.player_artwork.unwrap();
     let actions = mouse(
         &mut state,
         MouseEventKind::Down(MouseButton::Left),
@@ -410,7 +411,18 @@ fn browse_album_row_boundaries_match_mouse_targets() {
                         })
                         .collect(),
                 );
-                column.grouped_by_album = grouped;
+                if grouped {
+                    column.tracks = (0..8)
+                        .map(|i| textamp::library::models::Track {
+                            rating_key: format!("track-{i}"),
+                            parent_rating_key: Some(i.to_string()),
+                            parent_title: Some(format!("Album {i}")),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>()
+                        .into();
+                    column.group_by_album();
+                }
                 state.browse_nav_mut().unwrap().columns = vec![column];
                 render(&mut state);
                 let region = state.hit_regions.miller_columns.as_ref().unwrap().columns[0].clone();

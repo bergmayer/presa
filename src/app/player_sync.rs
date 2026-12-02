@@ -81,9 +81,26 @@ pub struct State {
     cancel: Option<watch::Sender<bool>>,
     last_scan: Option<Instant>,
     pub(crate) column_cursor: usize,
-    pub(crate) choosing_playlist: bool,
+    pub(crate) playlist_query: String,
     preview: Option<PlaylistPreview>,
     preview_serial: u64,
+}
+impl State {
+    pub(crate) fn worker_failed(&mut self, failure: &super::tasks::WorkerFailure) {
+        if failure.take(&mut self.task) {
+            self.cancel = None;
+            self.phase = Phase::Failed(failure.message.clone());
+        }
+        if let Some(browser) = &mut self.browser {
+            browser.tree.worker_failed(failure);
+            browser.listing.worker_failed(failure);
+        }
+        if let Some(preview) = &mut self.preview
+            && matches!(&preview.status, PreviewStatus::Loading { _task } if failure.owns(_task))
+        {
+            preview.status = PreviewStatus::Unavailable;
+        }
+    }
 }
 pub type SyncedFolders = BTreeMap<String, BTreeSet<String>>;
 pub type WebdavPlayers = BTreeMap<String, BTreeMap<String, service::WebdavSelection>>;
@@ -104,6 +121,12 @@ enum FolderLoad<T> {
     Failed(String),
 }
 impl<T> FolderLoad<T> {
+    fn worker_failed(&mut self, failure: &super::tasks::WorkerFailure) {
+        if matches!(self, Self::Loading { _task } if failure.owns(_task)) {
+            *self = Self::Failed(failure.message.clone());
+        }
+    }
+
     fn ready(&self) -> Option<&T> {
         if let Self::Ready(value) = self {
             Some(value)
@@ -166,8 +189,10 @@ pub enum Command {
     },
     CloseInventory,
     ReportGroup(String),
+    FocusFilter,
     ReportFilter(String),
-    TogglePlaylistPicker,
+    EditPlaylistFilter,
+    SetUpPlayer,
     ChooseWebdavFolder {
         volume_uuid: String,
         source_id: String,
@@ -533,11 +558,13 @@ pub(crate) fn webdav_filter(state: &AppState) -> Option<&str> {
     Some(browser(state).map_or("", |browser| browser.query.as_str()))
 }
 
+#[cfg(any(feature = "terminal-ui", test))]
 pub(crate) fn webdav_parent(state: &AppState) -> Option<Command> {
     let path = &browser(state)?.path;
     (!path.is_empty()).then_some(Command::UpWebdav)
 }
 
+#[cfg(any(feature = "terminal-ui", test))]
 pub(crate) fn webdav_toggle(state: &AppState, path: String) -> Option<Command> {
     Some(Command::ChooseWebdavFolder {
         volume_uuid: selected(&state.player_sync)?.uuid.clone(),
@@ -632,6 +659,7 @@ fn review_request(
     sync.approval = manual.then_some(send);
     let operation = sync.operation;
     let events = events.clone();
+    tracing::info!(target: "textamp::activity", "Player sync started · {}", title.escape_debug());
     move |rows| {
         Box::pin(async move {
             if manual {
@@ -645,7 +673,7 @@ fn review_request(
                         .into(),
                     ))
                     .await
-                    .map_err(|_| anyhow::anyhow!("Player window closed"))?;
+                    .map_err(|_| anyhow::anyhow!("Could not deliver the sync review to the app"))?;
                 receive.await.context("Sync review closed")?;
             }
             Ok(())
@@ -696,7 +724,7 @@ fn start_webdav(
     let task = super::tasks::spawn(async move {
         let run = async {
             service::volumes::verify(&volume).await?;
-            let target = service::volumes::Target::for_volume(&volume, Some(&device_id)).await?;
+            let target = service::volumes::Target::for_sync(&volume, &device_id).await?;
             service::review_webdav(
                 &source,
                 &device_id,
@@ -871,6 +899,28 @@ fn report_progress(events: &mpsc::Sender<Event>, operation: u64) -> impl FnMut(P
 fn emit(events: &mpsc::Sender<Event>, command: Command) {
     let _ = events.try_send(Event::Effect(command.into()));
 }
+
+fn refresh_player_listens(
+    state: &mut AppState,
+    events: &mpsc::Sender<Event>,
+) -> anyhow::Result<Option<Action>> {
+    state
+        .history_writer
+        .enqueue(crate::app::listening_history::Operation::Reload, events)?;
+    let recently_played = crate::app::sources::navidrome::commands::CollectionKind::RecentlyPlayed;
+    Ok((state.view == crate::app::state::View::Browse
+        && state.browse_category == crate::app::state::BrowseCategory::Library
+        && state.sources.nav_collection == Some(recently_played)
+        && player(&state.player_sync).is_some_and(|player| {
+            state
+                .sources
+                .active
+                .navidrome()
+                .is_some_and(|session| session.source.id == player.source_id)
+        }))
+    .then(|| recently_played.action()))
+}
+
 pub fn dispatch(
     command: Command,
     state: &mut AppState,
@@ -1004,6 +1054,15 @@ fn dispatch_command(
             let sync = &mut state.player_sync;
             sync.report_group = (sync.report_group.as_ref() != Some(&group)).then_some(group);
         }
+        Command::FocusFilter => match state.player_sync.phase.display() {
+            Phase::Review { .. } | Phase::Inventory { .. } => {
+                state.player_sync.report_filter_focused = true
+            }
+            _ if active_webdav(state).is_some() && !state.player_sync.synced_tab => {
+                state.player_sync.webdav_filter_focused = true
+            }
+            _ => {}
+        },
         Command::ReportFilter(query) => state.player_sync.report_query = query,
         Command::ShowSyncedFolders(synced) => state.player_sync.synced_tab = synced,
         Command::BrowseWebdav(path) => {
@@ -1144,9 +1203,32 @@ fn dispatch_command(
                 };
             }
         }
-        Command::TogglePlaylistPicker => {
-            if !state.player_sync.phase.busy() {
-                state.player_sync.choosing_playlist = !state.player_sync.choosing_playlist;
+        Command::EditPlaylistFilter => {
+            state
+                .popups
+                .set_input_dialog(Some(super::state::InputDialog {
+                    title: "Filter playlists".into(),
+                    input: state.player_sync.playlist_query.clone().into(),
+                    action_type: super::state::InputDialogAction::PlayerPlaylistFilter,
+                }));
+        }
+        Command::SetUpPlayer => {
+            if let (Some(volume), Some(session)) = (
+                selected(&state.player_sync),
+                state.sources.active.navidrome(),
+            ) && player(&state.player_sync).is_none()
+                && !state.player_sync.phase.busy()
+            {
+                state
+                    .popups
+                    .set_input_dialog(Some(super::state::InputDialog {
+                        title: "Player name".into(),
+                        input: volume.name.clone().into(),
+                        action_type: super::state::InputDialogAction::PlayerName {
+                            volume_uuid: volume.uuid.clone(),
+                            source_id: session.source.id.clone(),
+                        },
+                    }));
             }
         }
         Command::ChoosePlaylist {
@@ -1261,7 +1343,7 @@ fn dispatch_command(
                     .any(|volume| volume.uuid == uuid)
             {
                 state.player_sync.selected = Some(uuid);
-                state.player_sync.choosing_playlist = false;
+                state.player_sync.playlist_query.clear();
                 state.player_sync.phase = Phase::Idle;
             }
         }
@@ -1399,15 +1481,28 @@ fn dispatch_command(
             let events = events.clone();
             let task = super::tasks::spawn(async move {
                 let run = async {
-                    service::volumes::verify(&volume).await?;
-                    let target =
-                        service::volumes::Target::for_volume(&volume, Some(&player.source_id))
-                            .await?;
-                    let session = sync_session(active, Some(source)).await?;
-                    let mut playlists = Vec::new();
-                    for playlist in
-                        load_playlists(&session.client, &player.playlists, create_playlist).await?
-                    {
+                    let open_target = async {
+                        service::volumes::verify(&volume).await?;
+                        service::volumes::Target::for_sync(&volume, &player.source_id).await
+                    };
+                    let (target, session, server_playlists) = if create_playlist {
+                        let (target, session) =
+                            tokio::try_join!(open_target, sync_session(active, Some(source)))?;
+                        let playlists =
+                            load_playlists(&session.client, &player.playlists, true).await?;
+                        (target, session, playlists)
+                    } else {
+                        let load = async {
+                            let session = sync_session(active, Some(source)).await?;
+                            let playlists =
+                                load_playlists(&session.client, &player.playlists, false).await?;
+                            Ok::<_, anyhow::Error>((session, playlists))
+                        };
+                        let (target, (session, playlists)) = tokio::try_join!(open_target, load)?;
+                        (target, session, playlists)
+                    };
+                    let mut playlists = Vec::with_capacity(server_playlists.len());
+                    for playlist in server_playlists {
                         let songs = playlist
                             .entry
                             .into_iter()
@@ -1557,7 +1652,7 @@ fn dispatch_command(
                         _ => {}
                     }
                     if changed {
-                        sync.choosing_playlist = false;
+                        sync.playlist_query.clear();
                     }
                     sync.volumes = volumes;
                     sync.phase = match previous {
@@ -1586,14 +1681,20 @@ fn dispatch_command(
                     Phase::Preparing | Phase::Copying(_)
                 )
             {
+                let previous = match &state.player_sync.phase {
+                    Phase::Copying(progress) => progress.listens,
+                    _ => 0,
+                };
+                let new_listens = progress.listens > previous;
                 state.player_sync.phase = Phase::Copying(progress);
+                if new_listens {
+                    return Ok(refresh_player_listens(state, events)?.into_iter().collect());
+                }
             }
         }
         Command::Finished { operation, result } => {
-            if result.as_ref().is_ok_and(|s| s.listens > 0) {
-                state.listening_history = crate::app::listening_history::load()?;
-            }
-            let sync = &mut state.player_sync;
+            let imported_listens = result.as_ref().map_or(0, |summary| summary.listens);
+            let sync = &state.player_sync;
             if sync.operation != operation
                 || !matches!(
                     sync.phase,
@@ -1602,6 +1703,16 @@ fn dispatch_command(
             {
                 return Ok(vec![]);
             }
+            let reported = match &sync.phase {
+                Phase::Copying(progress) => progress.listens,
+                _ => 0,
+            };
+            let refresh = if imported_listens > reported {
+                refresh_player_listens(state, events)?
+            } else {
+                None
+            };
+            let sync = &mut state.player_sync;
             sync.approval = None;
             sync.cancel = None;
             sync.task = None;
@@ -1610,8 +1721,20 @@ fn dispatch_command(
                 Err(Failure::Cancelled) => Phase::Cancelled,
                 Err(Failure::Error(error)) => Phase::Failed(error),
             };
-            let mut actions = vec![];
-            if matches!(sync.phase, Phase::Complete(_))
+            let mut actions: Vec<_> = refresh.into_iter().collect();
+            match &sync.phase {
+                Phase::Complete(summary) => {
+                    tracing::info!(target: "textamp::activity", "Player sync completed · {}", summary.activity_description())
+                }
+                Phase::Cancelled => {
+                    tracing::info!(target: "textamp::activity", "Player sync cancelled")
+                }
+                Phase::Failed(_) => {
+                    tracing::info!(target: "textamp::activity", "Player sync failed")
+                }
+                _ => {}
+            }
+            if let Phase::Complete(summary) = &sync.phase
                 && let Some(volume) = selected(sync)
             {
                 let record = crate::config::DeviceSync {
@@ -1619,6 +1742,7 @@ fn dispatch_command(
                         .filter(|p| p.volume_uuid == volume.uuid)
                         .map_or_else(|| volume.name.clone(), |p| p.name.clone()),
                     completed_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+                    details: Some(summary.activity_description()),
                 };
                 config
                     .player_sync_history
@@ -1862,14 +1986,19 @@ fn history_rows(sync: &State) -> Vec<String> {
             let utc = time::OffsetDateTime::from_unix_timestamp(record.completed_at).ok()?;
             let offset = time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC);
             let local = utc.to_offset(offset);
-            Some(format!(
+            let mut row = format!(
                 "{} · {} {:02}:{:02} {}",
                 record.name,
                 local.date(),
                 local.hour(),
                 local.minute(),
                 offset
-            ))
+            );
+            if let Some(details) = &record.details {
+                row.push_str(" · ");
+                row.push_str(details);
+            }
+            Some(row)
         })
         .collect()
 }
@@ -1940,6 +2069,7 @@ pub fn disabled(state: &AppState, menu: Menu) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(feature = "terminal-ui", test))]
 pub(crate) fn report_groups(phase: &Phase) -> Vec<&str> {
     match phase {
         Phase::Review { rows, .. } => service::CHANGE_GROUPS
@@ -1954,6 +2084,7 @@ pub(crate) fn report_groups(phase: &Phase) -> Vec<&str> {
         _ => vec![],
     }
 }
+#[cfg(any(feature = "terminal-ui", test))]
 pub(crate) fn column_rows(state: &AppState) -> Vec<(String, Option<Command>)> {
     let sync = &state.player_sync;
     let linked = configured(sync);
@@ -1963,47 +2094,92 @@ pub(crate) fn column_rows(state: &AppState) -> Vec<(String, Option<Command>)> {
     {
         let mut rows = if let Phase::Review { operation, .. } = sync.phase.display() {
             vec![
-                ("Apply Sync".into(), Some(Command::ApplyReview(*operation))),
                 ("Cancel".into(), Some(Command::Cancel)),
+                ("Apply Sync".into(), Some(Command::ApplyReview(*operation))),
             ]
         } else {
             vec![("Done".into(), Some(Command::CloseInventory))]
         };
-        rows.push((format!("Filter (/): {}", sync.report_query), None));
+        rows.push((
+            format!("Filter (/): {}", sync.report_query),
+            Some(Command::FocusFilter),
+        ));
+        let query = sync.report_query.trim().to_lowercase();
+        let first_group = rows.len();
         for group in report_groups(sync.phase.display()) {
-            let entries = &report[group];
-            rows.push((
-                format!("{} ({})", group, entries.len()),
-                Some(Command::ReportGroup(group.into())),
-            ));
-            if sync.report_group.as_deref() == Some(group) || !sync.report_query.is_empty() {
-                let query = sync.report_query.to_lowercase();
-                rows.extend(
-                    entries
-                        .iter()
-                        .filter(|row| row.to_lowercase().contains(&query))
-                        .map(|row| (row.clone(), None)),
-                );
+            let all = &report[group];
+            let group_matches = group.to_lowercase().contains(&query);
+            let entries: Vec<_> = all
+                .iter()
+                .filter(|row| group_matches || row.to_lowercase().contains(&query))
+                .collect();
+            if entries.is_empty() && !query.is_empty() {
+                continue;
             }
+            let expanded = sync.report_group.as_deref() == Some(group) || !query.is_empty();
+            rows.push((
+                format!(
+                    "{} {group} ({})",
+                    if expanded { "▾" } else { "▸" },
+                    entries.len()
+                ),
+                query.is_empty().then(|| Command::ReportGroup(group.into())),
+            ));
+            if expanded {
+                rows.extend(entries.into_iter().map(|row| (format!("  {row}"), None)));
+            }
+        }
+        if rows.len() == first_group {
+            rows.push((
+                if query.is_empty() {
+                    "No synced files on this player."
+                } else {
+                    "No matching files."
+                }
+                .into(),
+                None,
+            ));
         }
         return rows;
     }
-    let choices = playlist_choices(state);
-    let mut rows = vec![
-        (
-            "Review Sync…".into(),
-            disabled(state, Menu::Sync)
-                .is_none()
-                .then(|| Menu::Sync.command()),
-        ),
-        (
-            "Refresh players".into(),
-            disabled(state, Menu::Refresh)
-                .is_none()
-                .then(|| Menu::Refresh.command()),
-        ),
-    ];
-    if let (Some(volume), Some(webdav)) = (mounted, webdav_view(state)) {
+    let view = project(state);
+    let mut rows = Vec::new();
+    if mounted.is_some() {
+        rows.push((
+            "On this player…".into(),
+            (!view.busy).then_some(Command::Inventory),
+        ));
+    }
+    rows.push((
+        "Refresh".into(),
+        disabled(state, Menu::Refresh)
+            .is_none()
+            .then(|| Menu::Refresh.command()),
+    ));
+    if !view.connection.is_empty() {
+        rows.push((view.connection, None));
+    }
+    if mounted.is_none() && view.volumes.len() > 1 {
+        rows.push(("Choose a storage volume before syncing.".into(), None));
+    }
+    for volume in &view.volumes {
+        let check = if Some(&volume.uuid) == view.selected.as_ref() {
+            "●"
+        } else {
+            "○"
+        };
+        rows.push((
+            format!(
+                "{check} {} — {} free of {}",
+                volume.name,
+                crate::util::format_bytes(volume.available),
+                crate::util::format_bytes(volume.capacity)
+            ),
+            (!view.busy).then(|| Command::Select(volume.uuid.clone())),
+        ));
+    }
+    let is_webdav = view.webdav.is_some();
+    if let (Some(volume), Some(webdav)) = (mounted, view.webdav) {
         let volume_uuid = &volume.uuid;
         rows.push((
             format!(
@@ -2027,7 +2203,10 @@ pub(crate) fn column_rows(state: &AppState) -> Vec<(String, Option<Command>)> {
             Some(Command::ShowSyncedFolders(!webdav.synced_tab)),
         ));
         if !webdav.synced_tab {
-            rows.push((format!("Filter (/): {}", webdav.query), None));
+            rows.push((
+                format!("Filter (/): {}", webdav.query),
+                Some(Command::FocusFilter),
+            ));
             rows.push((
                 format!(
                     "[{}] {}",
@@ -2091,79 +2270,91 @@ pub(crate) fn column_rows(state: &AppState) -> Vec<(String, Option<Command>)> {
                 enabled: !webdav.nomedia,
             }),
         ));
-    } else if let (Some(volume_uuid), Some(session)) = (
-        mounted
-            .map(|v| &v.uuid)
-            .or_else(|| linked.map(|p| &p.volume_uuid)),
-        state.sources.active.navidrome(),
-    ) {
-        let current = linked
-            .map(|player| player.playlists.clone())
-            .unwrap_or_default();
-        let can_choose = !sync.phase.busy() && !choices.is_empty();
-        rows.push((
-            format!("Playlists: {} selected", current.len()),
-            can_choose.then_some(Command::TogglePlaylistPicker),
-        ));
-        if sync.choosing_playlist && can_choose {
-            rows.extend(choices.into_iter().map(|title| {
-                let check = if current.iter().any(|name| name.eq_ignore_ascii_case(&title)) {
-                    "✓"
-                } else {
-                    " "
-                };
-                (
-                    format!("  {check} {title}"),
-                    Some(Command::ChoosePlaylist {
-                        volume_uuid: volume_uuid.clone(),
-                        source_id: session.source.id.clone(),
-                        title,
-                    }),
-                )
-            }));
+    } else if !is_webdav && (mounted.is_some() || linked.is_some()) {
+        let current = linked.map_or(&[][..], |player| player.playlists.as_slice());
+        rows.push((format!("Playlists · {} selected", current.len()), None));
+        let searchable = view.playlists.len() > 8;
+        let query = if searchable {
+            sync.playlist_query.trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        if searchable {
+            rows.push((
+                format!("Filter playlists (/): {}", sync.playlist_query),
+                Some(Command::EditPlaylistFilter),
+            ));
         }
-    } else if let Some(player) = linked {
-        rows.push((
-            format!("Playlists: {}", player.playlists.clone().join(", ")),
-            None,
-        ));
-    }
-    if active_webdav(state).is_none()
-        && let Some(player) = linked
-    {
-        let check = if player.auto_sync { "x" } else { " " };
-        rows.push((
-            format!("[{check}] Sync when connected"),
-            (mounted.is_some() && !sync.phase.busy()).then_some(Command::ToggleAuto),
-        ));
+        let start = rows.len();
+        for title in &view.playlists {
+            if !title.to_lowercase().contains(&query) {
+                continue;
+            }
+            let checked = current.iter().any(|name| name.eq_ignore_ascii_case(title));
+            let command = mounted
+                .zip(view.active_source.as_ref())
+                .filter(|_| !view.busy)
+                .map(|(volume, source)| Command::ChoosePlaylist {
+                    volume_uuid: volume.uuid.clone(),
+                    source_id: source.clone(),
+                    title: title.clone(),
+                });
+            rows.push((
+                format!("[{}] {title}", if checked { "x" } else { " " }),
+                command,
+            ));
+        }
+        if start == rows.len() {
+            if !query.is_empty() {
+                rows.push(("No matching playlists".into(), None));
+            } else {
+                rows.extend(current.iter().map(|title| (format!("[x] {title}"), None)));
+                rows.push((
+                    if linked.is_some() {
+                        "Open the linked library to change playlists."
+                    } else {
+                        "Open a Navidrome library with playlists."
+                    }
+                    .into(),
+                    None,
+                ));
+            }
+        }
+        if let Some(size) = view.size_label {
+            rows.push((size, None));
+        }
     }
     if mounted.is_some() {
-        rows.push((
-            "On this player".into(),
-            (!sync.phase.busy()).then_some(Command::Inventory),
-        ));
+        if !is_webdav && let Some(player) = linked {
+            rows.push((
+                format!(
+                    "[{}] Sync when connected",
+                    if player.auto_sync { "x" } else { " " }
+                ),
+                (!view.busy).then_some(Command::ToggleAuto),
+            ));
+        }
+        if linked.is_some() || is_webdav {
+            rows.push((
+                "Review Sync…".into(),
+                view.sync_disabled.is_none().then(|| Menu::Sync.command()),
+            ));
+        } else {
+            rows.push((
+                "Set Up Player…".into(),
+                (view.can_link && !view.busy).then_some(Command::SetUpPlayer),
+            ));
+        }
     }
-    if disabled(state, Menu::Cancel).is_none() {
+    if !matches!(sync.phase.display(), Phase::Idle) {
+        rows.push((status(state), None));
+    }
+    if view.can_cancel {
         rows.push(("Cancel Sync".into(), Some(Command::Cancel)));
     }
-    rows.extend(sync.volumes.iter().map(|volume| {
-        let check = if Some(&volume.uuid) == sync.selected.as_ref() {
-            "●"
-        } else {
-            "○"
-        };
-        (
-            format!(
-                "{check} {} ({})",
-                volume.name,
-                crate::util::format_bytes(volume.available)
-            ),
-            (!sync.phase.busy()).then(|| Command::Select(volume.uuid.clone())),
-        )
-    }));
     if !sync.history.is_empty() {
         rows.push(("Last successful sync".into(), None));
-        rows.extend(history_rows(sync).into_iter().map(|row| (row, None)));
+        rows.extend(view.history.into_iter().map(|row| (row, None)));
         rows.push(("Clear Sync History".into(), Some(Command::ClearSyncHistory)));
     }
     rows
@@ -2182,20 +2373,9 @@ pub(crate) fn connection(sync: &State) -> String {
     }
 }
 
-pub(crate) fn status(state: &AppState) -> String {
+#[cfg(any(feature = "terminal-ui", test))]
+fn status(state: &AppState) -> String {
     match state.player_sync.phase.display() {
-        Phase::Idle
-            if state.player_sync.volumes.len() > 1 && selected(&state.player_sync).is_none() =>
-        {
-            "Choose a storage volume before syncing.".into()
-        }
-        Phase::Idle if state.player_sync.volumes.is_empty() => String::new(),
-        Phase::Idle
-            if state.sources.active.navidrome().is_none()
-                && player(&state.player_sync).is_none() =>
-        {
-            "Select a Navidrome library to choose a playlist.".into()
-        }
         Phase::Idle => String::new(),
         Phase::Discovering { .. } => "Checking connected players…".into(),
         Phase::LoadingInventory => "Reading player inventory…".into(),
@@ -2203,8 +2383,8 @@ pub(crate) fn status(state: &AppState) -> String {
         Phase::Review { .. } => "Review sync changes".into(),
         Phase::Preparing => "Preparing sync…".into(),
         Phase::Copying(progress) => format!(
-            "{} of {} · {}",
-            progress.completed, progress.total, progress.title
+            "{} of {} files · {} copied · {} already on player · {}",
+            progress.completed, progress.total, progress.copied, progress.reused, progress.title
         ),
         Phase::Cancelling => "Stopping the transfer…".into(),
         Phase::Complete(summary) => {
@@ -2374,6 +2554,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(feature = "terminal-ui")]
     #[tokio::test]
     async fn terminal_sidebar_and_column_choose_a_playlist_without_starting_sync() {
         use super::super::state::{CategoryRow, LibraryRoot};
@@ -2436,21 +2617,33 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(
-            text.contains("Audio Player")
-                && text.contains("Review Sync")
-                && text.contains("Playlists: 0 selected")
+        let refresh = text.find("Refresh").unwrap();
+        let storage = text.find(" free of ").unwrap();
+        let playlists = text.find("Playlists · 0 selected").unwrap();
+        let setup = text.find("Set Up Player").unwrap();
+        assert!(refresh < storage && storage < playlists && playlists < setup);
+        assert!(!text.contains("Review Sync"));
+        dispatch(Command::SetUpPlayer, &mut state, &mut config, &events()).unwrap();
+        assert_eq!(state.popups.input_dialog().unwrap().title, "Player name");
+        assert!(super::super::dialogs::submit_input(&mut state).is_empty());
+        assert_eq!(
+            state.popups.input_dialog().unwrap().title,
+            "Server playlist"
         );
-        for _ in 0..2 {
+        assert!(matches!(
+            super::super::dialogs::submit_input(&mut state).as_slice(),
+            [Action::PlayerSync(Command::Link { volume_uuid, source_id, name, playlist })]
+                if volume_uuid == "test-player" && source_id == "fixture"
+                    && name == "test-player" && playlist == "Sync: test-player"
+        ));
+        let choice = column_rows(&state)
+            .iter()
+            .position(|(_, cmd)| matches!(cmd, Some(Command::ChoosePlaylist { .. })))
+            .unwrap();
+        for _ in 0..choice {
             handle(key(KeyCode::Down), &mut state, &config);
         }
-        let actions = handle(key(KeyCode::Enter), &mut state, &config);
-        let [Action::PlayerSync(open)] = actions.as_slice() else {
-            panic!("expected playlist picker")
-        };
-        dispatch(open.clone(), &mut state, &mut config, &events()).unwrap();
-        handle(key(KeyCode::Down), &mut state, &config);
-        let actions = handle(key(KeyCode::Enter), &mut state, &config);
+        let actions = handle(key(KeyCode::Char(' ')), &mut state, &config);
         let [Action::PlayerSync(choose)] = actions.as_slice() else {
             panic!("expected playlist choice")
         };
@@ -2460,7 +2653,19 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(state.player_sync.players[0].playlists, ["Road Trip"]);
-        assert!(state.player_sync.choosing_playlist);
+        let rows = column_rows(&state);
+        assert!(rows.iter().any(|(label, _)| label == "[x] Road Trip"));
+        assert!(
+            rows.iter()
+                .any(|(label, cmd)| label == "Review Sync…" && cmd.is_some())
+        );
+        let disks = std::mem::take(&mut state.player_sync.volumes);
+        assert!(
+            column_rows(&state)
+                .iter()
+                .any(|(label, cmd)| label == "[x] Road Trip" && cmd.is_none())
+        );
+        state.player_sync.volumes = disks;
         dispatch(choose.clone(), &mut state, &mut config, &events()).unwrap();
         assert!(state.player_sync.players[0].playlists.is_empty());
         assert!(!state.player_sync.phase.busy());
@@ -2516,6 +2721,44 @@ mod tests {
             dispatch(command, state, config, &events()).unwrap()
         };
         assert_eq!(webdav_browser_rows(&state), ["Concerts", "Studio"]);
+        #[cfg(all(target_os = "macos", feature = "terminal-ui"))]
+        {
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            super::super::sidebar::open_root(
+                super::super::state::LibraryRoot::Mp3Players,
+                &mut state,
+            );
+            let mut press = |code, state: &mut AppState| {
+                let actions = super::super::handlers::key_input::handle_key(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    state,
+                    &config,
+                );
+                for action in actions {
+                    let Action::PlayerSync(command) = action else {
+                        panic!("expected an Audio Player action")
+                    };
+                    run(command, state, &mut config);
+                }
+            };
+            let filter = column_rows(&state)
+                .iter()
+                .position(|(_, cmd)| matches!(cmd, Some(Command::FocusFilter)))
+                .unwrap();
+            for _ in 0..filter {
+                press(KeyCode::Down, &mut state);
+            }
+            press(KeyCode::Enter, &mut state);
+            assert!(state.player_sync.webdav_filter_focused);
+            press(KeyCode::Char('P'), &mut state);
+            assert_eq!(webdav_filter(&state), Some("P"));
+            press(KeyCode::Esc, &mut state);
+            press(KeyCode::Down, &mut state);
+            press(KeyCode::Enter, &mut state);
+            assert!(webdav_view(&state).unwrap().current_checked);
+            press(KeyCode::Enter, &mut state);
+            assert!(!webdav_view(&state).unwrap().current_checked);
+        }
         run(
             Command::FilterWebdav("1970".into()),
             &mut state,
@@ -2675,6 +2918,7 @@ mod tests {
         let history = project(&state).history;
         assert_eq!(history.len(), 1);
         assert!(history[0].contains("portable"));
+        assert!(history[0].contains("0 listens imported"));
         assert!(
             column_rows(&state)
                 .iter()
@@ -2752,6 +2996,59 @@ mod tests {
             state.player_sync.phase,
             Phase::Complete(Summary { copied: 2, .. })
         ));
+    }
+    #[test]
+    fn imported_player_listens_refresh_the_open_recent_albums_view() {
+        use super::super::sources::navidrome::{NavAction, Session, commands};
+        use super::super::state::{BrowseCategory, View};
+        let mut state = AppState::new();
+        let mut config = Config::default();
+        let source = crate::navidrome::Source {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            url: "http://127.0.0.1:1".into(),
+            username: "fixture".into(),
+            libraries: vec![],
+        };
+        state.sources.active = super::super::sources::ActiveSource::Navidrome(Box::new(Session {
+            client: crate::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
+            source,
+            extensions: Default::default(),
+        }));
+        state.view = View::Browse;
+        state.browse_category = BrowseCategory::Library;
+        state.sources.nav_collection = Some(commands::CollectionKind::RecentlyPlayed);
+        state.player_sync.volumes = vec![volume("player")];
+        state.player_sync.selected = Some("player".into());
+        state.player_sync.players = vec![Player {
+            volume_uuid: "player".into(),
+            name: "Y2".into(),
+            source_id: "fixture".into(),
+            playlists: vec![],
+            auto_sync: false,
+        }];
+        state.player_sync.phase = Phase::Preparing;
+        let actions = dispatch(
+            Command::Progress {
+                operation: 0,
+                progress: Progress {
+                    listens: 2,
+                    ..Default::default()
+                },
+            },
+            &mut state,
+            &mut config,
+            &events(),
+        )
+        .unwrap();
+        assert!(matches!(state.player_sync.phase, Phase::Copying(_)));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Source(crate::app::sources::SourceAction::Navidrome(nav))
+                if matches!(**nav, NavAction::Command(commands::Command::Collection(
+                    commands::CollectionKind::RecentlyPlayed
+                )))
+        )));
     }
     #[test]
     fn disconnect_clears_a_previous_discovery_error() {

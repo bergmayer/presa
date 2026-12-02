@@ -29,6 +29,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         .style(Style::default().bg(t.colors.bg_primary));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    crate::ui::widgets::register_popup_close(state, area);
 
     // Count lines for scroll clamping
     let text = for_library(crate::app::sources::sonic::enabled(state));

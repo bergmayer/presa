@@ -70,6 +70,8 @@ async fn dispatch_pending_actions(
             continue;
         }
         let queue_edit = matches!(next, Action::Queue(_));
+        // Downloading grid covers cannot change the columns or their preferences.
+        let load_artwork = matches!(next, Action::System(SystemAction::LoadAlbumArt(_)));
         let provider_actions = crate::app::sources::route(&next, state, audio, event_tx);
         let routed = if let Some(actions) = provider_actions {
             Ok(actions)
@@ -120,7 +122,9 @@ async fn dispatch_pending_actions(
         if queue_edit {
             super::queue_modes::prefetch(state, event_tx);
         }
-        follow_ups.extend(restore_column_artwork(state, config));
+        if !load_artwork {
+            follow_ups.extend(restore_column_artwork(state, config));
+        }
         follow_ups.extend(crate::app::library_details::finish(state));
 
         // Depth-first, in returned order, matching recursive dispatch without
@@ -137,6 +141,11 @@ async fn dispatch_pending_actions(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static ARTWORK_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn restore_column_artwork(state: &mut AppState, config: &Config) -> Vec<Action> {
     let Some(library_key) = state.active_library.as_deref() else {
         return vec![];
@@ -147,6 +156,14 @@ fn restore_column_artwork(state: &mut AppState, config: &Config) -> Vec<Action> 
         .get(library_key)
         .map(|settings| &settings.columns);
     let category = state.browse_category;
+    let grids = state
+        .browse_nav()
+        .map(|nav| {
+            (0..nav.columns.len())
+                .map(|index| crate::app::view_options::library_grid(state, index))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut enabled_columns = Vec::new();
     {
         let Some(nav) = state.browse_nav_mut() else {
@@ -158,9 +175,14 @@ fn restore_column_artwork(state: &mut AppState, config: &Config) -> Vec<Action> 
                 continue;
             };
             let visible = views
-                .and_then(|views| views.get(&key))
+                .and_then(|views| {
+                    views.get(&key).or_else(|| {
+                        crate::app::state::legacy_column_artwork_key(&key)
+                            .and_then(|legacy| views.get(legacy))
+                    })
+                })
                 .copied()
-                .unwrap_or(true);
+                .unwrap_or_else(|| grids[index] || crate::app::state::default_column_artwork(&key));
             let Some(column) = nav.columns.get_mut(index) else {
                 continue;
             };
@@ -182,6 +204,11 @@ fn restore_column_artwork(state: &mut AppState, config: &Config) -> Vec<Action> 
             ));
         }
     }
+    #[cfg(test)]
+    ARTWORK_WORK.with(|work| {
+        let (walks, requests) = work.get();
+        work.set((walks + 1, requests + batch.len()));
+    });
     if batch.is_empty() {
         vec![]
     } else {
@@ -224,17 +251,111 @@ pub fn handle_core_event(
         }
         event => handlers::events::handle_app_event(event, state, event_tx),
     };
+    finish_event(previous, state, event_tx);
+    actions
+}
+
+pub(crate) fn finish_event(
+    previous: Option<super::queue_edit::PendingEdit>,
+    state: &mut AppState,
+    event_tx: &mpsc::Sender<Event>,
+) {
     super::queue_edit::cancel_changed(previous, state);
     crate::app::sources::sonic::reconcile(state);
     super::sources::navidrome::album_notes::reconcile(state, event_tx);
     super::sources::navidrome::album_artists::reconcile(state, event_tx);
-    actions
 }
 
 #[cfg(test)]
 mod artwork_visibility_tests {
     use super::*;
     use crate::app::state::{BrowseColumn, BrowseItem};
+    #[tokio::test]
+    #[ignore = "manual shared artwork measurement"]
+    async fn measure_artwork_reconciliation() {
+        use crate::app::{
+            action::{QueueAction, SettingsAction},
+            event::ArtworkEvent,
+            runtime::Session,
+        };
+        let mut session = Session::with_audio(
+            Default::default(),
+            crate::audio::AudioPlayer::new_without_audio(),
+        );
+        session.state.active_library = Some("fixture".into());
+        session.state.artist_nav.columns = vec![BrowseColumn::new(
+            "Artists",
+            vec![BrowseItem::Artist {
+                key: "artist".into(),
+                title: "Artist".into(),
+                thumb: Some("portrait".into()),
+                is_placeholder: false,
+            }],
+        )];
+        for step in ["enqueue", "cover arrival", "grid layout"] {
+            ARTWORK_WORK.with(|work| work.set((0, 0)));
+            let start = std::time::Instant::now();
+            match step {
+                "enqueue" => session
+                    .dispatch(
+                        QueueAction::EnqueueTrack(Box::new(
+                            crate::library::models::Track::from_folder("fixture", "track.wav"),
+                        ))
+                        .into(),
+                    )
+                    .await
+                    .unwrap(),
+                "cover arrival" => {
+                    let generation = session.state.artwork.grid_generation;
+                    for action in handle_core_event(
+                        Event::Artwork(ArtworkEvent::AlbumArtLoaded {
+                            generation,
+                            key: "other".into(),
+                            data: vec![1],
+                        }),
+                        &mut session.state,
+                        &session.events,
+                    ) {
+                        session.dispatch(action).await.unwrap();
+                    }
+                }
+                _ => session
+                    .dispatch(SettingsAction::SetArtistGrid(true).into())
+                    .await
+                    .unwrap(),
+            }
+            eprintln!(
+                "{step}: {:?}, (walks, requests) {:?}",
+                start.elapsed(),
+                ARTWORK_WORK.with(|work| work.get())
+            );
+        }
+    }
+    #[test]
+    fn artist_grid_defaults_to_artwork_and_honors_an_override() {
+        let mut state = AppState::new();
+        state.active_library = Some("library".into());
+        state.artist_nav.columns = vec![BrowseColumn::new(
+            "Artists",
+            vec![BrowseItem::Artist {
+                key: "artist".into(),
+                title: "Artist".into(),
+                thumb: None,
+                is_placeholder: false,
+            }],
+        )];
+        let mut config = Config::default();
+        restore_column_artwork(&mut state, &config);
+        assert!(!state.artist_nav.columns[0].artwork_visible);
+        state.artist_grid = true;
+        restore_column_artwork(&mut state, &config);
+        assert!(state.artist_nav.columns[0].artwork_visible);
+        config.set_column_artwork("library", "type:artists", false);
+        restore_column_artwork(&mut state, &config);
+        assert!(!state.artist_nav.columns[0].artwork_visible);
+        assert!(crate::app::view_options::library_grid(&state, 0));
+    }
+
     #[test]
     fn artwork_visibility_follows_column_type_instead_of_parent_or_frontend() {
         let album = |key: &str| {
@@ -271,6 +392,7 @@ mod artwork_visibility_tests {
                 .artist_nav
                 .columns
                 .iter()
+                .take(2)
                 .all(|column| column.artwork_visible)
         );
         let key = state.column_artwork_key(0).unwrap();
@@ -278,7 +400,7 @@ mod artwork_visibility_tests {
         restore_column_artwork(&mut state, &config);
         assert!(!state.artist_nav.columns[0].artwork_visible);
         assert!(!state.artist_nav.columns[1].artwork_visible);
-        assert!(state.artist_nav.columns[2].artwork_visible);
+        assert!(!state.artist_nav.columns[2].artwork_visible);
         state.artist_nav.columns[0] = album("another artist");
         state.desktop_frontend = true;
         restore_column_artwork(&mut state, &config);
@@ -290,6 +412,7 @@ mod artwork_visibility_tests {
                 .artist_nav
                 .columns
                 .iter()
+                .take(2)
                 .all(|column| column.artwork_visible)
         );
     }

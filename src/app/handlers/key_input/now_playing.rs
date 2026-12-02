@@ -12,14 +12,14 @@ use crate::library::models::Track;
 pub(super) fn handle_queue_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
     use crate::app::queue_controls::Menu;
     if key.code == KeyCode::Char('h') {
-        return vec![QueueAction::ShowHistory(!state.showing_queue_history).into()];
+        return vec![QueueAction::ShowHistory(!state.docked_queue.history()).into()];
     }
     match key.code {
         KeyCode::Char('M') => return Menu::QueueType.open(state),
         KeyCode::Char('T') => return Menu::Tools.open(state),
         _ => {}
     }
-    if state.showing_queue_history {
+    if state.docked_queue.history() {
         if matches!(key.code, KeyCode::Up | KeyCode::Down) {
             state.scroll.history_offset = None;
         }
@@ -100,11 +100,40 @@ pub(super) fn handle_queue_keys(key: event::KeyEvent, state: &mut AppState) -> V
     handle_queue_track_keys(key, state)
 }
 
-/// Handle keyboard nav while the right-side artwork panel has
-/// focus. Arrow keys hop to neighbours; Enter is the easter-egg
-/// shortcut to open the Artist Bio popup for the now-playing
-/// (or focused) artist.
+/// Move between artwork, linked track metadata and the visualizer.
 fn handle_artwork_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
+    if state.view == View::NowPlaying && !state.desktop_frontend {
+        use crate::app::library_details::Destination;
+        let targets: Vec<_> = [Destination::Track, Destination::Album]
+            .into_iter()
+            .filter_map(|dest| {
+                state.hit_regions.detail_links.iter().find(|link| {
+                    link.destination == dest
+                        && link.generation == state.library_generation
+                        && link.playback_id == state.playback.request_id
+                })
+            })
+            .collect();
+        let selected = state
+            .tui_player_link
+            .and_then(|dest| targets.iter().position(|link| link.destination == dest));
+        match key.code {
+            KeyCode::Right if !targets.is_empty() => {
+                let next = selected.map_or(0, |i| i + 1);
+                state.tui_player_link = targets.get(next).map(|link| link.destination);
+                return vec![];
+            }
+            KeyCode::Left if let Some(i) = selected => {
+                state.tui_player_link = i.checked_sub(1).map(|i| targets[i].destination);
+                return vec![];
+            }
+            KeyCode::Enter if let Some(i) = selected => {
+                return targets[i].action(state).into_iter().collect();
+            }
+            KeyCode::Up => {}
+            _ => state.tui_player_link = None,
+        }
+    }
     match key.code {
         KeyCode::Left => {
             state.now_playing_focus = NowPlayingFocus::Tracks;

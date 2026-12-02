@@ -135,10 +135,9 @@ pub(in crate::ui) fn render_album(
     let count = indices.map_or(column.items.len(), <[usize]>::len);
     // An empty list still has a loading, empty, or no-matches row.
     let tracks = count.max(1);
-    let art_row = crate::ui::app::compute_art_grid_row(area.width, area.height, state.cell_width());
-    let track_height = if column.artwork_visible {
-        art_row.0
-    } else if state.browse_nav().is_some_and(|nav| {
+    let art_row =
+        crate::ui::app::compute_art_grid_row(area.width, area.height, state.cell_width(), 0);
+    let track_height = if state.browse_nav().is_some_and(|nav| {
         crate::app::presentation::is_two_row_browse_column(state, column, index, nav)
     }) {
         2

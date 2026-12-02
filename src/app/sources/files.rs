@@ -82,6 +82,7 @@ pub(super) fn dispatch(
             }
             if !refreshing {
                 state.sources.listing = None;
+                state.sources.folder_listing_column = None;
             }
             state.library_loading = refreshing;
             if let Some(nav) = &mut state.folder_state {
@@ -176,6 +177,9 @@ pub(super) fn dispatch(
                         nav.focused_column = column;
                         state.miller_reveal_right = true;
                     }
+                    return Ok(crate::app::filtering::refresh_column(state, column)
+                        .into_iter()
+                        .collect());
                 }
             }
         }
@@ -205,11 +209,23 @@ pub(super) fn dispatch(
                     if tagged_album {
                         let was_available = state.library.folder_radio.available();
                         state.library.folder_radio.observe((*track).clone());
+                        if let Some(Ok(store)) = super::cache_store(state) {
+                            let observation = (*track).clone();
+                            crate::app::tasks::spawn_blocking(move || {
+                                if let Err(error) = store.update_radio(|r| r.observe(observation)) {
+                                    tracing::warn!(
+                                        "Could not save folder radio observation: {error}"
+                                    );
+                                }
+                            });
+                        }
                         if !was_available && state.library.folder_radio.available() {
                             super::radio::load_folder_stations(state);
                         }
                     }
-                    let paused = state.playback.status == PlayStatus::Paused;
+                    let paused = state.playback.status == PlayStatus::Paused
+                        || state.playback.paused_buffering_attempt.take()
+                            == Some(state.playback.request_id);
                     state.artwork.current_thumb = Some(track.rating_key.clone());
                     state.artwork.current_data = artwork;
                     state.playback.duration_ms = track.duration_ms();
@@ -415,6 +431,7 @@ fn load_folder(
             .await;
     });
     state.sources.listing = Some(TaskLease::new(&task));
+    state.sources.folder_listing_column = Some(column);
 }
 
 pub fn folders(

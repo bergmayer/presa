@@ -25,6 +25,15 @@ pub struct Artist {
     pub album: Vec<Album>,
 }
 #[derive(Debug, Clone, Deserialize)]
+pub struct NamedCredit {
+    pub name: String,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct Contributor {
+    pub role: String,
+    pub artist: NamedCredit,
+}
+#[derive(Debug, Clone, Deserialize)]
 pub struct Genre {
     pub name: String,
 }
@@ -50,6 +59,7 @@ pub struct Album {
     /// OpenSubsonic's complete genre list; `genre` contains one tag.
     #[serde(default)]
     pub genres: Vec<Genre>,
+    pub starred: Option<String>,
     pub song_count: Option<u32>,
     pub duration: Option<u64>,
     #[serde(default)]
@@ -58,6 +68,10 @@ pub struct Album {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
+    #[serde(default)]
+    pub artists: Vec<NamedCredit>,
+    #[serde(default)]
+    pub contributors: Vec<Contributor>,
     pub play_count: Option<u64>,
     pub id: String,
     pub title: String,

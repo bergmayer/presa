@@ -184,29 +184,30 @@ async fn selected_files(
 
 async fn plan_file<'a>(
     source: &FolderSource,
+    target: &volumes::Target,
     root: &Path,
     manifest: &Manifest,
     path: &'a String,
     listed_version: &str,
 ) -> Result<PlannedFile<'a>> {
-    let destination = planned_path(root, path).await?;
-    let metadata = match tokio::fs::metadata(&destination).await {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let copy = manifest.files.get(path).map(|entry| {
-        DeviceCopy::from_entry(
-            entry,
-            metadata
-                .as_ref()
-                .is_some_and(|m| m.is_file() && m.len() == entry.bytes),
-        )
-    });
-    ensure!(
-        copy.is_some() || metadata.is_none(),
-        "A file already uses this WebDAV path on the player: {path}"
-    );
+    let entry = manifest.files.get(path);
+    let indexed = target.uses_indexed_audio() && entry.is_some();
+    let mut intact = indexed;
+    if !indexed {
+        let destination = planned_path(root, path).await?;
+        target.inspect(&destination).await?;
+        match tokio::fs::metadata(&destination).await {
+            Ok(metadata) => {
+                let entry = entry.with_context(|| {
+                    format!("A file already uses this WebDAV path on the player: {path}")
+                })?;
+                intact = metadata.is_file() && metadata.len() == entry.bytes;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let copy = entry.map(|entry| DeviceCopy::from_entry(entry, intact));
     let validator = copy.as_ref().and_then(DeviceCopy::validator);
     let remote = if validator.is_some() && validator != Some(listed_version) {
         webdav::version(source, path).await?
@@ -218,7 +219,17 @@ async fn plan_file<'a>(
         .map(|(version, _)| version.as_str())
         .filter(|v| !v.is_empty())
         .unwrap_or(listed_version);
-    let decision = FileDecision::compare(copy.as_ref(), version);
+    let mut decision = FileDecision::compare(copy.as_ref(), version);
+    if let Some(entry) = entry.filter(|_| indexed && decision != FileDecision::Keep) {
+        let destination = planned_path(root, path).await?;
+        target.inspect(&destination).await?;
+        if !tokio::fs::metadata(&destination)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == entry.bytes)
+        {
+            decision = FileDecision::Repair;
+        }
+    }
     Ok(PlannedFile {
         path,
         decision,
@@ -243,14 +254,16 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
     );
     let downloads = DownloadCopies::new(downloads);
     source.validate()?;
-    let (visited, files) = selected_files(source, selection).await?;
+    let ((visited, files), (root, mut manifest)) = tokio::try_join!(
+        selected_files(source, selection),
+        open_index(target, volume, &volume.uuid, device_id, false),
+    )?;
     let mut folded = BTreeSet::new();
     ensure!(
         files.keys().all(|path| folded.insert(path.to_lowercase())),
         "Two WebDAV files have the same name on a case-insensitive player"
     );
 
-    let (root, mut manifest) = open_index(target, volume, &volume.uuid, device_id, false).await?;
     ensure!(
         manifest.playlists.is_empty()
             && manifest.retired.is_empty()
@@ -274,7 +287,7 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
                 let Some((path, version)) = files.next() else {
                     break;
                 };
-                plans.push_back(plan_file(source, &root, &manifest, path, version));
+                plans.push_back(plan_file(source, target, &root, &manifest, path, version));
             }
             let Some(plan) = plans.next().await else {
                 break;
@@ -308,7 +321,10 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
         }
     }
     for path in &desired {
-        if !tokio::fs::try_exists(planned_path(&root, path).await?).await? {
+        if target.uses_indexed_audio() && manifest.marker_paths.contains(path) {
+            continue;
+        }
+        if !player_file_exists(target, &planned_path(&root, path).await?).await? {
             report
                 .entry("Media scanner".into())
                 .or_default()
@@ -321,7 +337,9 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
         .map(String::as_str)
         .chain(manifest.nomedia.then_some(NOMEDIA))
     {
-        if !desired.contains(path) && tokio::fs::try_exists(safe_path(&root, path).await?).await? {
+        if !desired.contains(path)
+            && player_file_exists(target, &safe_path(&root, path).await?).await?
+        {
             report
                 .entry("Media scanner".into())
                 .or_default()
@@ -330,12 +348,15 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
     }
     review(report).await?;
     validate_review(target, volume, &manifest, before_recovery.as_ref()).await?;
-    for plan in &decisions {
-        if plan.decision == FileDecision::Keep {
-            check_reviewed_copy(&root, &manifest.files[plan.path]).await?;
+    if !target.uses_indexed_audio() {
+        for plan in &decisions {
+            if plan.decision == FileDecision::Keep {
+                check_reviewed_copy(&root, &manifest.files[plan.path]).await?;
+            }
         }
     }
     reconcile_markers(target, &root, &mut manifest, desired).await?;
+    let before_transfers = manifest.clone();
     let mut status = Progress {
         total: files.len(),
         ..Default::default()
@@ -345,6 +366,10 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
             crate::library::models::Track::from_folder(&source.id, path)
         })
         .await?;
+    if listens > 0 {
+        status.listens = listens;
+        progress(status.clone());
+    }
     let mut summary = Summary {
         listens,
         unconfirmed_listens,
@@ -357,19 +382,18 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
         observed_version,
     } in decisions
     {
+        if decision == FileDecision::Keep {
+            summary.reused += 1;
+            status.reused += 1;
+            status.completed += 1;
+            continue;
+        }
         let prior_version = prior_version.as_deref();
         let validator = prior_version.filter(|_| decision != FileDecision::Repair);
         status.title = path.rsplit('/').next().unwrap_or(path).to_owned();
         status.received = 0;
         status.expected = None;
         progress(status.clone());
-        if decision == FileDecision::Keep {
-            summary.reused += 1;
-            status.reused += 1;
-            status.completed += 1;
-            progress(status.clone());
-            continue;
-        }
         check_volume(target, &root, &volume.uuid).await?;
         let destination = safe_path(&root, path).await?;
         ensure!(
@@ -423,6 +447,14 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
                     .map(|bytes| (bytes, local_signature, format!("{:x}", digest.finalize())));
             }
         }
+        let from_network = downloaded.is_none();
+        let source_label = if from_network {
+            "Network"
+        } else {
+            "Local download"
+        };
+        let (group, reason) = decision.report();
+        let reason = if reason.is_empty() { group } else { reason };
         let transfer = if downloaded.is_some() {
             downloaded
         } else {
@@ -435,6 +467,9 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
         };
         match transfer {
             Some((bytes, signature, digest)) => {
+                if from_network {
+                    summary.network_bytes += bytes;
+                }
                 manifest.listening_tags.remove(path);
                 if let Some(tags) = scrobbles::file_tags(device_id, path, &temporary).await? {
                     manifest.listening_tags.insert(path.clone(), tags);
@@ -454,6 +489,13 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
                         manifest.files.insert(path.clone(), entry);
                         save(target, &root, &manifest).await?;
                     }
+                    log_transfer(
+                        path,
+                        reason,
+                        source_label,
+                        bytes,
+                        "Identical; kept player copy",
+                    );
                     summary.reused += 1;
                     status.reused += 1;
                 } else {
@@ -483,12 +525,14 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
                         &staged,
                     )
                     .await?;
+                    log_transfer(path, reason, source_label, bytes, "Copied to player");
                     summary.copied += 1;
                     summary.bytes += bytes;
                     status.copied += 1;
                 }
             }
             None => {
+                log_transfer(path, reason, "Network", 0, "Server confirmed unchanged");
                 summary.reused += 1;
                 status.reused += 1;
             }
@@ -505,12 +549,15 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
     for path in removed {
         check_volume(target, &root, &volume.uuid).await?;
         target.remove(&safe_path(&root, &path).await?).await?;
+        tracing::info!(target: "textamp::activity", "Player sync · Removed {}", path.escape_debug());
         manifest.files.remove(&path);
         manifest.listening_tags.remove(&path);
         summary.removed += 1;
     }
     manifest.synced_folders = Some(selection.folders.clone());
-    save(target, &root, &manifest).await?;
+    if manifest != before_transfers {
+        save(target, &root, &manifest).await?;
+    }
     Ok(summary)
 }
 
@@ -520,6 +567,7 @@ async fn reconcile_markers(
     manifest: &mut Manifest,
     desired: BTreeSet<String>,
 ) -> Result<()> {
+    let mut changed = manifest.nomedia;
     if manifest.nomedia {
         manifest.marker_paths.insert(NOMEDIA.into());
         manifest.nomedia = false;
@@ -536,14 +584,19 @@ async fn reconcile_markers(
         );
         check_volume(target, root, &manifest.volume_uuid).await?;
         let path = safe_path(root, &name).await?;
-        if tokio::fs::try_exists(&path).await? && tokio::fs::metadata(&path).await?.len() == 0 {
+        if player_file_exists(target, &path).await? && tokio::fs::metadata(&path).await?.len() == 0
+        {
             target.remove(&path).await?;
         }
         manifest.marker_paths.remove(&name);
+        changed = true;
     }
     for name in desired {
+        if target.uses_indexed_audio() && manifest.marker_paths.contains(&name) {
+            continue;
+        }
         let dest = safe_path(root, &name).await?;
-        if tokio::fs::try_exists(&dest).await? {
+        if player_file_exists(target, &dest).await? {
             continue;
         }
         check_volume(target, root, &manifest.volume_uuid).await?;
@@ -554,12 +607,16 @@ async fn reconcile_markers(
                 target.publish(&dest, &dest).await?;
                 manifest.marker_paths.insert(name);
                 save(target, root, manifest).await?;
+                changed = false;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e.into()),
         }
     }
-    save(target, root, manifest).await
+    if changed {
+        save(target, root, manifest).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

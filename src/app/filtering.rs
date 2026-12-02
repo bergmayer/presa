@@ -1,5 +1,42 @@
 //! Projection of application browse rows into UI-independent filter records.
 use crate::services::BrowseFilterRecord;
+/// Positions and source indices for one catalog or directory column in displayed order.
+#[derive(Clone, Copy)]
+pub struct DisplayedRows<'a> {
+    pub filtering: bool,
+    pub count: usize,
+    matched: Option<&'a [usize]>,
+}
+
+impl<'a> DisplayedRows<'a> {
+    pub fn new(state: &'a super::AppState, column: usize, unfiltered_count: usize) -> Self {
+        let filter = &state.list_filter;
+        let filtering =
+            filter.active && filter.category == state.browse_category && filter.column == column;
+        let matched = filter
+            .results
+            .as_ref()
+            .filter(|_| filtering)
+            .map(|result| result.matched_indices.as_slice());
+        Self {
+            filtering,
+            count: matched.map_or(unfiltered_count, <[usize]>::len),
+            matched,
+        }
+    }
+
+    pub fn source_index(self, position: usize) -> usize {
+        self.matched.map_or(position, |rows| rows[position])
+    }
+
+    pub fn display_position(self, source: usize) -> Option<usize> {
+        match self.matched {
+            Some(rows) => rows.iter().position(|&index| index == source),
+            None => (source < self.count).then_some(source),
+        }
+    }
+}
+
 pub fn browse_filter_records(items: &[crate::app::state::BrowseItem]) -> Vec<BrowseFilterRecord> {
     use crate::app::state::BrowseItem;
 
@@ -183,7 +220,16 @@ pub(crate) fn refresh_column(
     {
         return None;
     }
-    let anchor = state.browse_nav()?.columns.get(column)?.selected_index;
+    let anchor = if state.browse_category == crate::app::BrowseCategory::Folders {
+        state
+            .folder_state
+            .as_ref()?
+            .columns
+            .get(column)?
+            .selected_index
+    } else {
+        state.browse_nav()?.columns.get(column)?.selected_index
+    };
     state.list_filter.advance_version();
     state.list_filter.refresh_anchor = Some(anchor);
     state.list_filter.results = None;

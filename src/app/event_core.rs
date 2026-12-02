@@ -148,25 +148,13 @@ pub enum RadioEvent {
     },
 }
 
-/// Catalog playlist paging is independent of radio playback and its generation.
+/// Result of loading the selected playlist into the browser.
 #[derive(Debug, Clone)]
-pub enum PlaylistEvent {
-    PlaylistTracksForMillerFailed {
-        library_key: String,
-        request_id: u64,
-        playlist_key: String,
-        error: crate::app::action::AsyncError,
-    },
-    /// First page of a lazy-loaded playlist column. `total` is the
-    /// server-reported total — once the column has that many tracks
-    /// the GUI stops asking for more.
-    PlaylistFirstPageLoaded {
-        library_key: String,
-        request_id: u64,
-        playlist_key: String,
-        tracks: Vec<Track>,
-        total: Option<u32>,
-    },
+pub struct PlaylistEvent {
+    pub library_key: String,
+    pub request_id: u64,
+    pub playlist_key: String,
+    pub tracks: Result<Vec<Track>, crate::app::action::AsyncError>,
 }
 
 #[derive(Debug, Clone)]

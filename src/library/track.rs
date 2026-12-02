@@ -19,7 +19,7 @@ pub enum TrackOrigin {
 }
 
 /// Track metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     #[serde(default, deserialize_with = "from_str_or_num_opt")]
@@ -31,13 +31,11 @@ pub struct Track {
     #[serde(default)]
     pub rating_key: String,
     #[serde(default)]
-    pub key: String,
-    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub lyrics: Option<String>,
     /// All track-level genre tags, in source order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_compact_list")]
     pub genres: Vec<String>,
     #[serde(default)]
     pub parent_title: Option<String>,
@@ -55,7 +53,11 @@ pub struct Track {
     pub parent_year: Option<u16>,
     #[serde(default, deserialize_with = "from_str_or_num_opt")]
     pub duration: Option<u64>,
-    #[serde(default, rename = "Media")]
+    #[serde(
+        default,
+        rename = "Media",
+        deserialize_with = "deserialize_compact_list"
+    )]
     pub media: Vec<Media>,
     #[serde(default)]
     pub thumb: Option<String>,
@@ -66,6 +68,11 @@ pub struct Track {
     /// Track-level artist name (used by server for compilation tracks).
     #[serde(default)]
     pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credited_artists: Vec<String>,
+    /// Separate provider performers when the display credit combines multiple names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_artists: Vec<String>,
 }
 
 impl Track {
@@ -87,7 +94,6 @@ impl Track {
                 source_id,
                 path.rsplit_once('/').map_or("", |(dir, _)| dir),
             )),
-            key: identity.clone(),
             rating_key: identity,
             title: file
                 .file_name()
@@ -262,7 +268,7 @@ impl Track {
 }
 
 /// Media container for a track.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Media {
     #[serde(default, deserialize_with = "from_str_or_num_opt")]
@@ -277,12 +283,16 @@ pub struct Media {
     pub audio_codec: Option<String>,
     #[serde(default)]
     pub container: Option<String>,
-    #[serde(default, rename = "Part")]
+    #[serde(
+        default,
+        rename = "Part",
+        deserialize_with = "deserialize_compact_list"
+    )]
     pub part: Vec<MediaPart>,
 }
 
 /// Individual media file/part.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaPart {
     #[serde(default, deserialize_with = "from_str_or_num_opt")]
@@ -297,4 +307,64 @@ pub struct MediaPart {
     pub size: Option<u64>,
     #[serde(default)]
     pub container: Option<String>,
+}
+
+/// Track lists often hold one value. Allocate one slot for the first value.
+fn deserialize_compact_list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct CompactList<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for CompactList<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a list")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Vec<T>, A::Error> {
+            let Some(first) = sequence.next_element()? else {
+                return Ok(Vec::new());
+            };
+            let mut entries = vec![first];
+            while let Some(entry) = sequence.next_element()? {
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_seq(CompactList(std::marker::PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_track_reads_legacy_identity_and_keeps_single_value_lists_compact() {
+        let single: Track = serde_json::from_str(
+            r#"{"key":"legacy","ratingKey":"canonical","genres":["Rock"],"Media":[{"Part":[{"file":"first.flac"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(single.rating_key, "canonical");
+        assert_eq!(single.genres, ["Rock"]);
+        assert_eq!(single.genres.capacity(), 1);
+        assert_eq!(single.media.capacity(), 1);
+        assert_eq!(single.media[0].part.capacity(), 1);
+
+        let multiple: Track = serde_json::from_str(
+            r#"{"Media":[{"Part":[{"file":"first.flac"},{"file":"second.flac"}]},{"Part":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(multiple.media.len(), 2);
+        assert_eq!(
+            multiple.media[0].part[1].file.as_deref(),
+            Some("second.flac")
+        );
+        assert!(multiple.media[1].part.is_empty());
+    }
 }

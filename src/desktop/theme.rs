@@ -63,16 +63,23 @@ pub(super) fn aluminum_frame(content: gpui_kit::AnyElement) -> gpui_kit::AnyElem
         )
         .into_any_element()
 }
-pub(super) fn column_header_height(theme: ThemeName) -> gpui_kit::Pixels {
-    gpui_kit::px(if theme == ThemeName::BrushedAluminum {
-        36.
-    } else {
-        32.
-    })
-}
+pub(super) const COLUMN_HEADER_HEIGHT: gpui_kit::Pixels = gpui_kit::px(36.);
+pub(super) const COLUMN_HEADER_FONT_SIZE: gpui_kit::Pixels = gpui_kit::px(12.);
+pub(super) const COLUMN_HEADER_LINE_HEIGHT: gpui_kit::Pixels = gpui_kit::px(16.);
 
-pub(super) fn aluminum_list_stripe(name: ThemeName, display_row: usize) -> Option<Hsla> {
-    (name == ThemeName::BrushedAluminum && display_row % 2 == 1).then(|| rgb(0xf2f6fc).into())
+pub(super) fn library_row_background(
+    name: ThemeName,
+    row: usize,
+    background: Hsla,
+    foreground: Hsla,
+) -> Hsla {
+    if row.is_multiple_of(2) {
+        background
+    } else if name == ThemeName::BrushedAluminum {
+        rgb(0xf2f6fc).into()
+    } else {
+        background.blend(foreground.opacity(0.07))
+    }
 }
 
 fn luminance(color: Hsla) -> f32 {

@@ -20,12 +20,13 @@ pub struct Source {
     pub name: String,
     pub url: String,
     pub username: String,
-    #[serde(default)]
+    /// Folder identities saved by older versions, used to find their caches and settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libraries: Vec<MusicFolder>,
 }
 
 impl Source {
-    /// One saved account per server URL and username; music folders stay distinct.
+    /// One saved account per server URL and username.
     pub fn same_account(&self, other: &Self) -> bool {
         self.username == other.username
             && matches!(
@@ -35,13 +36,15 @@ impl Source {
             )
     }
 
-    /// A sole music folder and the server-wide view name the same library.
-    pub fn canonical_folder(&self, folder: Option<String>) -> Option<String> {
-        folder.or_else(|| match self.libraries.as_slice() {
-            [only] => Some(only.id.clone()),
-            _ => None,
-        })
+    pub fn library_key(&self) -> String {
+        format!("navidrome:{}:all", self.id)
     }
+    /// Preserve the serialized settings key used by existing installations.
+    pub(crate) fn analysis_key(&self, folder: Option<&str>) -> String {
+        serde_json::to_string(&("navidrome", &self.id, &self.url, &self.username, folder))
+            .expect("string tuple")
+    }
+
     pub fn validate(&self) -> Result<()> {
         let url = reqwest::Url::parse(&self.url).context("Invalid Navidrome URL")?;
         if !matches!(url.scheme(), "https" | "http")
@@ -94,7 +97,7 @@ impl Client {
             base: reqwest::Url::parse(&format!("{}/rest/", source.url.trim_end_matches('/')))?,
             username: source.username.clone(),
             password,
-            folder: source.canonical_folder(folder),
+            folder,
         })
     }
     pub fn http(&self) -> reqwest::Client {
@@ -198,7 +201,7 @@ impl Client {
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut response = request.send().await.map_err(|e| e.without_url())?;
             if !response.status().is_success() {
-                bail!("HTTP {}", response.status());
+                return Err(HttpFailure(response.status()).into());
             }
             if response.content_length().is_some_and(|n| n > limit as u64) {
                 bail!("Response exceeds size limit");
@@ -300,31 +303,26 @@ impl Client {
         )
     }
     pub async fn songs(&self, query: &str) -> Result<Vec<Song>> {
-        self.songs_with_first_page(query, |_| {}).await
+        self.song_pages(query, std::convert::identity).await
     }
-    pub async fn songs_with_first_page(
+    pub(crate) async fn song_pages<T>(
         &self,
         query: &str,
-        report: impl FnOnce(Vec<Song>) + Send,
-    ) -> Result<Vec<Song>> {
-        let mut report = Some(report);
+        project: impl FnMut(Vec<Song>) -> Vec<T> + Send,
+    ) -> Result<Vec<T>> {
         let mut params = self.scope();
         params.extend([
             ("query", query.into()),
             ("artistCount", "0".into()),
             ("albumCount", "0".into()),
         ]);
-        self.pages_report(
+        self.collect_pages(
             "search3",
             ("searchResult3", "song"),
             params,
             "songCount",
             "songOffset",
-            move |batch: &[Song]| {
-                if let Some(report) = report.take() {
-                    report(batch.to_vec());
-                }
-            },
+            project,
         )
         .await
     }
@@ -337,18 +335,25 @@ impl Client {
         count: &str,
         offset: &str,
     ) -> Result<Vec<T>> {
-        self.pages_report(method, (root, field), params, count, offset, |_| {})
-            .await
+        self.collect_pages(
+            method,
+            (root, field),
+            params,
+            count,
+            offset,
+            std::convert::identity,
+        )
+        .await
     }
-    async fn pages_report<T: DeserializeOwned>(
+    async fn collect_pages<T: DeserializeOwned, U>(
         &self,
         method: &str,
         response: (&str, &str),
         mut params: Vec<(&str, String)>,
         count: &str,
         offset: &str,
-        mut report: impl FnMut(&[T]) + Send,
-    ) -> Result<Vec<T>> {
+        mut project: impl FnMut(Vec<T>) -> Vec<U> + Send,
+    ) -> Result<Vec<U>> {
         let (root, field) = response;
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -372,7 +377,7 @@ impl Client {
         while let Some(batch) = pages.next().await {
             let batch = batch?;
             let count = batch.len();
-            let start = result.len();
+            let mut decoded = Vec::with_capacity(count);
             for item in batch {
                 let id = item["id"].as_str().context("Item has no string ID")?;
                 if !seen.insert(id.to_owned()) {
@@ -380,15 +385,27 @@ impl Client {
                         "Navidrome pagination repeated an item; retry after the library scan finishes"
                     );
                 }
-                result.push(serde_json::from_value(item).context("Invalid Navidrome item")?);
+                decoded.push(serde_json::from_value(item).context("Invalid Navidrome item")?);
             }
-            report(&result[start..]);
+            result.extend(project(decoded));
             if count < 500 {
                 return Ok(result);
             }
         }
         bail!("Navidrome catalog exceeds the supported request limit")
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP {0}")]
+struct HttpFailure(reqwest::StatusCode);
+
+#[cfg(any(feature = "mobile", feature = "desktop"))]
+pub(crate) fn temporary_read_failure(error: &anyhow::Error) -> bool {
+    interrupted_request(error)
+        || error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
+            failure.0.is_server_error() || matches!(failure.0.as_u16(), 408 | 429)
+        })
 }
 
 fn interrupted_request(error: &anyhow::Error) -> bool {

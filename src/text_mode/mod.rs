@@ -11,6 +11,7 @@ pub struct PresentedFrame {
     pub frame: vt::Frame,
     pub breadcrumbs: Vec<String>,
     pub editor: Option<crate::app::terminal_text::Document>,
+    pub artwork_focused: bool,
     pub mini_artwork: Vec<ratatui::layout::Rect>,
     pub sidebar_symbols: Vec<(ratatui::layout::Rect, &'static str)>,
     pub graphical_visualizer: Option<ratatui::layout::Rect>,

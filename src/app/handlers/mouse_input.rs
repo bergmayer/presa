@@ -60,6 +60,14 @@ fn handle_filtered_column_click(
 
 /// Handle mouse events.
 pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -> Vec<Action> {
+    if matches!(event.kind, MouseEventKind::Down(_)) {
+        state.tui_sidebar_header = None;
+        state.tui_rail_focus = None;
+        state.tui_overlay_close = None;
+        state.tui_cancel_download = None;
+        state.tui_library_button = None;
+        state.tui_player_link = None;
+    }
     if !state.palette.open
         && matches!(state.popups.modal(), crate::app::state::Modal::Closed)
         && !matches!(state.view, View::Settings | View::Similar | View::Related)
@@ -113,9 +121,6 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
                 _ => {}
             }
             return vec![];
-        }
-        if event.kind == MouseEventKind::Down(MouseButton::Left) {
-            state.tui_rail_focus = None;
         }
         if event.kind == MouseEventKind::Down(MouseButton::Left) {
             if state
@@ -205,7 +210,10 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
             .download_status
             .is_some_and(|rect| rect.contains(point))
         {
-            return vec![crate::app::downloads::Command::Open.into()];
+            return crate::app::tui_navigation::footer(
+                state,
+                crate::app::tui_navigation::DOWNLOAD_STATUS,
+            );
         }
     }
     if event.kind == MouseEventKind::Down(MouseButton::Left)
@@ -267,30 +275,7 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
             .popup_close
             .is_some_and(|rect| rect.contains(point))
         {
-            if state.view == View::Settings
-                && matches!(state.popups.modal(), crate::app::state::Modal::Closed)
-                && !state.palette.open
-                && state.popups.library_dialog().is_none()
-                && state.notifications.last_error.is_none()
-            {
-                return vec![
-                    NavigationAction::SetView(
-                        state
-                            .previous_view
-                            .filter(|view| *view != View::Settings)
-                            .unwrap_or(View::Browse),
-                    )
-                    .into(),
-                ];
-            }
-            return super::key_input::handle_key(
-                crossterm::event::KeyEvent::new(
-                    crossterm::event::KeyCode::Esc,
-                    crossterm::event::KeyModifiers::NONE,
-                ),
-                state,
-                &crate::config::Config::default(),
-            );
+            return super::key_input::close_overlay(state, &crate::config::Config::default());
         }
         if matches!(state.popups.modal(), crate::app::state::Modal::Closed) && !state.palette.open {
             if state
@@ -676,33 +661,7 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
                     let already_selected = clicked_yes == dialog.selected_yes;
                     if already_selected {
                         let dialog = state.popups.take_confirm_dialog().unwrap();
-                        if clicked_yes {
-                            use crate::app::state::ConfirmAction;
-                            return match dialog.on_confirm {
-                                    ConfirmAction::RefreshCache => {
-                                        helpers::refresh_current_view(state)
-                                    }
-                                    ConfirmAction::ClearSourceCache(choice) => vec![SettingsAction::ClearSourceCache(choice).into()],
-                                    ConfirmAction::ClearLibraryCache => {
-                                        vec![SettingsAction::ClearLibraryCache.into()]
-                                    }
-                                    ConfirmAction::ClearArtworkCache(choice) => {
-                                        vec![SettingsAction::ClearArtworkCache(choice).into()]
-                                    }
-
-                                    ConfirmAction::RemoveFolder(id) => vec![Action::Source(
-                                        crate::app::sources::SourceAction::Remove(id),
-                                    )],
-
-                                    ConfirmAction::NavidromeDeletePlaylist(id) => vec![crate::app::sources::navidrome::NavAction::Command(crate::app::sources::navidrome::commands::Command::DeletePlaylist(id)).into()],
-                    ConfirmAction::NavidromeReplacePlaylist(id) => vec![crate::app::sources::navidrome::NavAction::Command(crate::app::sources::navidrome::commands::Command::ReplacePlaylist(id)).into()],
-                    ConfirmAction::RemoveNavidrome(id) => vec![crate::app::sources::navidrome::NavAction::Remove(id).into()],
-
-                                    ConfirmAction::Quit => vec![SystemAction::Quit.into()],
-                                };
-                        }
-                        crate::app::sources::dialogs::restore_parent(state);
-                        return vec![];
+                        return crate::app::dialogs::confirm(state, dialog.on_confirm, clicked_yes);
                     } else {
                         state.popups.confirm_dialog_mut().unwrap().selected_yes = clicked_yes;
                         return vec![];
@@ -1027,17 +986,24 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
             if state.volume_drag {
                 return handle_volume_drag(click_col, state);
             }
-            if let Some(area) = state.seek_drag {
-                return seek_at(click_col, area, state.playback.duration_ms);
+            if let Some((area, media_id)) = state.seek_drag {
+                return if media_id == state.playback.preparation_id {
+                    seek_at(click_col, area, state.playback.duration_ms)
+                } else {
+                    vec![]
+                };
             }
         }
 
         // Mouse up - clear drag state
         MouseEventKind::Up(MouseButton::Left) => {
-            let seek = state
-                .seek_drag
-                .take()
-                .map(|area| seek_at(click_col, area, state.playback.duration_ms));
+            let seek = state.seek_drag.take().map(|(area, media_id)| {
+                if media_id == state.playback.preparation_id {
+                    seek_at(click_col, area, state.playback.duration_ms)
+                } else {
+                    vec![]
+                }
+            });
             state.volume_drag = false;
             state.scroll.scrollbar_drag = None;
             state.miller_h_drag_grab = None;
@@ -1444,7 +1410,7 @@ fn handle_transport_down(
     if regions.seekbar.contains(point)
         && crate::app::transport_controls::TransportControl::Seek.enabled(state)
     {
-        state.seek_drag = Some(regions.seekbar);
+        state.seek_drag = Some((regions.seekbar, state.playback.preparation_id));
         return seek_at(click_col, regions.seekbar, state.playback.duration_ms);
     }
     if let Some((rect, control)) = regions
@@ -1530,7 +1496,7 @@ fn visualizer_click(column: u16, row: u16, state: &mut AppState) -> Option<Vec<A
     if !state.visualizer_tab.allows_canvas_seek() || state.playback.duration_ms == 0 {
         return Some(vec![]);
     }
-    state.seek_drag = Some(canvas);
+    state.seek_drag = Some((canvas, state.playback.preparation_id));
     Some(seek_at(column, canvas, state.playback.duration_ms))
 }
 
@@ -1647,7 +1613,7 @@ fn miller_hit_test(
             .find(|(index, _)| *index == col_idx)
             .map(|(_, offset)| *offset)?;
 
-        if col.artwork_visible || crate::app::view_options::album_grid(state, col_idx) {
+        if col.artwork_visible || crate::app::view_options::library_grid(state, col_idx) {
             return state
                 .hit_regions
                 .miller_item_rows
@@ -1993,13 +1959,6 @@ fn handle_browse_click(
         }
         return vec![command.into()];
     }
-    if state
-        .hit_regions
-        .description_save
-        .is_some_and(|r| r.contains((click_col, click_row).into()))
-    {
-        return vec![crate::app::sources::audiomuse::Command::PromptSavePlaylist.into()];
-    }
     // Check category column click first. The leftmost column renders
     // every CategoryRow at its index — the click's y-offset maps
     // directly to a CategoryRow index. Divider rows ignore clicks.
@@ -2106,11 +2065,11 @@ fn handle_browse_click(
         if let Some(strip) = strip {
             for (cell, letter_idx) in &strip.letters {
                 if click_row == cell.y && click_col >= cell.x && click_col < cell.x + cell.width {
-                    let ch = crate::app::handlers::helpers::ALPHABET_STRIP_LETTERS
-                        .get(*letter_idx)
-                        .copied();
-                    if let Some(ch) = ch {
-                        let _ = crate::app::handlers::helpers::alphabet_jump(state, ch);
+                    let column = crate::app::alphabet::focused_column(state);
+                    if let Some(target) =
+                        crate::app::alphabet::sections(state, column).get(*letter_idx)
+                    {
+                        state.scroll.browse = Some((column, target.position));
                         state.alphabet_strip_focused = true;
                         state.alphabet_strip_index = *letter_idx;
                     }
@@ -2133,12 +2092,7 @@ fn handle_browse_click(
                 && click_col >= close.x
                 && click_col < close.x + close.width
             {
-                state.sonic_details = None;
-                state.track_pane_open = false;
-                state.track_pane_focused = false;
-                state.track_pane_index = 0;
-                crate::app::tui_navigation::focus_root_after_close(state);
-                return vec![];
+                return crate::app::tui_navigation::LibraryButton::CloseTrack.activate(state);
             }
             if (pane.play_button.contains((click_col, click_row).into())
                 || pane.next_button.contains((click_col, click_row).into())
@@ -2299,7 +2253,7 @@ fn handle_browse_click(
                     let anchor = col.selection_anchor.unwrap_or(col.selected_index);
                     let extend = modifiers.contains(KeyModifiers::SHIFT);
                     let group = col.playlist_editing
-                        && (col.grouped_by_album || !col.playlist_positions.is_empty());
+                        && (col.grouped_by_album() || !col.playlist_positions.is_empty());
                     if group {
                         if extend {
                             crate::app::sources::navidrome::playlist_edit::mark_group_rows(
@@ -2470,7 +2424,7 @@ fn handle_browse_click(
                 }
                 .is_some_and(|c| c.selected_index == item_idx);
 
-                let plan = crate::app::browse_drill::plan_drill(
+                return crate::app::browse_drill::plan_drill(
                     state,
                     crate::app::browse_drill::ClickContext {
                         column_index: col_idx,
@@ -2478,7 +2432,6 @@ fn handle_browse_click(
                         activate: was_selected || filter_on_click_col,
                     },
                 );
-                return plan.actions;
             }
         }
         _ => {}
@@ -2844,6 +2797,9 @@ fn handle_settings_click(click_row: u16, click_col: u16, state: &mut AppState) -
         .settings_back
         .is_some_and(|r| r.contains(point))
     {
+        if state.settings_state.close_activity() {
+            return vec![];
+        }
         if state.settings_state.focus == SettingsFocus::Sections {
             return vec![NavigationAction::SetView(View::Browse).into()];
         }
@@ -2852,12 +2808,19 @@ fn handle_settings_click(click_row: u16, click_col: u16, state: &mut AppState) -
     }
     if state
         .hit_regions
+        .settings_reset_view
+        .is_some_and(|rect| rect.contains(point))
+    {
+        return vec![SettingsAction::ResetViewPreferences.into()];
+    }
+    if state
+        .hit_regions
         .settings_apply
         .is_some_and(|r| r.contains(point))
     {
         let focused = state.settings_state.focus == SettingsFocus::Content;
         state.settings_state.focus = SettingsFocus::Content;
-        return if focused {
+        return if focused || state.settings_state.section == SettingsSection::About {
             vec![SettingsAction::SettingsSelect.into()]
         } else {
             vec![]
@@ -3307,7 +3270,7 @@ fn handle_browse_scroll(
             .and_then(|n| n.columns.get(region.col_idx))
         && (column.has_album_details()
             || column.artist_header.is_some()
-            || crate::app::view_options::album_grid(state, region.col_idx))
+            || crate::app::view_options::library_grid(state, region.col_idx))
     {
         let index = region.col_idx;
         let neighbors = region
@@ -3364,13 +3327,16 @@ fn handle_browse_scroll(
         } else {
             usize::from(region.inner.height) / usize::from(region.rows_per_item.max(1))
         };
-        let stride = if up && crate::app::view_options::album_grid(state, index) {
+        let stride = if up && crate::app::view_options::library_grid(state, index) {
             let previous = start
                 .checked_sub(1)
                 .and_then(|p| filtered.map_or(Some(p), |f| f.matched_indices.get(p).copied()))
                 .and_then(|i| column.items.get(i));
-            if matches!(previous, Some(BrowseItem::Album { .. })) {
-                crate::app::view_options::terminal_grid_columns(region.inner.width)
+            if previous.is_some_and(crate::app::view_options::grid_item) {
+                crate::app::view_options::terminal_album_grid_columns(
+                    region.inner.width,
+                    crate::app::view_options::artwork_size(state, index),
+                )
             } else {
                 1
             }
@@ -3597,12 +3563,19 @@ fn handle_artist_radio_picker_click(
         return vec![SearchAction::CloseArtistRadioPicker.into()];
     }
 
-    let picker = match state.popups.artist_radio_picker() {
+    if state
+        .hit_regions
+        .artist_radio_start
+        .is_some_and(|rect| rect.contains((click_col, click_row).into()))
+    {
+        return vec![SearchAction::ArtistRadioPickerLaunch.into()];
+    }
+    let picker = match state.popups.artist_radio_picker_mut() {
         Some(p) => p,
         None => return vec![],
     };
 
-    // Only handle clicks in SelectArtists step (results list)
+    picker.launch_focused = false;
 
     // Check if click is in the results area
     if click_row < regions.items_area.y || click_row >= regions.items_area.bottom() {

@@ -102,17 +102,24 @@ private struct KeyboardSwipeDismissal: UIViewRepresentable {
 }
 
 extension EnvironmentValues {
-  @Entry fileprivate var queueColumn: Binding<Bool>? = nil
+  @Entry var tabletGridSizingWidth: CGFloat? = nil
 }
 
 struct ContentView: View {
   @Environment(AppModel.self) var model
   @Environment(\.horizontalSizeClass) private var sizeClass
   @State private var transportLayout = PlayerLayout()
+  @State private var tabletPlayerFrame = CGRect.zero
   @State private var transportAnimating = false
   @GestureState private var transportLift: CGFloat = 0
   @SceneStorage("tablet.library.visible") private var libraryVisible = true
-  @SceneStorage("tablet.queue.visible") private var queueVisible = true
+  private var queueVisible: Bool { ["next", "history"].contains(model.snapshot?.dockedQueue ?? "") }
+  private var tabletQueueHistory: Binding<Bool> {
+    Binding(get: { model.snapshot?.dockedQueue == "history" }, set: { model.send("dock_queue", ["history": $0]) })
+  }
+  @State private var targetColumnWidth: CGFloat?
+  @State private var dockTransition = 0
+  @State private var browsingFromTabletPlayer = false
 
   var body: some View {
     GeometryReader { geometry in
@@ -120,20 +127,29 @@ struct ContentView: View {
         UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular
         && geometry.size.width >= 820
       workspace(wide: wide, width: geometry.size.width)
-        .environment(\.queueColumn, wide ? $queueVisible : nil)
-        .onChange(of: wide && model.tab == "queue", initial: true) { _, requested in
-          if requested {
-            queueVisible = true
-            model.selectTab("library")
+        .onChange(of: model.snapshot?.viewResetGeneration) { previous, next in
+          if previous != nil && previous != next {
+            libraryVisible = true
+            targetColumnWidth = nil
           }
         }
+        .onChange(of: wide) { _, wide in
+          if !wide { browsingFromTabletPlayer = false }
+        }
+
     }
   }
 
   private func workspace(wide: Bool, width: CGFloat) -> some View {
     VStack(spacing: 0) {
       let rim: CGFloat = model.theme.isBrushedAluminum ? (wide ? 4 : 2) : 0
-      workspacePanels(wide: wide, width: width - 2 * rim)
+      Group {
+        if wide {
+          tabletWorkspace(width: width - 2 * rim)
+        } else {
+          phoneWorkspace()
+        }
+      }
         .overlay {
           if model.theme.isBrushedAluminum {
             Rectangle().strokeBorder(model.theme.columnDivider, lineWidth: 1)
@@ -142,10 +158,12 @@ struct ContentView: View {
         }
         .padding(.horizontal, rim)
         .padding(.vertical, rim / 2)
-      if model.settings || model.sheet != nil {
-        Color.clear.frame(height: 54)
-      } else {
-        MainBottomBar()
+      if !wide {
+        if model.settings || model.sheet != nil {
+          Color.clear.frame(height: 54)
+        } else {
+          MainBottomBar()
+        }
       }
     }
     .background { Rectangle().fill(model.theme.baseFill).ignoresSafeArea() }
@@ -170,76 +188,144 @@ struct ContentView: View {
       "Textamp",
       isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
     ) {
+      if model.sessionFailed {
+        Button("Retry") { model.retrySession() }
+      }
       Button("OK", role: .cancel) { model.error = nil }
     } message: {
       Text(model.error ?? "")
     }
   }
 
-  private func workspacePanels(wide: Bool, width: CGFloat) -> some View {
-    let expanded = !wide && model.tab == "now_playing"
-    return HStack(spacing: 0) {
-      VStack(spacing: 0) {
-        let showingLibrary = wide ? model.tab != "now_playing" : model.libraryTab == "library"
-        ZStack {
-          Group {
-            if wide {
-              TabletLibrary(
-                rootWidth: min(242, max(215, width * 0.18)), sidebarVisible: $libraryVisible)
-            } else {
-              LibraryBrowser()
-            }
+  private func tabletWorkspace(width: CGFloat) -> some View {
+    let dockWidth = min(280, max(215, width * 0.21))
+    let playing = model.tab == "now_playing" || browsingFromTabletPlayer
+    let libraryDock = tabletDock($libraryVisible, dockWidth: dockWidth, width: width)
+    func queueDock(for history: Bool) -> Binding<Bool> {
+      tabletDock(Binding(get: { queueVisible }, set: { open in
+        model.send("dock_queue", open ? ["history": history] : [:])
+      }), dockWidth: dockWidth, width: width)
+    }
+    let historyTab = Binding(get: { tabletQueueHistory.wrappedValue }, set: { history in
+      if queueVisible { tabletQueueHistory.wrappedValue = history }
+      else { queueDock(for: history).wrappedValue = true }
+    })
+    return VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        LibraryHome(
+          sidebarVisible: libraryDock,
+          companionColumn: playing && libraryVisible ? model.path.last : nil,
+          onNavigate: {
+            if playing { browsingFromTabletPlayer = true }
           }
-          .opacity(showingLibrary ? 1 : 0)
-          .allowsHitTesting(showingLibrary)
-          .accessibilityHidden(!showingLibrary)
-          if !showingLibrary {
-            if wide {
-              NowPlayingNavigation(inWorkspace: true)
-            } else {
-              NavigationStack { QueueScreen() }
-            }
-          }
-        }
-        if wide && model.tab != "now_playing" { ActivityStatus() }
-        if !wide || model.tab != "now_playing" {
-          MiniPlayer()
-            .opacity(!wide && transportAnimating ? 0 : 1)
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-              DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                .updating($transportLift) { value, lift, _ in
-                  let up = -value.translation.height
-                  if !wide && (lift > 0 || up > abs(value.translation.width)) {
-                    lift = max(0, up)
-                  }
-                }
-                .onEnded { value in
-                  let up = -value.translation.height
-                  if up > 30 && up > abs(value.translation.width) {
-                    model.selectTab("now_playing")
-                  }
-                })
-        }
-        if !wide && !expanded { ActivityStatus() }
-      }
-      if wide && queueVisible {
+        )
+        .frame(width: libraryVisible ? dockWidth : tabletRailWidth)
+        .clipped()
         TabletColumnDivider()
-        NavigationStack { QueueScreen(docked: true) }
-          .frame(width: min(320, max(306, width * 0.23)))
+        ZStack {
+          TabletLibraryColumns(targetWidth: targetColumnWidth)
+            .allowsHitTesting(!playing)
+            .accessibilityHidden(playing)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tabletPlayerFrame = $0 }
+        TabletColumnDivider()
+        QueueScreen(dockVisible: queueDock(for: false), dockHistory: historyTab)
+          .frame(width: queueVisible ? dockWidth : tabletRailWidth)
+          .clipped()
       }
+      .frame(maxHeight: .infinity)
+      Divider()
+      transportBar.allowsHitTesting(!playing).accessibilityHidden(playing)
+      ActivityStatus()
+    }
+    .environment(transportLayout)
+    .overlay {
+      transportOverlay(expanded: playing, tablet: true) {
+        browsingFromTabletPlayer = false
+        model.selectTab("library")
+      }
+    }
+    .onChange(of: model.tab, initial: true) { previous, requested in
+      if requested == "queue" {
+        historyTab.wrappedValue = false
+        if previous == "now_playing" { browsingFromTabletPlayer = true }
+        model.selectTab("library")
+      }
+    }
+  }
+
+  private func tabletDock(_ visible: Binding<Bool>, dockWidth: CGFloat, width: CGFloat) -> Binding<Bool> {
+    Binding(get: { visible.wrappedValue }, set: { shown in
+      guard shown != visible.wrappedValue else { return }
+      dockTransition += 1
+      let transition = dockTransition
+      if UIAccessibility.isReduceMotionEnabled {
+        targetColumnWidth = nil
+        visible.wrappedValue = shown
+        return
+      }
+      let currentWidth = width - (libraryVisible ? dockWidth : tabletRailWidth)
+        - (queueVisible ? dockWidth : tabletRailWidth) - 2
+      withAnimation(.smooth(duration: 0.36), completionCriteria: .logicallyComplete) {
+        targetColumnWidth = max(1, currentWidth + (shown ? tabletRailWidth - dockWidth : dockWidth - tabletRailWidth))
+        visible.wrappedValue = shown
+      } completion: {
+        if dockTransition == transition { targetColumnWidth = nil }
+      }
+    })
+  }
+
+  private func phoneWorkspace() -> some View {
+    let expanded = model.tab == "now_playing"
+    return VStack(spacing: 0) {
+      ZStack {
+        LibraryBrowser()
+          .opacity(model.libraryTab == "library" ? 1 : 0)
+          .allowsHitTesting(model.libraryTab == "library")
+          .accessibilityHidden(model.libraryTab != "library")
+        if model.libraryTab != "library" {
+          NavigationStack { QueueScreen() }
+        }
+      }
+      transportBar
+      ActivityStatus()
     }
     .allowsHitTesting(!expanded)
     .accessibilityHidden(expanded)
+    .background(model.theme.baseFill)
     .environment(transportLayout)
-    .overlay {
-      GeometryReader { geometry in
-        if !wide, transportLayout.frames[.surface] != nil {
-          let origin = geometry.frame(in: .global).origin
-          TransportPresentation(expanded: expanded, lift: transportLift, presenting: $transportAnimating,
-            transport: transportLayout.frames.mapValues { $0.offsetBy(dx: -origin.x, dy: -origin.y) },
-            size: geometry.size, origin: origin)
-        }
+    .overlay { transportOverlay(expanded: expanded, tablet: false, dismiss: model.dismissNowPlaying) }
+    .clipped()
+  }
+
+  private var transportBar: some View {
+    MiniPlayer()
+      .opacity(transportAnimating ? 0 : 1)
+      .contentShape(Rectangle())
+      .simultaneousGesture(
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+          .updating($transportLift) { value, lift, _ in
+            let up = -value.translation.height
+            if lift > 0 || up > abs(value.translation.width) { lift = max(0, up) }
+          }
+          .onEnded { value in
+            let up = -value.translation.height
+            if up > 30 && up > abs(value.translation.width) { model.selectTab("now_playing") }
+          })
+  }
+
+  private func transportOverlay(expanded: Bool, tablet: Bool, dismiss: @escaping () -> Void) -> some View {
+    GeometryReader { geometry in
+      let origin = geometry.frame(in: .global).origin
+      let destination = tablet ? tabletPlayerFrame.offsetBy(dx: -origin.x, dy: -origin.y)
+        : CGRect(origin: .zero, size: geometry.size)
+      if !destination.isEmpty {
+        TransportPresentation(expanded: expanded, lift: transportLift,
+          presenting: $transportAnimating,
+          transport: transportLayout.frames.mapValues { $0.offsetBy(dx: -origin.x, dy: -origin.y) },
+          size: geometry.size, origin: origin, destination: destination, inWorkspace: tablet, dismiss: dismiss)
       }
     }
   }
@@ -260,6 +346,7 @@ private struct LibraryBrowser: View {
 }
 
 private let tabletColumnHeaderHeight: CGFloat = 44
+let tabletRailWidth: CGFloat = 52
 
 private struct TabletColumnDivider: View {
   @Environment(\.textampTheme) private var theme
@@ -269,63 +356,50 @@ private struct TabletColumnDivider: View {
   }
 }
 
-private struct TabletLibrary: View {
+private struct TabletLibraryColumns: View {
   @Environment(AppModel.self) private var model
-  let rootWidth: CGFloat
-  @Binding var sidebarVisible: Bool
+  let targetWidth: CGFloat?
   @State private var visibleColumn: String?
 
   var body: some View {
-    NavigationSplitView(
-      columnVisibility: Binding(
-        get: { sidebarVisible ? .all : .detailOnly },
-        set: { sidebarVisible = $0 != .detailOnly }
-      )
-    ) {
-      LibraryHome(sidebar: true)
-        .overlay(alignment: .trailing) {
-          TabletColumnDivider().ignoresSafeArea(.container, edges: .top)
-        }
-        .navigationSplitViewColumnWidth(min: 208, ideal: rootWidth, max: 300)
-    } detail: {
-      GeometryReader { geometry in
-        let path = model.path
-        if path.isEmpty {
-          ContentUnavailableView("Choose a Library Category", systemImage: "square.stack")
-        } else {
-          let slots = min(path.count, max(1, Int(geometry.size.width / 300)))
-          let width = geometry.size.width / CGFloat(slots)
-          ScrollViewReader { reader in
-            ScrollView(.horizontal) {
-              HStack(spacing: 0) {
-                ForEach(path, id: \.self) { owner in
-                  LibraryDestination(owner: owner, showsSelection: owner != path.last, inWorkspace: true)
-                    .frame(width: width, height: geometry.size.height)
-                    .overlay(alignment: .trailing) {
-                      if owner != path.last { TabletColumnDivider() }
-                    }
-                    .id(owner)
-                }
-              }.scrollTargetLayout()
-            }
-            .defaultScrollAnchor(.trailing)
-            .scrollPosition(id: $visibleColumn, anchor: .trailing)
-            .onChange(of: path, initial: true) { _, newPath in visibleColumn = newPath.last }
-            .task(id: geometry.size.width) {
-              await Task.yield()
-              guard !Task.isCancelled, let last = path.last else { return }
-              reader.scrollTo(last, anchor: .trailing)
+    GeometryReader { geometry in
+      let path = model.path
+      if path.isEmpty {
+        ContentUnavailableView("Choose a Library Category", systemImage: "square.stack")
+      } else {
+        let layoutWidth = targetWidth ?? geometry.size.width
+        let slots = min(path.count, max(1, Int(layoutWidth / 300)))
+        let width = geometry.size.width / CGFloat(slots)
+        ScrollViewReader { reader in
+          ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+              ForEach(path, id: \.self) { owner in
+                LibraryDestination(owner: owner, showsSelection: owner != path.last, inWorkspace: true)
+                  .environment(\.tabletGridSizingWidth, targetWidth.map { $0 / CGFloat(slots) })
+                  .frame(width: width, height: geometry.size.height)
+                  .overlay(alignment: .trailing) {
+                    if owner != path.last { TabletColumnDivider() }
+                  }
+                  .id(owner)
+              }
+            }.scrollTargetLayout()
+          }
+          .defaultScrollAnchor(.trailing)
+          .scrollPosition(id: $visibleColumn, anchor: .trailing)
+          .onChange(of: path, initial: true) { _, newPath in visibleColumn = newPath.last }
+          .onChange(of: slots) { _, _ in
+            if let active = path.last { reader.scrollTo(active, anchor: .trailing) }
+          }
+          .onChange(of: targetWidth) { previous, target in
+            if previous != nil, target == nil, let active = path.last {
+              reader.scrollTo(active, anchor: .trailing)
             }
           }
         }
       }
-      .background(model.theme.baseFill)
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar(sidebarVisible ? .hidden : .visible, for: .navigationBar)
     }
-    .navigationSplitViewStyle(.balanced)
+    .background(model.theme.baseFill)
   }
-
 }
 
 private struct LibraryControlIcon: View {
@@ -413,10 +487,9 @@ private struct LibraryDestination: View {
 
 struct MainBottomBar: View {
   @Environment(AppModel.self) var model
-  @Environment(\.queueColumn) private var queueColumn
   var body: some View {
     HStack(spacing: 0) {
-      if queueColumn == nil { destination("Library", symbol: "square.stack", tab: "library") }
+      destination("Library", symbol: "square.stack", tab: "library")
       Button {
         model.search()
       } label: {
@@ -441,24 +514,12 @@ struct MainBottomBar: View {
 
   }
   private func destination(_ label: String, symbol: String, tab: String) -> some View {
-    let dock = tab == "queue" ? queueColumn : nil
-    let selected = dock?.wrappedValue ?? (model.libraryTab == tab)
+    let selected = model.libraryTab == tab
     return Button {
-      if let dock {
-        if model.settings || model.sheet != nil {
-          model.closeSheet()
-          dock.wrappedValue = true
-        } else {
-          dock.wrappedValue.toggle()
-        }
-      } else {
-        let reselectingLibrary = tab == "library" && model.tab == "library"
-          && model.sheet == nil && !model.settings
-        model.selectTab(tab)
-        if reselectingLibrary {
-          model.setPath([])
-        }
-      }
+      let reselectingLibrary = tab == "library" && model.tab == "library"
+        && model.sheet == nil && !model.settings
+      model.selectTab(tab)
+      if reselectingLibrary { model.setPath([]) }
     } label: {
       Image(systemName: symbol).frame(width: 56, height: 44)
         .foregroundStyle(selected ? model.theme.tint : model.theme.muted)
@@ -499,84 +560,139 @@ private func categorySymbol(_ title: String, section: String? = nil) -> String {
   default: return "tag"
   }
 }
+struct TabletRailButton: View {
+  let label: String
+  let symbol: String
+  var selected = false
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.title3)
+        .frame(width: 44, height: 44)
+        .foregroundStyle(selected ? theme.onTint : theme.text)
+        .background(selected ? theme.tint : .clear, in: RoundedRectangle(cornerRadius: 9))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(label)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+
+  @Environment(\.textampTheme) private var theme
+}
+
+struct LibraryRadioButton: View {
+  @Environment(AppModel.self) private var model
+  @AppStorage("libraryRadioStation") private var preferredStation = "randomAlbum"
+  var compact = false
+
+  var body: some View {
+    let stations = model.snapshot?.libraryStations ?? []
+    if let station = stations.first(where: { $0.value == preferredStation })
+      ?? stations.first(where: { $0.value == "randomAlbum" }) ?? stations.first {
+      Menu {
+        Picker("Radio Station", selection: Binding(
+          get: { station.value ?? "" }, set: { preferredStation = $0 }
+        )) {
+          ForEach(stations) { option in
+            Text(option.label).tag(option.value ?? "")
+          }
+        }
+      } label: {
+        LibraryControlIcon(symbol: "dot.radiowaves.left.and.right", compact: compact)
+      } primaryAction: {
+        model.invoke(station.token)
+      }
+      .menuIndicator(.hidden)
+      .accessibilityLabel("Radio")
+      .accessibilityValue(station.label)
+      .accessibilityHint("Touch and hold to choose a station")
+      .accessibilityIdentifier("library-radio")
+    }
+  }
+}
+
 struct LibraryHome: View {
   @Environment(AppModel.self) var model
-  var sidebar = false
-  @AppStorage("libraryRadioStation") private var preferredStation = "randomAlbum"
+  var sidebarVisible: Binding<Bool>? = nil
+  var companionColumn: String? = nil
+  var onNavigate: () -> Void = {}
+  private var sidebar: Bool { sidebarVisible != nil }
+  private var collapsed: Bool { sidebarVisible?.wrappedValue == false }
   @State private var expandedGroups = Set<String>()
-  private var stations: [CommandButton] { model.snapshot?.libraryStations ?? [] }
-  private var station: CommandButton? {
-    stations.first { $0.value == preferredStation } ?? stations.first { $0.value == "randomAlbum" } ?? stations.first
-  }
   var body: some View {
     VStack(spacing: 0) {
-      LibraryHeaderRow {
-        Group {
-          if sidebar {
-            Text("Library").font(.headline).lineLimit(1)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .accessibilityAddTraits(.isHeader)
-          } else {
-            ColumnHeading(title: "Library", namedDestination: false)
+      if let sidebarVisible {
+        HStack(spacing: 6) {
+          TabletRailButton(
+            label: collapsed ? "Expand Library Sidebar" : "Collapse Library Sidebar",
+            symbol: "sidebar.left", selected: !collapsed
+          ) { sidebarVisible.wrappedValue.toggle() }
+            .accessibilityIdentifier("tablet-library-toggle")
+          if !collapsed {
+            Text("Library").font(.headline).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            TabletRailButton(label: "Go Back", symbol: "chevron.left") {
+              onNavigate()
+              model.setPath(Array(model.path.dropLast()))
+            }.disabled(model.path.isEmpty)
           }
-        }.accessibilityIdentifier("library-heading")
-        if let station {
-          Menu {
-            Picker("Radio Station", selection: Binding(get: { station.value ?? "" }, set: { preferredStation = $0 })) {
-              ForEach(stations) { option in
-                Text(option.label).tag(option.value ?? "")
-              }
-            }
-          } label: {
-            LibraryControlIcon(symbol: "dot.radiowaves.left.and.right", compact: sidebar)
-          } primaryAction: {
-            model.invoke(station.token)
-          }
-          .menuIndicator(.hidden)
-          .accessibilityLabel("Radio")
-          .accessibilityValue(station.label)
-          .accessibilityHint("Touch and hold to choose a station")
-          .accessibilityIdentifier("library-radio")
         }
-        Button { model.open("library_picker") } label: {
-          LibraryControlIcon(symbol: "books.vertical", compact: sidebar)
-        }.accessibilityLabel("Switch Library")
-        Button { model.open("settings") } label: {
-          LibraryControlIcon(symbol: "gearshape", compact: sidebar)
-        }.accessibilityLabel("Settings")
+        .padding(.horizontal, 4)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
+      } else {
+        LibraryHeaderRow {
+          ColumnHeading(title: "Library", namedDestination: false)
+            .accessibilityIdentifier("library-heading")
+          LibraryRadioButton()
+          Button { model.open("library_picker") } label: {
+            LibraryControlIcon(symbol: "books.vertical")
+          }.accessibilityLabel("Switch Library")
+          Button { model.open("settings") } label: {
+            LibraryControlIcon(symbol: "gearshape")
+          }.accessibilityLabel("Settings")
+        }.font(.title2)
       }
-      .font(.title2)
-      if sidebar { Divider() }
-      ScrollViewReader { reader in
-        Group {
-          if sidebar {
-            destinations.listStyle(.sidebar).contentMargins(.horizontal, 6, for: .scrollContent)
-          } else {
-            destinations.listStyle(.plain)
-          }
-        }
-        .onChange(of: expandedGroups) { previous, current in
-          if let title = current.subtracting(previous).first,
-            let first = groups.first(where: { $0.title == title })?.destinations.first
-          {
-            reader.scrollTo(first.id)
-          }
-        }
+      if let companionColumn {
+        LibraryDestination(owner: companionColumn, inWorkspace: true)
+          .simultaneousGesture(TapGesture().onEnded { onNavigate() })
+      } else {
+        sidebarDestinations
       }
     }
     .font(.body).foregroundStyle(model.theme.text)
     .environment(\.defaultMinListRowHeight, 44)
-    .scrollIndicators(.visible).scrollContentBackground(.hidden).background(model.theme.isBrushedAluminum ? model.theme.baseFill : AnyShapeStyle(libraryBackground))
+    .scrollIndicators(.visible).scrollContentBackground(.hidden)
+    .background(model.theme.isBrushedAluminum ? model.theme.baseFill : AnyShapeStyle(libraryBackground))
     .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+  }
+
+  private var sidebarDestinations: some View {
+    ScrollViewReader { reader in
+      destinations.listStyle(.plain).listRowSpacing(0)
+        .contentMargins(.horizontal, sidebar && !collapsed ? 6 : 0, for: .scrollContent)
+      .onChange(of: expandedGroups) { previous, current in
+        if let title = current.subtracting(previous).first,
+          let first = groups.first(where: { $0.title == title })?.destinations.first
+        {
+          reader.scrollTo(first.id)
+        }
+      }
+    }
   }
   private var destinations: some View {
     List {
-      if model.snapshot == nil || model.snapshot?.libraryLoading == true {
-        ProgressView("Opening Library…")
-          .frame(maxWidth: .infinity, minHeight: 120)
-          .listRowBackground(Color.clear)
-          .accessibilityIdentifier("library-loading")
-      } else if model.snapshot?.libraries.isEmpty == true {
+      if model.snapshot == nil {
+        ForEach(["Artists", "Albums", "Playlists", "Downloads", "Tracks", "Folders", "Genres", "Decades", "Radio"], id: \.self) { title in
+          categoryLabel(title, selected: false)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .listRowBackground(rowBackground(selected: false))
+            .listRowInsets(destinationInsets).listRowSeparator(collapsed ? .hidden : .automatic)
+        }
+      }
+      if !collapsed && model.snapshot?.libraryLoading == false && model.snapshot?.libraries.isEmpty == true {
         ContentUnavailableView {
           Label("Your Music Library", systemImage: "music.note.house")
             .foregroundStyle(model.theme.text)
@@ -591,7 +707,7 @@ struct LibraryHome: View {
         }
         .listRowBackground(model.theme.isBrushedAluminum ? Color.clear : libraryBackground)
       }
-      ForEach(model.snapshot?.libraryLoading == false ? groups : []) { group in
+      ForEach(groups) { group in
         if let title = group.title,
           let command = model.snapshot?.sidebarGroups.first(where: { $0.label == title }) {
           let active =
@@ -601,13 +717,14 @@ struct LibraryHome: View {
               || group.destinations.contains { $0.active == true })
           HStack(spacing: 0) {
             Button {
-              model.invoke(command.token)
+              openDestination(command.token)
             } label: {
               categoryLabel(title, selected: active).frame(maxWidth: .infinity, alignment: .leading)
                 .frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+              .accessibilityLabel(title)
               .accessibilityIdentifier("sidebar-open-\(title)")
-            if command.canExpand == true {
+            if !collapsed && command.canExpand == true {
               Button {
                 withAnimation(
                   UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.2)
@@ -633,8 +750,8 @@ struct LibraryHome: View {
             }
           }
           .listRowBackground(rowBackground(selected: active))
-          .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-          if expandedGroups.contains(title),
+          .listRowInsets(destinationInsets).listRowSeparator(collapsed ? .hidden : .automatic)
+          if !collapsed, expandedGroups.contains(title),
             command.canExpand == true
           {
             ForEach(group.destinations) { destination($0).padding(.leading, 20).id($0.id) }
@@ -648,12 +765,13 @@ struct LibraryHome: View {
   private func destination(_ item: CommandButton) -> some View {
     let active = sidebar && !model.path.isEmpty && item.active == true
     return Button {
-      model.invoke(item.token)
+      openDestination(item.token)
     } label: {
       categoryLabel(item.label, section: item.section, selected: active)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
     }.buttonStyle(.plain).listRowBackground(rowBackground(selected: active))
+      .accessibilityLabel(item.label)
       .accessibilityAddTraits(active ? .isSelected : [])
       .contextMenu {
         ForEach(item.context ?? []) { command in
@@ -661,14 +779,21 @@ struct LibraryHome: View {
             .disabled(command.disabled != nil)
         }
       }
-      .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+      .listRowInsets(destinationInsets).listRowSeparator(collapsed ? .hidden : .automatic)
+  }
+  private func openDestination(_ token: UInt64) {
+    onNavigate()
+    model.invoke(token)
+  }
+  private var destinationInsets: EdgeInsets {
+    collapsed ? EdgeInsets() : EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16)
   }
   @ViewBuilder private func rowBackground(selected: Bool) -> some View {
     if sidebar {
       RoundedRectangle(cornerRadius: 10)
         .fill(selected ? model.theme.tint : Color.clear)
     } else {
-      model.theme.card
+      model.theme.libraryRowBackground(0)
     }
   }
   private var libraryBackground: Color {
@@ -677,8 +802,8 @@ struct LibraryHome: View {
   private func categoryLabel(_ title: String, section: String? = nil, selected: Bool) -> some View {
     HStack(spacing: 12) {
       Image(systemName: categorySymbol(title, section: section)).font(.system(size: 20))
-        .frame(width: 26).accessibilityHidden(true)
-      Text(title).fontWeight(selected ? .semibold : .regular)
+        .frame(width: collapsed ? tabletRailWidth : 26).accessibilityHidden(true)
+      if !collapsed { Text(title).fontWeight(selected ? .semibold : .regular) }
     }.foregroundStyle(selected ? model.theme.onTint : model.theme.text)
   }
   private var groups: [RootGroup] {
@@ -798,6 +923,7 @@ struct ColumnScreen: View {
   @State private var readingAlbumNotes = false
   @State private var descriptionQuery = ""
   @FocusState private var filterFocus: Bool
+  @Environment(\.tabletGridSizingWidth) private var gridSizingWidth
   var column: Column? { model.snapshot?.columns.first { $0.id == owner } }
   var body: some View {
     Group {
@@ -827,7 +953,7 @@ struct ColumnScreen: View {
           }
           GeometryReader { pane in
             ColumnList(
-              column: column, paneWidth: pane.size.width, showsSelection: showsSelection,
+              column: column, paneWidth: gridSizingWidth ?? pane.size.width, showsSelection: showsSelection,
               keyboardTarget: model.path.last == owner && !filterFocus && model.sheet == nil,
               selecting: selectionOwner == owner,
               beginSelecting: { selectionOwner = owner },
@@ -871,10 +997,21 @@ struct ColumnScreen: View {
           LibraryControlIcon(symbol: action.symbol ?? "plus", title: action.label)
         }.accessibilityLabel(action.label)
       }
-      if let download = detail.actions.first(where: { $0.symbol == "arrow.down.circle" }) {
+      if let favorite = column.albumFavorite {
+        Button { model.invoke(favorite.token) } label: {
+          LibraryControlIcon(symbol: favorite.symbol ?? "heart", title: favorite.label)
+        }.accessibilityLabel(favorite.label).disabled(favorite.disabled != nil)
+      }
+      if let remove = column.removeAlbumDownload {
+        Menu {
+          Button(remove.label, role: .destructive) { model.invoke(remove.token) }
+        } label: {
+          LibraryControlIcon(symbol: "checkmark.circle", title: "Album Downloaded")
+        }.accessibilityLabel("Album Downloaded")
+      } else if let download = detail.actions.first(where: { $0.symbol == "arrow.down.circle" }) {
         Button { model.invoke(download.token) } label: {
           LibraryControlIcon(symbol: "arrow.down.circle", title: download.label)
-        }.accessibilityLabel(download.label)
+        }.accessibilityLabel(download.label).disabled(download.disabled != nil)
       }
     }
     if let mix = column.artistHeader?.mix {
@@ -968,19 +1105,19 @@ struct ColumnScreen: View {
     if column.sidebar != true && !column.options.isEmpty {
       Menu {
         ForEach(column.options.menuSections.indices, id: \.self) { index in
-          Section {
+          Section(column.options.menuSections[index].first?.menuGroup ?? "") {
             ForEach(column.options.menuSections[index]) { item in
               Button {
                 model.invoke(item.token)
               } label: {
-                Label(item.label, systemImage: item.checked == true ? "checkmark" : "circle")
-              }
+                if let checked = item.checked { Label(item.label, systemImage: checked ? "checkmark" : "circle") } else { Text(item.label) }
+              }.disabled(item.disabled != nil)
             }
           }
         }
       } label: {
         LibraryControlIcon(symbol: "slider.horizontal.3", title: "View Options")
-      }.accessibilityLabel("View Options")
+      }.menuOrder(.fixed).accessibilityLabel("View Options")
     }
   }
 
@@ -1079,7 +1216,7 @@ struct RadioScreen: View {
           Text(description).font(.subheadline).foregroundStyle(model.theme.muted)
             .listRowBackground(model.theme.card)
         }
-        ForEach(column.rows) { row in
+        ForEach(Array(column.rows.enumerated()), id: \.element.id) { index, row in
           HStack(spacing: 0) {
             Button {
               if let token = row.activation { model.invoke(token) }
@@ -1098,7 +1235,7 @@ struct RadioScreen: View {
                 .accessibilityLabel("About \(row.title)")
             }
           }.listRowBackground(
-            showsSelection && row.selected ? model.theme.tint.opacity(0.18) : model.theme.card)
+            showsSelection && row.selected ? model.theme.tint.opacity(0.18) : model.theme.libraryRowBackground(index))
         }
 
       }
@@ -1111,12 +1248,14 @@ struct MusicRowView: View {
   var selected = false
   private var text: Color { selected ? model.theme.onTint : model.theme.text }
   private var secondary: Color { selected ? model.theme.onTint : model.theme.muted }
+  var showsArtwork = true
+  var thumbnailSize: CGFloat = 52
   var body: some View {
     HStack(spacing: 12) {
-      if let art = row.artwork {
-        Artwork(id: art).frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 6))
+      if showsArtwork, let art = row.artwork {
+        Artwork(id: art).frame(width: thumbnailSize, height: thumbnailSize).clipShape(RoundedRectangle(cornerRadius: 6))
           .opacity(row.pending == nil ? 1 : 0.45)
-      } else {
+      } else if showsArtwork {
         Image(
           systemName: row.kind == "category"
             ? categorySymbol(row.title)
@@ -1294,12 +1433,17 @@ struct ColumnRecommendations: View {
 struct RelatedMusicSection: View {
   @Environment(AppModel.self) private var model
   let detail: Details
+  var showsHeading = true
   var body: some View {
     if !detail.related.isEmpty || !detail.similar.isEmpty || !detail.message.isEmpty {
       VStack(alignment: .leading, spacing: 10) {
-        Text(detail.relatedTitle).font(.title3.bold()).accessibilityAddTraits(.isHeader)
-        ForEach(detail.related + detail.similar) { item in
-          Button(item.label) { model.invoke(item.token) }.padding(.vertical, 6)
+        if showsHeading { Text(detail.relatedTitle).font(.title3.bold()).accessibilityAddTraits(.isHeader) }
+        VStack(spacing: 0) {
+          ForEach(Array((detail.related + detail.similar).enumerated()), id: \.element.id) { index, item in
+            Button { model.invoke(item.token) } label: {
+              Text(item.label).padding(6).frame(maxWidth: .infinity, alignment: .leading)
+            }.background(model.theme.libraryRowBackground(index))
+          }
         }
         if !detail.message.isEmpty { Text(detail.message).font(.footnote).foregroundStyle(model.theme.muted) }
       }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1454,7 +1598,7 @@ struct MetadataRows: View {
         if row.count == 2 {
           GridRow {
             Text(row[0]).foregroundStyle(model.theme.muted)
-            if let link = links.first(where: { $0.label == row[1] }) {
+            if let link = links.first(where: { $0.label == row[1] && (($0.section == "Genres") == (row[0] == "Genres")) }) {
               Button(link.label) { model.invoke(link.token) }
             } else {
               Text(row[1]).textSelection(.enabled)

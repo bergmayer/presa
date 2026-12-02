@@ -43,12 +43,6 @@ unsigned int textamp_system_theme_colors(float *rgba) {
     }
 }
 
-static __weak NSWindow *textampLibraryWindow;
-static NSHashTable<NSWindow *> *textampSuspendedWindows;
-void textamp_register_library_view(void *view) {
-    if (![NSThread isMainThread] || !view) return;
-    textampLibraryWindow = [(__bridge NSView *)view window];
-}
 unsigned int textamp_platform_modal_active(void) {
     if (![NSThread isMainThread]) return 1;
     if (NSApp.modalWindow) return 1;
@@ -60,20 +54,4 @@ unsigned int textamp_platform_modal_active(void) {
             [(id<NSTextInputClient>)responder hasMarkedText]) return 1;
     }
     return 0;
-}
-void textamp_suspend_auxiliary_windows(unsigned int suspend) {
-    if (![NSThread isMainThread]) return;
-    if (suspend) {
-        if (!textampSuspendedWindows) textampSuspendedWindows = [NSHashTable weakObjectsHashTable];
-        for (NSWindow *window in NSApp.windows) {
-            if (window != textampLibraryWindow && window.isVisible && !window.isMiniaturized) {
-                [textampSuspendedWindows addObject:window];
-                [window orderOut:nil];
-            }
-        }
-        [textampLibraryWindow makeKeyAndOrderFront:nil];
-    } else {
-        for (NSWindow *window in textampSuspendedWindows) [window orderFront:nil];
-        [textampSuspendedWindows removeAllObjects];
-    }
 }

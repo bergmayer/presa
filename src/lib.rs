@@ -13,10 +13,12 @@ pub mod library;
 pub mod media;
 pub mod miller;
 pub mod services;
+#[cfg(feature = "terminal-ui")]
 pub mod ui;
 pub mod util;
 
 pub mod navidrome;
+#[cfg(feature = "terminal-ui")]
 pub mod tui;
 
 #[cfg(feature = "desktop")]
@@ -25,6 +27,7 @@ pub mod desktop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod text_mode;
 
+#[cfg(feature = "terminal-ui")]
 pub mod terminal;
 
 #[cfg(feature = "mobile")]

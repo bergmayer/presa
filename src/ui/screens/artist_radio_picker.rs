@@ -55,11 +55,12 @@ fn render_in(frame: &mut Frame, state: &AppState, area: Rect, inline: bool) {
         });
     }
 
-    render_select_step(frame, picker, popup_area);
+    render_select_step(frame, state, picker, popup_area);
 }
 
 fn render_select_step(
     frame: &mut Frame,
+    state: &AppState,
     picker: &crate::app::state::ArtistRadioPickerState,
     area: Rect,
 ) {
@@ -96,21 +97,27 @@ fn render_select_step(
     } else {
         selected_names.join(", ")
     };
-    let hint = "Enter: toggle artist   Tab: Start Radio   Esc: Cancel";
-    let selected_display = Paragraph::new(vec![
-        Line::from(Span::styled(
-            selected_text,
-            Style::default().fg(t.colors.fg_accent),
-        )),
-        Line::from(Span::styled(
-            hint,
-            Style::default().fg(t.colors.fg_muted).italic(),
-        )),
-    ]);
-    frame.render_widget(selected_display, chunks[0]);
+    frame.render_widget(
+        Paragraph::new(selected_text).style(Style::default().fg(t.colors.fg_accent)),
+        chunks[0],
+    );
+    if chunks[0].height >= 2 {
+        let area = Rect::new(chunks[0].x, chunks[0].y + 1, chunks[0].width.min(15), 1);
+        let style = if picker.selected_artists.is_empty() {
+            Style::default().fg(t.colors.fg_muted).dim()
+        } else if picker.launch_focused {
+            t.colors.focused_row()
+        } else {
+            Style::default().fg(t.colors.fg_accent)
+        };
+        frame.render_widget(Paragraph::new("[ Start Radio ]").style(style), area);
+        if !picker.selected_artists.is_empty() {
+            state.hit_regions.borrow_mut().artist_radio_start = Some(area);
+        }
+    }
 
     // Search input
-    let is_focused = picker.focus == SearchFocus::Input;
+    let is_focused = !picker.launch_focused && picker.focus == SearchFocus::Input;
     let input_block = Block::default()
         .title(" filter ")
         .borders(Borders::ALL)
@@ -155,7 +162,7 @@ fn render_artist_list(
         return;
     }
 
-    let is_focused = picker.focus == SearchFocus::Results;
+    let is_focused = !picker.launch_focused && picker.focus == SearchFocus::Results;
     let selected_idx = picker.item_index;
     let visible_height = area.height as usize;
     let total = picker.filtered_artists.len();
@@ -193,7 +200,7 @@ fn render_artist_list(
             } else {
                 Style::default().fg(t.colors.fg_primary)
             };
-            ListItem::new(text).style(style)
+            ListItem::new(text).style(t.library_row(i).patch(style))
         })
         .collect();
 

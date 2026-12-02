@@ -36,52 +36,36 @@ pub fn compute_aliases(
         return (artist_aliases, album_display_artist);
     }
 
-    // Build album key → Album lookup for compilation check
     let album_by_key: HashMap<&str, &Album> =
         albums.iter().map(|a| (a.rating_key.as_str(), a)).collect();
 
-    // Group tracks by album (parent_rating_key)
-    let mut album_tracks: HashMap<String, Vec<&Track>> = HashMap::new();
+    // A partial album or one with inconsistent credits cannot establish an alias.
+    let mut album_credits = HashMap::new();
     for track in all_tracks {
-        if let Some(ref album_key) = track.parent_rating_key {
-            album_tracks
-                .entry(album_key.clone())
-                .or_default()
-                .push(track);
+        if let Some(album_key) = track.parent_rating_key.as_deref() {
+            let name = track
+                .original_title
+                .as_deref()
+                .filter(|name| !name.is_empty());
+            let (count, uniform_name) = album_credits.entry(album_key).or_insert((0, name));
+            *count += 1;
+            if *uniform_name != name {
+                *uniform_name = None;
+            }
         }
     }
 
-    for (album_key, tracks) in &album_tracks {
-        // Skip compilation candidates
-        let Some(album) = album_by_key.get(album_key.as_str()) else {
+    for (album_key, (track_count, name)) in album_credits {
+        let (Some(album), Some(uniform_name)) = (album_by_key.get(album_key), name) else {
             continue;
         };
         if album.is_compilation_candidate()
             || album
                 .leaf_count
-                .is_some_and(|count| count as usize != tracks.len())
+                .is_some_and(|count| count as usize != track_count)
         {
             continue;
         }
-
-        // Collect unique original_title values (track artists).
-        let mut track_artist_names: HashSet<&str> = HashSet::new();
-        let mut with_original_title = 0usize;
-        for track in tracks {
-            if let Some(ref s) = track.original_title
-                && !s.is_empty()
-            {
-                track_artist_names.insert(s.as_str());
-                with_original_title += 1;
-            }
-        }
-
-        // Need at least one track with original_title, and all must agree
-        if with_original_title != tracks.len() || track_artist_names.len() != 1 {
-            continue;
-        }
-
-        let uniform_name = track_artist_names.into_iter().next().unwrap();
 
         // Song artist IDs identify performers on OpenSubsonic, not album owners.
         let album_artist_name = album.artist_name();
@@ -105,7 +89,7 @@ pub fn compute_aliases(
             .entry(artist_key)
             .or_default()
             .insert(uniform_name.to_string());
-        album_display_artist.insert(album_key.clone(), uniform_name.to_string());
+        album_display_artist.insert(album_key.to_owned(), uniform_name.to_owned());
     }
 
     (artist_aliases, album_display_artist)

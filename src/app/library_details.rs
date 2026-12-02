@@ -234,31 +234,31 @@ pub fn request(
             state.set_status("This item has no library detail destination".into());
             return Ok(vec![]);
         }
-        let target = state.folder_state.as_ref().and_then(|nav| {
-            nav.columns.iter().enumerate().find_map(|(column, data)| {
-                data.items
-                    .iter()
-                    .position(|item| &item.key == path)
-                    .map(|row| (column, row))
-            })
+        let Some(nav) = state.folder_state.as_ref() else {
+            state.set_status("Folder navigation is unavailable".into());
+            return Ok(vec![]);
+        };
+        let target = nav.columns.iter().enumerate().find_map(|(column, data)| {
+            data.items
+                .iter()
+                .position(|item| &item.key == path)
+                .map(|row| (column, row))
         });
         let Some((column, row)) = target else {
             state.set_status("Track is no longer available in this folder".into());
             return Ok(vec![]);
         };
+        let mut destination_nav = nav.clone();
+        destination_nav.focused_column = column;
+        destination_nav.columns[column].selected_index = row;
         super::navigation_history::record(state);
+        state.folder_state = Some(destination_nav);
         state.library_navigation = super::navigation_history::LibraryNavigation::Columns(None);
         state.popups.set_search_active(false);
 
         state.set_view(View::Browse);
         state.browse_category = BrowseCategory::Folders;
         state.category_column_focused = false;
-        let nav = state
-            .folder_state
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Folder navigation is unavailable"))?;
-        nav.focused_column = column;
-        nav.columns[column].selected_index = row;
         return Ok(vec![BrowseAction::OpenTrackDetails.into()]);
     }
     state.pending_library_details = None;

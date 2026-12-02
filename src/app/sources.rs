@@ -173,10 +173,14 @@ pub struct SourceState {
     pub navidrome: Vec<crate::navidrome::Source>,
     pub nav_tasks: std::collections::HashMap<&'static str, (u64, TaskLease)>,
     pub nav_request_id: u64,
+    pub(crate) favorite_status:
+        std::collections::HashMap<&'static str, (navidrome::commands::FavoriteItem, Option<bool>)>,
     pub nav_collection: Option<navidrome::commands::CollectionKind>,
     pub random_albums: navidrome::random_albums::State,
+    pub(crate) catalog_observed_before: u64,
     pub list_id: u64,
     pub listing: Option<TaskLease>,
+    pub(crate) folder_listing_column: Option<usize>,
     pub media: MediaPreparation,
     pub picker_scroll_pin: Option<usize>,
 }
@@ -214,11 +218,7 @@ impl ActiveSource {
 #[derive(Debug, Clone)]
 pub enum LibraryChoice {
     AddWebdav,
-    Navidrome {
-        source: crate::navidrome::Source,
-        folder: Option<String>,
-        name: String,
-    },
+    Navidrome { source: crate::navidrome::Source },
     AddNavidrome,
     Add,
     Folder(FolderSource),
@@ -230,24 +230,14 @@ impl LibraryChoice {
     pub fn artwork_key(&self) -> Option<String> {
         match self {
             Self::Folder(source) => Some(format!("folder:{}", source.id)),
-            Self::Navidrome { source, folder, .. } => Some(format!(
-                "navidrome:{}:{}",
-                source.id,
-                source
-                    .canonical_folder(folder.clone())
-                    .as_deref()
-                    .unwrap_or("all")
-            )),
+            Self::Navidrome { source } => Some(source.library_key()),
             _ => None,
         }
     }
     pub fn label(&self) -> String {
         match self {
             Self::AddWebdav => "WebDAV share".into(),
-            Self::Navidrome { source, name, .. } if name != &source.name => {
-                format!("{name} / {}", source.name)
-            }
-            Self::Navidrome { name, .. } => name.clone(),
+            Self::Navidrome { source } => source.name.clone(),
             Self::AddNavidrome => "Navidrome library…".into(),
             Self::Add => "[ Add library… ]".into(),
             Self::Folder(s) => s.name.clone(),
@@ -257,13 +247,11 @@ impl LibraryChoice {
     }
     pub fn active(&self, state: &AppState) -> bool {
         match self {
-            Self::Navidrome { source, folder, .. } => {
-                state.sources.active.navidrome().is_some_and(|s| {
-                    s.source.id == source.id
-                        && source.canonical_folder(s.client.folder.clone())
-                            == source.canonical_folder(folder.clone())
-                })
-            }
+            Self::Navidrome { source } => state
+                .sources
+                .active
+                .navidrome()
+                .is_some_and(|s| s.source.id == source.id),
             Self::Folder(s) => state.sources.active.folder().map(String::as_str) == Some(&s.id),
 
             _ => false,
@@ -304,25 +292,14 @@ pub fn library_choices(state: &AppState) -> Vec<LibraryChoice> {
         .cloned()
         .map(LibraryChoice::Folder)
         .collect();
-    for source in &state.sources.navidrome {
-        if source.libraries.len() != 1 {
-            result.push(LibraryChoice::Navidrome {
-                source: source.clone(),
-                folder: None,
-                name: "All music".into(),
-            });
-        }
-        result.extend(
-            source
-                .libraries
-                .iter()
-                .map(|folder| LibraryChoice::Navidrome {
-                    source: source.clone(),
-                    folder: Some(folder.id.clone()),
-                    name: folder.name.clone(),
-                }),
-        );
-    }
+    result.extend(
+        state
+            .sources
+            .navidrome
+            .iter()
+            .cloned()
+            .map(|source| LibraryChoice::Navidrome { source }),
+    );
     result.sort_by_key(|choice| (choice.group(), choice.label().to_lowercase()));
     result
 }
@@ -338,7 +315,9 @@ async fn reset_source(
     state.advance_library_generation();
     events::reset_account_scoped_state(state);
     state.sources.next_waveform = NextWaveform::Idle;
+    state.sources.catalog_observed_before = 0;
     state.sources.nav_collection = None;
+    state.sources.favorite_status.clear();
     state.sources.listing = None;
     state.sources.media = crate::app::sources::MediaPreparation::Idle;
     state.sources.active = ActiveSource::None;
@@ -713,6 +692,11 @@ pub fn command_visible(state: &AppState, command: &super::state::PaletteCommandK
     if let SetApplicationMode(mode) = command {
         return state.windowed_presentation.can_activate(*mode);
     }
+    if matches!(command, ArtistRadio)
+        && (!state.library.radio_availability.offers_artist_mix() || state.downloads.is_offline())
+    {
+        return false;
+    }
     if let Some(recipe) = match command {
         PlayRandomAlbums => Some("randomAlbum"),
         LibraryMix => Some("library"),
@@ -725,7 +709,11 @@ pub fn command_visible(state: &AppState, command: &super::state::PaletteCommandK
         });
     }
     let requirement = match command {
-        GotoLibrary | OpenInLibrary | PlayFocusedAlbum | GoToRandomAlbum => Some(Feature::Catalog),
+        GotoLibrary
+        | OpenInLibrary
+        | PlayFocusedAlbum
+        | PlayFocusedAlbumShuffled
+        | GoToRandomAlbum => Some(Feature::Catalog),
         GotoGenres => Some(Feature::Genres),
         SaveQueue
         | ImportPlaylist
@@ -744,14 +732,19 @@ pub fn command_visible(state: &AppState, command: &super::state::PaletteCommandK
 /// Server-only commands are rejected at the orchestration boundary as well as
 /// disabled in the UI. Folder identities must never reach a server endpoint.
 pub fn reject_unsupported_action(action: &Action, state: &mut AppState) -> bool {
-    use super::action::{NavigationAction, QueueAction, SearchAction, SystemAction};
+    use super::action::{BrowseAction, NavigationAction, QueueAction, SearchAction, SystemAction};
     let unsupported = match action {
-        Action::Browse(super::action::BrowseAction::LoadStations) => {
+        Action::Browse(BrowseAction::LoadStations) => {
             radio::load_folder_stations(state);
             return true;
         }
         Action::Data(super::action::DataAction::LoadTrackPaneSimilar { .. }) => return true,
         Action::Data(_) | Action::Miller(_) => true,
+        Action::Browse(BrowseAction::OpenTrackDetails | BrowseAction::CloseTrackDetails) => false,
+        Action::Browse(BrowseAction::OpenDetailsInLibrary { track, destination }) => {
+            *destination != super::library_details::Destination::Track
+                || !matches!(&track.origin, crate::library::track::TrackOrigin::Folder { source_id, .. } if Some(source_id) == state.sources.active.folder())
+        }
         Action::Browse(_) => true,
         Action::Navigation(NavigationAction::SetCategory { category, .. }) => {
             *category != BrowseCategory::Folders

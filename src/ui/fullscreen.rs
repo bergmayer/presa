@@ -59,8 +59,14 @@ pub fn render(frame: &mut Frame, state: &RenderState, area: Rect) {
             .style(Style::default().fg(t.colors.fg_muted)),
         footer,
     );
-    state.hit_regions.borrow_mut().fullscreen_exit =
-        Some(Rect::new(footer.x, footer.y, footer.width.min(11), 1));
+    let exit = Rect::new(footer.x, footer.y, footer.width.min(11), 1);
+    if state.tui_overlay_close == Some(crate::app::tui_navigation::Overlay::Fullscreen) {
+        frame.render_widget(
+            Paragraph::new("Esc/F7 back").style(t.colors.focused_row()),
+            exit,
+        );
+    }
+    state.hit_regions.borrow_mut().fullscreen_exit = Some(exit);
     let canvas = Rect::new(
         area.x,
         area.y + 1,

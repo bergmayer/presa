@@ -362,6 +362,7 @@ impl SearchQuery {
 
 #[derive(Debug)]
 enum RecordKind {
+    Artist,
     Name,
     Album,
     Track,
@@ -383,6 +384,17 @@ impl SearchRecord {
             artist: None,
             combined: None,
         }
+    }
+    pub(super) fn artist(title: &str) -> Self {
+        Self {
+            kind: RecordKind::Artist,
+            ..Self::name(title)
+        }
+    }
+    pub(super) fn exact_artist(&self, query: &SearchQuery) -> bool {
+        matches!(self.kind, RecordKind::Artist)
+            && (self.title.exact(&query.text)
+                || self.title.normalized().strip_prefix("the ") == Some(query.text.normalized()))
     }
     pub(super) fn album(album: &crate::library::models::Album) -> Self {
         Self {
@@ -436,7 +448,7 @@ impl SearchRecord {
     }
 
     pub(super) fn rank(&self, query: &SearchQuery) -> Option<usize> {
-        if self.title.raw == query.text.raw {
+        if self.title.raw == query.text.raw || self.exact_artist(query) {
             return Some(0);
         }
         let boolean = match &query.mode {
@@ -459,7 +471,7 @@ impl SearchRecord {
             }
         };
         match self.kind {
-            RecordKind::Name => {
+            RecordKind::Artist | RecordKind::Name => {
                 if boolean {
                     Some(4)
                 } else {

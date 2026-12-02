@@ -25,8 +25,6 @@ pub fn startup_choice(config: &Config) -> Option<LibraryChoice> {
     {
         return Some(LibraryChoice::Navidrome {
             source: source.clone(),
-            folder: selection.folder.clone(),
-            name: String::new(),
         });
     }
     config
@@ -46,8 +44,6 @@ pub fn startup_choice(config: &Config) -> Option<LibraryChoice> {
                 .first()
                 .map(|source| LibraryChoice::Navidrome {
                     source: source.clone(),
-                    folder: source.canonical_folder(None),
-                    name: String::new(),
                 })
         })
         .or_else(|| {
@@ -66,14 +62,41 @@ pub fn settings_active(state: &AppState) -> bool {
 }
 
 impl LibraryChoice {
-    /// Group by provider and sign-in, not by a library's display name.
     pub fn cache_store(&self) -> anyhow::Result<crate::library::cache::Store> {
         match self {
-            Self::Navidrome { source, folder, .. } => navidrome_store(source, folder.clone()),
+            Self::Navidrome { source } => navidrome_store(source, None),
             Self::Folder(source) => crate::library::cache::Store::folder(source),
             _ => anyhow::bail!("Not a saved library"),
         }
     }
+    /// Include the physical stores written by older versions under each music folder.
+    pub(crate) fn cache_stores(&self) -> anyhow::Result<Vec<crate::library::cache::Store>> {
+        let mut stores = vec![self.cache_store()?];
+        if let Self::Navidrome { source } = self {
+            for folder in &source.libraries {
+                let store = navidrome_store(source, Some(folder.id.clone()))?;
+                if !stores.iter().any(|other| store.same_scope(other)) {
+                    stores.push(store);
+                }
+            }
+        }
+        Ok(stores)
+    }
+
+    pub(crate) fn artwork_cache_keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self.artwork_key().into_iter().collect();
+        if let Self::Navidrome { source } = self {
+            for folder in &source.libraries {
+                let key = format!("navidrome:{}:{}", source.id, folder.id);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Group by provider and sign-in, independently of display name.
     pub fn group(&self) -> String {
         match self {
             Self::Navidrome { source, .. } => {
@@ -129,6 +152,6 @@ pub fn navidrome_store(
         &source.id,
         source.url.trim_end_matches('/'),
         &source.username,
-        source.canonical_folder(folder),
+        folder,
     ))
 }

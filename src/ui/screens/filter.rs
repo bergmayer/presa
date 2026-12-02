@@ -373,7 +373,7 @@ fn render_single_section<T, F>(
             } else {
                 Style::default().fg(t.colors.fg_primary)
             };
-            ListItem::new(format_item(item)).style(style)
+            ListItem::new(format_item(item)).style(t.library_row(i).patch(style))
         })
         .collect();
 
@@ -466,5 +466,36 @@ fn register_result_artist_links(
                 key.as_deref(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn scrolled_library_results_keep_full_width_bands_and_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(24, 3)).unwrap();
+        let t = theme();
+        terminal
+            .draw(|frame| {
+                render_single_section(
+                    frame,
+                    &["zero", "one", "two", "three"],
+                    |s| s.to_string(),
+                    true,
+                    3,
+                    Some(1),
+                    Rect::new(0, 0, 24, 3),
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let band = t.library_row(1).bg.unwrap();
+        assert_eq!(buffer[(1, 0)].bg, band);
+        assert_eq!(buffer[(20, 0)].bg, band);
+        assert_ne!(buffer[(20, 1)].bg, band);
+        assert_eq!(buffer[(20, 2)].bg, t.colors.selection_bar_bg);
     }
 }

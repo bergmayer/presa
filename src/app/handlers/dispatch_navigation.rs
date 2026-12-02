@@ -60,11 +60,14 @@ pub fn dispatch(
             state.scroll.category = None;
             if !state.tui_sidebar_visible && !cfg!(target_os = "macos") {
                 state.category_column_focused = false;
+                state.tui_sidebar_header = None;
             }
         }
         NavigationAction::ToggleQueuePanel => {
-            state.tui_queue_visible = !state.tui_queue_visible;
-            if !state.tui_queue_visible && state.view == View::Queue {
+            state
+                .docked_queue
+                .set_visible(!state.docked_queue.visible());
+            if !state.docked_queue.visible() && state.view == View::Queue {
                 state.set_view(state.tui_queue_workspace.view());
             }
         }
@@ -74,8 +77,6 @@ pub fn dispatch(
         }
         NavigationAction::Back => return Ok(crate::app::navigation_history::back(state)),
         NavigationAction::Undo => return Ok(crate::app::navigation_history::undo(state)),
-        NavigationAction::ResetDesktopPanels => {}
-
         NavigationAction::DesktopFullscreen(_) => {}
         NavigationAction::ToggleFullscreen | NavigationAction::FullscreenArtwork => {
             use crate::app::state::FullscreenView;
@@ -87,7 +88,10 @@ pub fn dispatch(
             if state.fullscreen.is_open() {
                 state.popups.close_all();
                 state.palette.close();
-                state.seek_drag = None;
+                #[cfg(feature = "terminal-ui")]
+                {
+                    state.seek_drag = None;
+                }
                 state.volume_drag = false;
                 state.scroll.scrollbar_drag = None;
                 state.miller_h_drag_grab = None;
@@ -102,9 +106,6 @@ pub fn dispatch(
                 state.tui_browsing_player = false;
             }
             state.set_view(view);
-            if view == View::Queue {
-                state.tui_queue_visible = true;
-            }
             // Load stations when entering Queue view if not already loaded
             if view == View::Queue
                 && state.station_nav.columns.is_empty()

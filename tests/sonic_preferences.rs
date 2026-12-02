@@ -23,8 +23,6 @@ fn nav_state(folder: Option<String>) -> (AppState, LibraryChoice) {
     let source = source();
     let choice = LibraryChoice::Navidrome {
         source: source.clone(),
-        folder: folder.clone(),
-        name: "Music".into(),
     };
     let mut state = AppState::new();
     state.sources.navidrome.push(source.clone());
@@ -42,8 +40,9 @@ fn disable(state: &mut AppState, choice: &LibraryChoice) {
 
 #[test]
 fn single_folder_migration_preserves_disabled_sonic_and_default_selection() {
-    let (mut state, legacy_choice) = nav_state(None);
-    disable(&mut state, &legacy_choice);
+    let legacy_key =
+        serde_json::to_string(&("navidrome", "nav", "http://127.0.0.1:1", "fixture", "one"))
+            .unwrap();
     let mut source = source();
     source.libraries.push(textamp::navidrome::MusicFolder {
         id: "one".into(),
@@ -51,20 +50,20 @@ fn single_folder_migration_preserves_disabled_sonic_and_default_selection() {
     });
     let mut config = Config {
         navidrome_sources: vec![source.clone()],
-        sonic_disabled_libraries: state.sources.sonic_disabled_libraries,
+        sonic_disabled_libraries: [legacy_key].into(),
         default_navidrome: Some(textamp::navidrome::Selection {
             source_id: source.id.clone(),
-            folder: None,
+            folder: Some("one".into()),
         }),
         ..Default::default()
     };
-    assert!(textamp::config::canonicalize_navidrome(&mut config));
-    assert!(!textamp::config::canonicalize_navidrome(&mut config));
+    assert!(textamp::config::canonicalize_navidrome(&mut config).unwrap());
+    assert!(!textamp::config::canonicalize_navidrome(&mut config).unwrap());
     assert_eq!(
         config.default_navidrome.as_ref().unwrap().folder.as_deref(),
-        Some("one")
+        None
     );
-    let (mut restored, choice) = nav_state(Some("one".into()));
+    let (mut restored, choice) = nav_state(None);
     manager::initialize(&mut restored, &config);
     assert!(!sonic::enabled(&restored));
     assert!(
@@ -73,6 +72,72 @@ fn single_folder_migration_preserves_disabled_sonic_and_default_selection() {
             .sonic_disabled_libraries
             .contains(&sonic::choice_key(&choice, &restored).unwrap())
     );
+}
+
+#[test]
+fn last_selected_folder_preserves_analysis_connection_and_credentials_across_restarts() {
+    let mut source = source();
+    source.id = uuid::Uuid::new_v4().to_string();
+    source.libraries = ["a", "b"]
+        .into_iter()
+        .map(|s| textamp::navidrome::MusicFolder {
+            id: s.into(),
+            name: s.into(),
+        })
+        .collect();
+    let key = |folder: Option<&str>| {
+        serde_json::to_string(&(
+            "navidrome",
+            &source.id,
+            &source.url,
+            &source.username,
+            folder,
+        ))
+        .unwrap()
+    };
+    let mut config = Config {
+        navidrome_sources: vec![source.clone()],
+        default_navidrome: Some(textamp::navidrome::Selection {
+            source_id: source.id.clone(),
+            folder: Some("b".into()),
+        }),
+        ..Default::default()
+    };
+    for id in ["a", "b"] {
+        let key = key(Some(id));
+        config.audiomuse_connections.insert(
+            key.clone(),
+            textamp::audiomuse::Connection {
+                url: source.url.clone(),
+                username: "fixture".into(),
+                server: id.into(),
+            },
+        );
+        textamp::library::credentials::save_source("audiomuse", &key, id.into()).unwrap();
+    }
+    let before = config.clone();
+    assert!(textamp::config::canonicalize_navidrome(&mut config).unwrap());
+    // Replaying the old config models an interrupted save after the credential move.
+    let mut retry = before;
+    assert!(textamp::config::canonicalize_navidrome(&mut retry).unwrap());
+    assert!(!textamp::config::canonicalize_navidrome(&mut retry).unwrap());
+    let account = key(None);
+    assert_eq!(retry.audiomuse_connections.len(), 1);
+    assert_eq!(retry.audiomuse_connections[&account].server, "b");
+    assert_eq!(
+        textamp::library::credentials::load_source("audiomuse", &account)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "b"
+    );
+    for id in ["a", "b"] {
+        assert!(
+            textamp::library::credentials::load_source("audiomuse", &key(Some(id)))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 fn load_stations(state: &mut AppState) {
@@ -162,6 +227,28 @@ async fn disabled_commands_neither_start_requests_nor_change_the_queue() {
 fn disabled_sonic_tools_cannot_run_and_sonic_stations_are_hidden() {
     let (mut state, choice) = nav_state(None);
     state.view = View::Queue;
+    // The stations under test require a catalog with enough playable artists.
+    use textamp::library::models::{Album, Track};
+    use textamp::services::radio::{Availability, MIN_RANDOM_ARTIST_TRACKS, MIN_STATION_ARTISTS};
+    let albums: Vec<_> = (0..MIN_STATION_ARTISTS)
+        .map(|i| Album {
+            rating_key: format!("album-{i}"),
+            parent_rating_key: Some(format!("artist-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let tracks: Vec<_> = albums
+        .iter()
+        .flat_map(|album| {
+            (0..MIN_RANDOM_ARTIST_TRACKS).map(move |n| Track {
+                rating_key: format!("{}-{n}", album.rating_key),
+                parent_rating_key: Some(album.rating_key.clone()),
+                grandparent_rating_key: album.parent_rating_key.clone(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    state.library.radio_availability = Availability::build(&tracks, &albums).into();
     load_stations(&mut state);
     assert!(
         state.station_nav.columns[0]
@@ -266,7 +353,7 @@ fn settings_checkbox_uses_the_highlighted_library_and_is_not_on_accounts_or_fold
     assert!(matches!(
         click.as_slice(),
         [Action::Source(SourceAction::ToggleSonic(
-            LibraryChoice::Navidrome { folder: None, .. }
+            LibraryChoice::Navidrome { .. }
         ))]
     ));
     state.popups.set_library_dialog(None);
@@ -537,6 +624,22 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
             .len(),
         11
     );
+    let press = |state: &mut textamp::app::AppState, code| {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        textamp::app::handlers::key_input::handle_key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            state,
+            &config,
+        )
+    };
+    use crossterm::event::KeyCode;
+    assert!(press(&mut state, KeyCode::Right).is_empty());
+    assert!(matches!(
+        press(&mut state, KeyCode::Enter).as_slice(),
+        [textamp::app::Action::Search(
+            SearchAction::ArtistRadioPickerLaunch
+        )]
+    ));
 }
 
 #[tokio::test]

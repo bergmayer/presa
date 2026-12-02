@@ -46,6 +46,7 @@ pub enum Content {
 }
 #[derive(Clone, Debug)]
 pub struct Panel {
+    pub focused_control: Option<Control>,
     pub track: Track,
     pub generation: u64,
     pub request: u64,
@@ -215,6 +216,66 @@ impl Panel {
     }
 }
 
+fn instrumental_marker(text: &str) -> bool {
+    text.trim()
+        .trim_matches(['[', ']', '(', ')'])
+        .trim()
+        .eq_ignore_ascii_case("instrumental")
+}
+
+fn instrumental_documents(documents: &[Document]) -> bool {
+    let mut marked = false;
+    for line in documents
+        .iter()
+        .flat_map(|doc| &doc.line)
+        .filter(|line| !line.value.trim().is_empty())
+    {
+        if !instrumental_marker(&line.value) {
+            return false;
+        }
+        marked = true;
+    }
+    marked
+}
+
+fn record_instrumental(
+    known: &mut std::collections::HashSet<String>,
+    key: &str,
+    documents: &[Document],
+) {
+    if instrumental_documents(documents) {
+        known.insert(key.to_owned());
+    } else if !documents.is_empty() {
+        known.remove(key);
+    }
+}
+
+pub fn available(state: &AppState) -> bool {
+    state.current_track().is_some_and(|track| {
+        if let Some(text) = track
+            .lyrics
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            return !instrumental_marker(text);
+        }
+        !state.instrumental_tracks.contains(&track.rating_key)
+            && !track
+                .genres
+                .iter()
+                .any(|genre| genre.trim().eq_ignore_ascii_case("instrumental"))
+            && !track
+                .title
+                .trim_end()
+                .rsplit_once(['(', '['])
+                .is_some_and(|(_, suffix)| {
+                    suffix
+                        .strip_suffix([')', ']'])
+                        .is_some_and(instrumental_marker)
+                })
+    })
+}
+
 pub fn view(state: &AppState) -> Option<View> {
     let panel = state.popups.lyrics()?;
     let position = state
@@ -249,6 +310,7 @@ pub fn open(
     let session = state.sources.active.navidrome().cloned();
     let offline = state.downloads.is_offline();
     state.popups.set_lyrics(Some(Panel {
+        focused_control: None,
         track: track.clone(),
         generation,
         request,
@@ -321,7 +383,6 @@ pub fn inline_text<'a>(state: &'a AppState, track: &'a Track) -> Option<&'a str>
 
 fn reconcile_inline(state: &mut AppState, events: &mpsc::Sender<Event>) {
     let track = match state.view {
-        super::View::NowPlaying if state.now_playing_details_visible => state.current_track(),
         super::View::Browse => {
             super::sonic_details::selected_track(state).or_else(|| state.pane_track())
         }
@@ -387,6 +448,9 @@ pub fn complete(
         .as_mut()
         .filter(|entry| entry.request == request && entry.generation == generation)
     {
+        if let Ok(docs) = &result {
+            record_instrumental(&mut state.instrumental_tracks, &inline.track_key, docs);
+        }
         inline.text = match result {
             Ok(documents) => documents.first().map(|doc| {
                 doc.line
@@ -417,6 +481,13 @@ pub fn complete(
     else {
         return;
     };
+    if let Ok(docs) = &result {
+        record_instrumental(
+            &mut state.instrumental_tracks,
+            &panel.track.rating_key,
+            docs,
+        );
+    }
     panel.content = match result {
         Ok(result) if result.is_empty() => Content::Empty,
         Ok(result) => Content::Ready(result),
@@ -510,7 +581,7 @@ pub fn web_search(query: &str) -> Action {
     .into()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Search,
     ToggleSync,
@@ -555,8 +626,58 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn instrumental_availability_is_track_specific_and_requires_positive_evidence() {
+        let mut state = AppState::new();
+        state.queue.tracks = vec![
+            Track {
+                rating_key: "a".into(),
+                ..Default::default()
+            },
+            Track {
+                rating_key: "b".into(),
+                ..Default::default()
+            },
+        ];
+        state.queue.index = Some(0);
+        let generation = state.library_generation;
+        for (line, available_after) in [
+            (None, true),
+            (Some("[Instrumental]"), false),
+            (Some("A vocal line"), true),
+        ] {
+            state.inline_lyrics = Some(InlineLyrics {
+                generation,
+                track_key: "a".into(),
+                request: 7,
+                text: None,
+            });
+            let docs = line
+                .map(|value| Document {
+                    line: vec![Line {
+                        value: value.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect();
+            complete(&mut state, generation, 7, Ok(docs));
+            state.inline_lyrics = None;
+            assert_eq!(available(&state), available_after);
+            state.queue.index = Some(1);
+            assert!(available(&state));
+            state.queue.index = Some(0);
+        }
+        state.queue.tracks[0].title = "Song (Instrumental)".into();
+        assert!(!available(&state));
+        state.queue.tracks[0].lyrics = Some("[Instrumental]\nActual words".into());
+        assert!(available(&state));
+    }
+
     fn panel(documents: Vec<Document>) -> Panel {
         Panel {
+            focused_control: None,
             track: serde_json::from_value(serde_json::json!({"ratingKey":"song","title":"Song"}))
                 .unwrap(),
             generation: 0,

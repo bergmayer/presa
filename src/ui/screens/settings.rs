@@ -168,6 +168,29 @@ fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
         }));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if page == SettingsPage::Caches {
+        let mut lines = Vec::new();
+        let mut targets = Vec::new();
+        for (index, cache) in crate::app::sources::cache::summaries(state)
+            .into_iter()
+            .enumerate()
+        {
+            let highlight = focused && index == state.settings_state.item_index;
+            let style = if highlight { selected() } else { paper() };
+            for label in [
+                cache.choice.label(),
+                format!("  Metadata: {}  Artwork: {}", cache.metadata, cache.artwork),
+            ] {
+                targets.push((lines.len(), index));
+                lines.push(Line::styled(label, style));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::from("Add a library to see its cache."));
+        }
+        render_rows(frame, state, inner, lines, targets);
+        return;
+    }
     let settings = state.textamp_settings();
     let subtitle = match page {
         SettingsPage::Themes => crate::app::sources::library_choices(state)
@@ -177,9 +200,9 @@ fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
                 || "Theme and artwork rendering".into(),
                 |c| format!("Library: {}", c.label()),
             ),
-        SettingsPage::Audio => "Playback and streaming quality".into(),
+        SettingsPage::Behavior => "Streaming, queue tools and search".into(),
         SettingsPage::Sidebar => "Visible in your library sidebar".into(),
-        SettingsPage::Services => "Search links in the command palette".into(),
+        SettingsPage::Caches => unreachable!(),
     };
     let help_height = if inner.height >= 12 {
         3
@@ -244,6 +267,55 @@ fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
             },
         ));
     }
+    render_rows(frame, state, controls, lines, item_lines);
+    let help = definitions.get(state.settings_state.item_index).map_or(
+        "Open a library to configure its preferences.",
+        |definition| definition.description,
+    );
+
+    frame.render_widget(
+        Paragraph::new(help)
+            .wrap(Wrap { trim: true })
+            .style(paper().fg(theme().colors.fg_muted)),
+        rows[2],
+    );
+    if page == SettingsPage::Themes {
+        let buttons = Layout::horizontal([
+            Constraint::Length(16),
+            Constraint::Length(17),
+            Constraint::Min(0),
+        ])
+        .split(rows[3]);
+        for (area, label) in [
+            (buttons[0], "[ Apply theme ]"),
+            (buttons[1], "[ R: Reset View ]"),
+        ] {
+            frame.render_widget(
+                Paragraph::new(label).style(paper().fg(theme().colors.fg_accent)),
+                area,
+            );
+        }
+        let mut hits = state.hit_regions.borrow_mut();
+        hits.settings_apply = (!buttons[0].is_empty()).then_some(buttons[0]);
+        hits.settings_reset_view = (!buttons[1].is_empty()).then_some(buttons[1]);
+    } else if !settings.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Changes save automatically").style(paper().fg(theme().colors.fg_muted)),
+            rows[3],
+        );
+    }
+    if let Some(preview) = preview {
+        render_preview(frame, state, preview, focused, &settings);
+    }
+}
+
+fn render_rows(
+    frame: &mut Frame,
+    state: &AppState,
+    controls: Rect,
+    lines: Vec<Line<'_>>,
+    item_lines: Vec<(usize, usize)>,
+) {
     let total = lines.len();
     let selected_line = item_lines
         .iter()
@@ -288,34 +360,6 @@ fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
         total,
         offset,
     );
-    let help = definitions.get(state.settings_state.item_index).map_or(
-        "Open a library to configure its preferences.",
-        |definition| definition.description,
-    );
-
-    frame.render_widget(
-        Paragraph::new(help)
-            .wrap(Wrap { trim: true })
-            .style(paper().fg(theme().colors.fg_muted)),
-        rows[2],
-    );
-    if page == SettingsPage::Themes {
-        frame.render_widget(
-            Paragraph::new("[ Apply theme ]").style(paper().fg(theme().colors.fg_accent)),
-            rows[3],
-        );
-        if !rows[3].is_empty() {
-            state.hit_regions.borrow_mut().settings_apply = Some(rows[3]);
-        }
-    } else if !settings.is_empty() {
-        frame.render_widget(
-            Paragraph::new("Changes save automatically").style(paper().fg(theme().colors.fg_muted)),
-            rows[3],
-        );
-    }
-    if let Some(preview) = preview {
-        render_preview(frame, state, preview, focused, &settings);
-    }
 }
 
 fn render_preview(
@@ -374,7 +418,12 @@ fn render_preview(
 }
 
 fn render_about(frame: &mut Frame, state: &AppState, area: Rect) {
-    let block = panel(" About ").borders(Borders::TOP);
+    let block = panel(if state.settings_state.activity_open {
+        " Activity Log "
+    } else {
+        ""
+    })
+    .borders(Borders::TOP);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let rows = Layout::vertical([
@@ -382,8 +431,15 @@ fn render_about(frame: &mut Frame, state: &AppState, area: Rect) {
         Constraint::Min(0),
     ])
     .split(inner);
-    if let Some(text) = &state.settings_state.activity_history {
-        let paragraph = Paragraph::new(text.as_ref()).wrap(Wrap { trim: false });
+    if state.settings_state.activity_open {
+        let paragraph = Paragraph::new(
+            state
+                .settings_state
+                .activity_history
+                .as_deref()
+                .unwrap_or("Loading…"),
+        )
+        .wrap(Wrap { trim: false });
         let lines = paragraph.line_count(inner.width);
         state.hit_regions.borrow_mut().settings_about =
             Some(crate::app::presentation::ScrollableTextRegion {

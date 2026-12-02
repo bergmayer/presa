@@ -27,6 +27,7 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
     state.queue.index = Some(0);
     state.playback.position_ms = 25_000;
     state.popups.set_lyrics(Some(Panel {
+        focused_control: None,
         track: state.queue.tracks[0].clone(),
         generation: state.library_generation,
         request: 1,
@@ -49,6 +50,28 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
     let text = render(&mut state);
     assert!(text.contains("Verse 25"));
     assert!(!text.contains("Verse 00"));
+    let press = |key, state: &mut AppState| {
+        textamp::app::handlers::key_input::handle_key(
+            KeyEvent::new(key, KeyModifiers::NONE),
+            state,
+            &Default::default(),
+        )
+    };
+    press(KeyCode::Left, &mut state);
+    assert!(render(&mut state).contains("Search Lyrics on the Web"));
+    assert!(matches!(
+        press(KeyCode::Enter, &mut state).as_slice(),
+        [textamp::app::Action::System(
+            textamp::app::action::SystemAction::OpenBrowser(_)
+        )]
+    ));
+    press(KeyCode::Right, &mut state);
+    assert!(matches!(
+        press(KeyCode::Enter, &mut state).as_slice(),
+        [textamp::app::Action::Playback(
+            textamp::app::action::PlaybackAction::ToggleLyricsSync
+        )]
+    ));
     state.playback.position_ms = 0;
     assert!(render(&mut state).contains("Verse 00"));
     if let Content::Ready(documents) = &mut state.popups.lyrics_mut().unwrap().content {

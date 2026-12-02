@@ -1,5 +1,6 @@
 //! Desktop catalog projection. Provider policy and commands stay in the app.
 use crate::app::{AppState, action::*, state::*};
+#[cfg(test)]
 use crate::library::models::Track;
 
 pub use crate::app::playback_controls::Control;
@@ -56,8 +57,8 @@ pub(super) fn compact_controls(mut controls: Vec<Control>) -> Vec<Control> {
     controls
 }
 
-pub fn collection_controls(row: &PlayAllRow, tracks: &[Track]) -> Vec<Control> {
-    let mut controls = crate::app::playback_controls::collection_controls(row, tracks);
+pub fn collection_controls(row: &PlayAllRow, column: &BrowseColumn) -> Vec<Control> {
+    let mut controls = crate::app::playback_controls::for_column(row, column);
     if matches!(row, PlayAllRow::Album { .. }) {
         controls[0] = controls[0].clone().with_next_control(&controls[1]);
         controls

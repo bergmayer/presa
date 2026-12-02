@@ -1,6 +1,7 @@
 //! One adjacent detail pane for exploring related tracks, never an unbounded stack.
 use super::{Action, AppState, result_details, state::View};
 use crate::library::models::Track;
+#[cfg(feature = "terminal-ui")]
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,7 @@ pub fn open(app: &mut AppState, index: usize, from_child: bool) -> Vec<Action> {
     artwork.into_iter().collect()
 }
 
+#[cfg(feature = "terminal-ui")]
 fn track_action(
     app: &AppState,
     control: usize,
@@ -113,6 +115,7 @@ fn track_action(
         .unwrap_or_default()
 }
 
+#[cfg(feature = "terminal-ui")]
 pub fn key(key: KeyEvent, app: &mut AppState) -> Option<Vec<Action>> {
     if !focused(app) {
         return None;
@@ -155,12 +158,14 @@ pub fn key(key: KeyEvent, app: &mut AppState) -> Option<Vec<Action>> {
         KeyCode::PageDown => c.scroll_pin = Some(scroll.saturating_add(8).min(max_scroll)),
         KeyCode::Enter if index < 3 => return Some(track_action(app, index, key.modifiers)),
         KeyCode::Enter => return Some(open(app, index - 3, true)),
+        KeyCode::Right if !app.desktop_frontend => super::tui_navigation::library_step(app, false),
         KeyCode::Right => {}
         _ => return None,
     }
     Some(vec![])
 }
 
+#[cfg(feature = "terminal-ui")]
 pub fn mouse(event: MouseEvent, app: &mut AppState) -> Option<Vec<Action>> {
     visible(app)?;
     let pane = app.hit_regions.sonic_details.clone()?;
@@ -178,7 +183,7 @@ pub fn mouse(event: MouseEvent, app: &mut AppState) -> Option<Vec<Action>> {
             let c = app.sonic_details.as_mut()?;
             c.details.focused = true;
             if pane.close_x.is_some_and(|r| r.contains(point)) && button == MouseButton::Left {
-                app.sonic_details = None;
+                return Some(super::tui_navigation::LibraryButton::CloseRelated.activate(app));
             } else if let Some((_, index)) =
                 pane.similar_rows.iter().find(|(r, _)| r.contains(point))
             {

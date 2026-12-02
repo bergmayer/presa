@@ -28,6 +28,8 @@ PLAYLISTS = [{'id': 'playlist-1', 'name': 'Fixture Playlist', 'songCount': 30,
               'duration': 1800, 'public': False, 'owner': 'fixture'}]
 EVENTS = []
 SAVED_PLAYLIST_TRACKS = {}
+STARRED_ALBUMS = {album["id"] for album in ALBUMS[:2]}
+STARRED_SONGS = {song["id"] for song in SONGS[:4]}
 
 def populate(artist_count):
     """Generate a bounded catalog for local responsiveness measurements."""
@@ -62,9 +64,23 @@ def response(endpoint, query):
         return {'artist': artist}
     if endpoint == 'getAlbum':
         album = one(ALBUMS, key)
+        if key in STARRED_ALBUMS:
+            album['starred'] = '2026-01-01T00:00:00Z'
         album['song'] = [s for s in SONGS if s['albumId'] == key]
         return {'album': album}
-    if endpoint == 'getSong': return {'song': one(SONGS, key)}
+    if endpoint == 'getSong':
+        song = one(SONGS, key)
+        if key in STARRED_SONGS:
+            song['starred'] = '2026-01-01T00:00:00Z'
+        return {'song': song}
+    if endpoint in ('star', 'unstar'):
+        album_id = value('albumId')
+        favorites = STARRED_ALBUMS if album_id else STARRED_SONGS
+        if endpoint == 'star':
+            favorites.add(album_id or key)
+        else:
+            favorites.discard(album_id or key)
+        return {}
     if endpoint == 'getAlbumList2':
         offset, size = int(value('offset', '0')), int(value('size', '500'))
         return {'albumList2': {'album': ALBUMS[offset:offset+size]}}
@@ -84,7 +100,7 @@ def response(endpoint, query):
         return {'albumInfo': {'notes': '<p>Fixture <i>review</i> for '+key+'</p><p>Source: Apple Music</p>'}}
     if endpoint == 'getArtistInfo2': return {'artistInfo2': {'biography': 'A synthetic artist biography for native UI testing.', 'similarArtist': ARTISTS[1:4]}}
     if endpoint == 'getTopSongs': return {'topSongs': {'song': SONGS[:15]}}
-    if endpoint == 'getStarred2': return {'starred2': {'artist': ARTISTS[:2], 'album': ALBUMS[:2], 'song': SONGS[:4]}}
+    if endpoint == 'getStarred2': return {'starred2': {'artist': ARTISTS[:2], 'album': [album for album in ALBUMS if album['id'] in STARRED_ALBUMS], 'song': [song for song in SONGS if song['id'] in STARRED_SONGS]}}
     if endpoint == 'getPlaylists': return {'playlists': {'playlist': PLAYLISTS}}
     if endpoint == 'getPlaylist':
         playlist = one(PLAYLISTS, key)

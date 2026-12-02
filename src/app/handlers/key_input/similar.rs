@@ -47,6 +47,19 @@ pub(in crate::app::handlers) fn handle_similar_keys(
             vec![DataAction::ListBottom.into()]
         }
 
+        KeyCode::Enter
+            if state
+                .hit_regions
+                .similar_content
+                .as_ref()
+                .and_then(|region| region.retry_hint)
+                .is_some()
+                && state.similar.tracks.is_empty()
+                && state.similar.albums.is_empty()
+                && state.similar.artists.is_empty() =>
+        {
+            super::super::helpers::refresh_current_view(state)
+        }
         KeyCode::Enter => activate_similar_item(state),
 
         KeyCode::Tab => {

@@ -27,6 +27,11 @@ impl FolderRadio {
             self.albums.insert(key, track);
         }
     }
+    pub fn remove_paths(&mut self, paths: &HashSet<String>) {
+        self.albums.retain(
+            |_, t| !matches!(&t.origin,TrackOrigin::Folder{path,..} if paths.contains(path)),
+        );
+    }
     pub fn available(&self) -> bool {
         let mut artists = HashSet::new();
         self.albums

@@ -72,7 +72,7 @@ struct Artwork: View {
   private var effectiveMode: String { mode ?? model.artworkMode }
   private var isTemplate: Bool { effectiveMode == "auto" && id?.hasPrefix("placeholder-") == true }
 }
-private enum CharacterArtwork {
+enum CharacterArtwork {
   static func render(_ source: Data, mode: String) -> UIImage? {
     let cells = source.withUnsafeBytes { raw in
       mode.withCString {

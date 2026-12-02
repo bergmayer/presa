@@ -96,7 +96,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn station_chooser_reopens_inline_after_selecting_another_station() {
-        for multi in [false, true] {
+        {
             let mut state = AppState::new();
             state.desktop_frontend = true;
             state.view = View::Browse;
@@ -110,14 +110,23 @@ mod tests {
                 ),
             ));
             let mut config = crate::config::Config::default();
-            config.ui.desktop_separate_player = multi;
-            let mut sessions = super::super::workflows::Sessions::default();
             let mut audio = crate::audio::AudioPlayer::new_without_audio();
             let (tx, _rx) = tokio::sync::mpsc::channel(32);
             for _ in 0..2 {
-                sessions
-                    .dispatch(
-                        SearchAction::OpenArtistRadioPicker.into(),
+                crate::app::dispatch::dispatch_action(
+                    SearchAction::OpenArtistRadioPicker.into(),
+                    &mut state,
+                    &mut audio,
+                    &mut config,
+                    &tx,
+                )
+                .await
+                .unwrap();
+                assert!(owns(&state));
+                assert_eq!(project(&state).unwrap().title, "Artist Mix");
+                for action in super::super::radio::select(&mut state, 0, "fixture/library") {
+                    crate::app::dispatch::dispatch_action(
+                        action,
                         &mut state,
                         &mut audio,
                         &mut config,
@@ -125,18 +134,9 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert!(owns(&state));
-                assert_eq!(project(&state).unwrap().title, "Artist Mix");
-                assert!(sessions.models().is_empty());
-                for action in super::super::radio::select(&mut state, 0, "fixture/library") {
-                    sessions
-                        .dispatch(action, &mut state, &mut audio, &mut config, &tx)
-                        .await
-                        .unwrap();
                 }
                 assert!(state.popups.artist_radio_picker().is_none());
                 assert!(project(&state).is_none());
-                assert!(sessions.models().is_empty());
                 assert!(state.queue.tracks.is_empty());
             }
         }
@@ -156,52 +156,62 @@ mod tests {
             ),
         ));
         let mut config = crate::config::Config::default();
-        let mut sessions = super::super::workflows::Sessions::default();
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
         let (tx, _rx) = tokio::sync::mpsc::channel(32);
         for _ in 0..2 {
             for (key, expected) in [("sonic", "Sonic Mix"), ("stayClose", "Stay Close Mix")] {
                 for action in super::super::radio::select(&mut state, 0, &format!("fixture/{key}"))
                 {
-                    sessions
-                        .dispatch(action, &mut state, &mut audio, &mut config, &tx)
-                        .await
-                        .unwrap();
+                    crate::app::dispatch::dispatch_action(
+                        action,
+                        &mut state,
+                        &mut audio,
+                        &mut config,
+                        &tx,
+                    )
+                    .await
+                    .unwrap();
                 }
                 let pane = project(&state).unwrap();
                 assert_eq!(pane.title, expected);
                 assert_eq!(pane.fields.len(), 1);
                 assert_eq!(pane.fields[0].label, "Start track");
                 assert_eq!(pane.endpoints.len(), 1);
-                assert!(sessions.models().is_empty());
                 assert!(state.queue.tracks.is_empty());
             }
         }
     }
     #[tokio::test]
-    async fn journey_is_inline_in_both_window_modes_and_cancels_on_navigation() {
-        for multi in [false, true] {
+    async fn journey_is_inline_and_cancels_on_navigation() {
+        {
             let mut state = AppState::new();
             state.desktop_frontend = true;
             let mut config = crate::config::Config::default();
-            config.ui.desktop_separate_player = multi;
-            let mut sessions = super::super::workflows::Sessions::default();
             let mut audio = crate::audio::AudioPlayer::new_without_audio();
             let (tx, _rx) = tokio::sync::mpsc::channel(32);
             for action in open(LibraryRoot::Journey, &mut state, &config) {
-                sessions
-                    .dispatch(action, &mut state, &mut audio, &mut config, &tx)
-                    .await
-                    .unwrap();
+                crate::app::dispatch::dispatch_action(
+                    action,
+                    &mut state,
+                    &mut audio,
+                    &mut config,
+                    &tx,
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(title(&state), Some("Journey"));
             assert_eq!(project(&state).unwrap().title, "Journey");
-            assert!(sessions.models().is_empty());
             for action in surface::navigate(PaletteCommandKind::GotoLibrary, &mut state, &config) {
-                sessions
-                    .dispatch(action, &mut state, &mut audio, &mut config, &tx)
-                    .await
-                    .unwrap();
+                crate::app::dispatch::dispatch_action(
+                    action,
+                    &mut state,
+                    &mut audio,
+                    &mut config,
+                    &tx,
+                )
+                .await
+                .unwrap();
             }
             assert!(!owns(&state));
             assert!(state.popups.adventure_launcher().is_none());

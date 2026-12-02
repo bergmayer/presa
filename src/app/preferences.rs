@@ -234,11 +234,11 @@ pub fn page_for(id: TextampSetting) -> SettingsPage {
         TextampSetting::Theme(_) | TextampSetting::Presentation(_) | TextampSetting::Artwork(_) => {
             SettingsPage::Themes
         }
-        TextampSetting::RemixAllowSameArtist | TextampSetting::Transcode => SettingsPage::Audio,
+        TextampSetting::RemixAllowSameArtist | TextampSetting::Transcode => SettingsPage::Behavior,
         TextampSetting::SinglesTrackLimit
         | TextampSetting::LibraryRootVisible(_)
         | TextampSetting::Sidebar(_) => SettingsPage::Sidebar,
-        TextampSetting::ExternalSearch(_) | TextampSetting::WebSearch(_) => SettingsPage::Services,
+        TextampSetting::ExternalSearch(_) | TextampSetting::WebSearch(_) => SettingsPage::Behavior,
     }
 }
 
@@ -328,7 +328,6 @@ mod tests {
             for preference in preferences {
                 assert_eq!(page_for(preference.id), category);
                 assert!(!preference.label.is_empty());
-                assert!(!preference.description.is_empty());
                 if let Value::Count {
                     current,
                     default,

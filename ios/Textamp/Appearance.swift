@@ -4,18 +4,16 @@ import UIKit
 extension AppTheme {
   var isBrushedAluminum: Bool { name == "brushed-aluminum" }
 
-  // The mobile canvas uses a lighter finish so small labels remain legible.
+  // Fit the broad reflection across a phone while retaining the horizontal grain.
   private static let aluminumTile: UIImage? = {
     guard let stock = UIImage(named: "BrushedAluminum") else { return nil }
-    let size = CGSize(width: stock.size.width / 2, height: stock.size.height / 2)
+    let size = CGSize(width: 480, height: 160)
     let bounds = CGRect(origin: .zero, size: size)
     let format = UIGraphicsImageRendererFormat()
     format.scale = 2
     format.opaque = true
-    return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-      UIColor(white: 0.94, alpha: 1).setFill()
-      ctx.fill(bounds)
-      stock.draw(in: bounds, blendMode: .normal, alpha: 0.62)
+    return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      stock.draw(in: bounds)
     }
   }()
 
@@ -24,6 +22,10 @@ extension AppTheme {
       return AnyShapeStyle(ImagePaint(image: Image(uiImage: tile)))
     }
     return AnyShapeStyle(bg)
+  }
+
+  var playerCardFill: AnyShapeStyle {
+    isBrushedAluminum ? baseFill : AnyShapeStyle(card)
   }
 
   var tableBackground: UIColor {

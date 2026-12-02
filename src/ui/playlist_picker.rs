@@ -126,11 +126,11 @@ impl PlaylistPicker {
     }
 
     pub(crate) fn input(&mut self, event: &Event, state: &mut AppState) -> Option<Vec<Action>> {
-        let input = match event {
-            Event::Key(key) => TerminalEvent::Key(*key),
-            Event::Mouse(mouse) => TerminalEvent::Mouse(*mouse),
-            Event::Paste(text) => TerminalEvent::Paste(text.clone()),
-            _ => return None,
+        let Event::Terminal(
+            input @ (TerminalEvent::Key(_) | TerminalEvent::Mouse(_) | TerminalEvent::Paste(_)),
+        ) = event
+        else {
+            return None;
         };
         let outcome = match self {
             Self::Closed => return None,
@@ -141,7 +141,7 @@ impl PlaylistPicker {
                 TerminalEvent::Key(key) if key.code == KeyCode::Esc => FileOutcome::Cancel,
                 _ => return Some(vec![]),
             },
-            Self::Choosing(dialog) => match handle_events(dialog, true, &input) {
+            Self::Choosing(dialog) => match handle_events(dialog, true, input) {
                 Ok(FileOutcome::Ok(path))
                     if path.exists()
                         && state.popups.input_dialog().is_some_and(|i| {
@@ -207,7 +207,8 @@ mod tests {
         let mut state = AppState::new();
         let mut picker = PlaylistPicker::default();
         let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
-        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let key =
+            |code| Event::Terminal(TerminalEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
         for confirm in [false, true] {
             state.popups.set_input_dialog(Some(InputDialog {
                 title: "Export Playlist".into(),

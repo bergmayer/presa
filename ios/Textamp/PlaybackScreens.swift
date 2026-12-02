@@ -49,7 +49,7 @@ struct MiniPlayer: View {
         }.accessibilityLabel("Next Track").disabled(!model.canPlay)
       }.foregroundStyle(model.theme.text).padding(.horizontal, 12).padding(.vertical, 8)
         .background(
-          model.theme.system ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(model.theme.card),
+          model.theme.system ? AnyShapeStyle(.regularMaterial) : model.theme.playerCardFill,
           in: RoundedRectangle(cornerRadius: 22)
         )
         .overlay {
@@ -92,7 +92,7 @@ struct PlaybackSheetDetents: ViewModifier {
 }
 
 enum PlayerPart: Hashable {
-  case surface, cover, title, artist, play, next
+  case surface, cover, title, artist, play, next, lowerControls
 }
 
 @Observable final class PlayerLayout {
@@ -101,17 +101,29 @@ enum PlayerPart: Hashable {
 
 private extension EnvironmentValues {
   @Entry var playerExpansion: CGFloat = 1
+  @Entry var lowerControlsTravel: CGFloat = 0
 }
 
 private struct EndpointInk: AnimatableModifier {
   var expansion: CGFloat
+  var moving = false
   var animatableData: CGFloat {
     get { expansion }
     set { expansion = newValue }
   }
   func body(content: Content) -> some View {
-    content.opacity(max(0, 1 - (1 - expansion) * 60))
+    let endpoint = max(0, 1 - (1 - expansion) * 60)
+    content.opacity(moving ? 1 - endpoint : endpoint)
   }
+}
+
+private struct MorphBackdrop: AnimatableModifier {
+  var expansion: CGFloat
+  var animatableData: CGFloat {
+    get { expansion }
+    set { expansion = newValue }
+  }
+  func body(content: Content) -> some View { content.opacity(min(1, (1 - expansion) * 4)) }
 }
 
 private struct PlayerBoundsReader: ViewModifier {
@@ -121,7 +133,7 @@ private struct PlayerBoundsReader: ViewModifier {
 
   func body(content: Content) -> some View {
     content.modifier(EndpointInk(expansion: expansion)).onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-      layout.frames[part] = frame
+      if layout.frames[part] != frame { layout.frames[part] = frame }
     }
   }
 }
@@ -135,6 +147,7 @@ private extension View {
 /// The sheet sheds its header space as its shared content moves into the transport.
 struct TransportSurface: Shape {
   var expansion: CGFloat
+  let destination: CGRect
   let bar: CGRect
   let compactContentTop: CGFloat?
   let expandedContentTop: CGFloat?
@@ -144,7 +157,8 @@ struct TransportSurface: Shape {
     set { expansion = newValue }
   }
 
-  func path(in bounds: CGRect) -> Path {
+  func path(in _: CGRect) -> Path {
+    let bounds = destination
     let p = min(1, max(0, expansion))
     func mix(_ compact: CGFloat, _ expanded: CGFloat) -> CGFloat {
       compact + p * (expanded - compact)
@@ -168,6 +182,55 @@ private struct PlayerScrolled: PreferenceKey {
   static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
+// Both finger input and automatic motion write the displayed fraction. This
+// keeps nonlinear masks and label blends on the same path for either gesture.
+@MainActor @Observable private final class TransportMotion {
+  private(set) var progress: CGFloat = 0
+  @ObservationIgnored private var link: CADisplayLink?
+  @ObservationIgnored private var start: CFTimeInterval = 0
+  @ObservationIgnored private var duration: CFTimeInterval = 0
+  @ObservationIgnored private var from: CGFloat = 0
+  @ObservationIgnored private var target: CGFloat = 0
+  @ObservationIgnored private var completion: (() -> Void)?
+
+  func cancel() {
+    link?.invalidate()
+    link = nil
+    completion = nil
+  }
+
+  func drag(to value: CGFloat) {
+    cancel()
+    progress = min(1, max(0, value))
+  }
+
+  func settle(to value: CGFloat, reduced: Bool, completion: @escaping () -> Void) {
+    if link != nil && target == value { return }
+    cancel()
+    guard progress != value else { completion(); return }
+    from = progress
+    target = value
+    let fullDuration = value == 0 || from == 0 ? 0.28 : 0.55
+    duration = reduced ? 0.15 : max(0.12, fullDuration * abs(value - from))
+    start = CACurrentMediaTime()
+    self.completion = completion
+    let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+    self.link = link
+    link.add(to: .main, forMode: .common)
+  }
+
+  @objc private func tick(_ link: CADisplayLink) {
+    let t = min(1, max(0, (link.targetTimestamp - start) / duration))
+    progress = from + (target - from) * t * t * (3 - 2 * t)
+    if t == 1 {
+      progress = target
+      let finished = completion
+      cancel()
+      finished?()
+    }
+  }
+}
+
 struct TransportPresentation: View {
   let expanded: Bool
   let lift: CGFloat
@@ -175,21 +238,25 @@ struct TransportPresentation: View {
   let transport: [PlayerPart: CGRect]
   let size: CGSize
   let origin: CGPoint
+  let destination: CGRect
+  var inWorkspace = false
+  let dismiss: () -> Void
   @State private var fullLayout = PlayerLayout()
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var expansion: CGFloat = 0
+  @State private var motion = TransportMotion()
+  private var expansion: CGFloat { motion.progress }
   @State private var playerScrolled = false
   @State private var mayMinimize: Bool?
   @GestureState private var dragging = false
 
   private func settle(open: Bool) {
     if open { presenting = true }
-    withAnimation(reduceMotion ? .linear(duration: 0.15) : .smooth(duration: 0.42),
-                  completionCriteria: .removed) {
-      expansion = open ? 1 : 0
-    } completion: {
-      if !open && expansion == 0 && model.tab != "now_playing" { presenting = false }
+    motion.settle(to: open ? 1 : 0, reduced: reduceMotion) {
+      if !open && expansion == 0 && model.tab != "now_playing" {
+        presenting = false
+        fullLayout.frames.removeAll()
+      }
     }
   }
 
@@ -198,17 +265,22 @@ struct TransportPresentation: View {
       if expanded || presenting {
         let full = fullLayout.frames.mapValues { $0.offsetBy(dx: -origin.x, dy: -origin.y) }
         VStack(spacing: 0) {
-          Button(action: model.dismissNowPlaying) {
-            Capsule().fill(model.theme.muted).frame(width: 36, height: 5)
-              .frame(maxWidth: .infinity).frame(height: 24).contentShape(Rectangle())
+          if !inWorkspace {
+            Button(action: dismiss) {
+              Capsule().fill(model.theme.muted).frame(width: 36, height: 5)
+                .frame(maxWidth: .infinity).frame(height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("Minimize Now Playing")
           }
-          .buttonStyle(.plain).accessibilityLabel("Minimize Now Playing")
-          NowPlayingNavigation()
+          NowPlayingNavigation(inWorkspace: inWorkspace, dismiss: dismiss)
         }
-        .frame(width: size.width, height: size.height)
+        .frame(width: destination.width, height: destination.height)
         .background(model.theme.baseFill)
         .environment(\.playerExpansion, reduceMotion ? 1 : expansion)
+        .environment(\.lowerControlsTravel,
+          max(0, (transport[.surface]?.maxY ?? 0) - (full[.lowerControls]?.minY ?? 0)))
         .environment(fullLayout)
+        .position(x: destination.midX, y: destination.midY)
         .overlay {
           if let player = model.player {
             PlayerMorph(expansion: expansion, compact: transport,
@@ -221,21 +293,21 @@ struct TransportPresentation: View {
           if let bar = transport[.surface], !reduceMotion {
             let movingParts: [PlayerPart] = [.cover, .title, .artist, .play, .next]
             let measured = movingParts.filter { transport[$0] != nil && full[$0] != nil }
-            TransportSurface(expansion: expansion, bar: bar,
+            TransportSurface(expansion: expansion, destination: destination, bar: bar,
               compactContentTop: measured.compactMap { transport[$0]?.minY }.min(),
               expandedContentTop: measured.compactMap { full[$0]?.minY }.min())
           } else { Rectangle() }
         }
         .opacity(reduceMotion ? expansion : 1)
         .onPreferenceChange(PlayerScrolled.self) { playerScrolled = $0 }
-        .contentShape(Rectangle())
+        .contentShape(Path(destination))
         .simultaneousGesture(
           DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .updating($dragging) { _, active, _ in active = true }
             .onChanged { value in
               if mayMinimize == nil { mayMinimize = !playerScrolled || value.startLocation.y < origin.y + 64 }
               guard mayMinimize == true, value.translation.height > abs(value.translation.width) else { return }
-              expansion = max(0, 1 - value.translation.height / max(1, size.height))
+              motion.drag(to: 1 - value.translation.height / max(1, size.height))
             }
             .onEnded { value in
               defer { mayMinimize = nil }
@@ -243,23 +315,28 @@ struct TransportPresentation: View {
               let down = value.translation.height
               if down > abs(value.translation.width), down > 40,
                  down > size.height * 0.35 || value.velocity.height > 520 {
-                model.dismissNowPlaying()
+                dismiss()
               } else { settle(open: true) }
             })
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape, model.dismissNowPlaying)
+        .accessibilityAddTraits(inWorkspace ? [] : .isModal)
+        .accessibilityAction(.escape, dismiss)
       }
     }
+    .onDisappear { motion.cancel() }
     .onChange(of: lift) { _, distance in
       guard !expanded else { return }
       if distance > 0, let bar = transport[.surface] {
         presenting = true
-        expansion = min(1, distance / max(1, bar.minY))
+        motion.drag(to: distance / max(1, bar.minY))
       } else if presenting {
         settle(open: model.tab == "now_playing")
       }
     }
-    .onChange(of: expanded, initial: true) { _, open in settle(open: open) }
+    // Lay out the destination before starting the interpolation on a tap.
+    .onChange(of: expanded && (reduceMotion || model.player == nil || (fullLayout.frames[.cover] != nil && fullLayout.frames[.lowerControls] != nil)),
+              initial: true) { _, ready in
+      if ready || !expanded { settle(open: ready) }
+    }
     .onChange(of: dragging) { _, active in
       if !active && model.tab == "now_playing" && expansion < 1 { settle(open: true) }
     }
@@ -267,7 +344,7 @@ struct TransportPresentation: View {
 }
 
 /// The moving cover, labels and controls use their actual bounds in both layouts.
-private struct PlayerMorph: View, Animatable {
+private struct PlayerMorph: View {
   var expansion: CGFloat
   let compact: [PlayerPart: CGRect]
   let full: [PlayerPart: CGRect]
@@ -280,11 +357,6 @@ private struct PlayerMorph: View, Animatable {
   @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
   @ScaledMetric(relativeTo: .caption) private var captionSize: CGFloat = 12
 
-  var animatableData: CGFloat {
-    get { expansion }
-    set { expansion = newValue }
-  }
-
   private func rect(_ part: PlayerPart) -> CGRect? {
     guard let a = compact[part], let b = full[part] else { return nil }
     func mix(_ x: CGFloat, _ y: CGFloat) -> CGFloat { x + expansion * (y - x) }
@@ -293,28 +365,35 @@ private struct PlayerMorph: View, Animatable {
   }
 
   var body: some View {
-    if !reduceMotion && expansion < 1 {
+    if !reduceMotion {
       ZStack(alignment: .topLeading) {
         model.theme.card.overlay { Rectangle().fill(model.theme.baseFill).opacity(expansion) }
-          .opacity(min(1, (1 - expansion) * 4))
+          .modifier(MorphBackdrop(expansion: expansion))
+          .mask(alignment: .top) {
+            if let top = full[.lowerControls]?.minY, let bottom = compact[.surface]?.maxY {
+              Rectangle().frame(height: max(0, top + (1 - expansion) * max(0, bottom - top)))
+            } else { Rectangle() }
+          }
         Group {
-          if let cover = rect(.cover) {
-            Artwork(id: player.artwork).frame(width: cover.width, height: cover.height)
-              .clipShape(RoundedRectangle(cornerRadius: 5 + 9 * expansion))
+          if let cover = rect(.cover), let end = full[.cover], end.width > 0 {
+            Artwork(id: player.artwork).frame(width: end.width, height: end.height)
+              .clipShape(RoundedRectangle(cornerRadius: 14))
+              .scaleEffect(cover.width / end.width)
               .position(x: cover.midX, y: cover.midY)
           }
           movingLabel(.title, text: player.title)
           movingLabel(.artist, text: player.artist)
           ForEach([PlayerPart.play, .next], id: \.self) { part in
-            if let frame = rect(part) {
+            if let frame = rect(part), let end = full[part], end.height > 0 {
               Image(systemName: part == .next ? "forward.end.fill" : player.playing ? "pause.fill" : "play.fill")
-                .font(.system(size: max(1, frame.height * 0.83)))
+                .font(.system(size: max(1, end.height * 0.83)))
+                .scaleEffect(frame.height / end.height)
                 .foregroundStyle(model.theme.text)
                 .position(x: frame.midX, y: frame.midY)
             }
           }
         }
-        .opacity(min(1, (1 - expansion) * 60))
+        .modifier(EndpointInk(expansion: expansion, moving: true))
       }
       .frame(width: size.width, height: size.height)
     }
@@ -352,10 +431,13 @@ private struct PlayerMorph: View, Animatable {
 struct NowPlayingNavigation: View {
   @Environment(AppModel.self) var model
   var inWorkspace = false
+  var dismiss: (() -> Void)? = nil
   var body: some View {
     NavigationStack {
       NowPlayingScreen(inWorkspace: inWorkspace).toolbar {
-        SheetDismissToolbarItem(label: "Close Now Playing") { model.dismissNowPlaying() }
+        SheetDismissToolbarItem(label: "Close Now Playing") {
+          if let dismiss { dismiss() } else { model.dismissNowPlaying() }
+        }
       }
     }
   }
@@ -363,70 +445,49 @@ struct NowPlayingNavigation: View {
 struct NowPlayingScreen: View {
   @Environment(AppModel.self) var model
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  @State private var detailsRequested = false
+  @Environment(\.playerExpansion) private var expansion
+  @Environment(\.lowerControlsTravel) private var lowerControlsTravel
+  @Environment(PlayerLayout.self) private var layout
+  @State private var showsVisualizer = false
   var inWorkspace = false
   var body: some View {
-    GeometryReader { geometry in
+    Group {
       if let player = model.player {
-        VStack(spacing: 0) {
-          GeometryReader { content in
-            let available = max(0, content.size.width - 48)
-            let horizontal =
-              !dynamicTypeSize.isAccessibilitySize
-              && ((inWorkspace && available >= 720)
-                || (available >= 500 && content.size.width > content.size.height * 1.3))
-            ScrollView {
-              VStack(spacing: 0) {
-                PlayerArrangement(
-                  availableHeight: max(0, content.size.height - 32), horizontal: horizontal
-                ) {
-                  Color.clear.aspectRatio(1, contentMode: .fit)
-                    .overlay {
-                      Artwork(id: player.artwork).clipShape(RoundedRectangle(cornerRadius: 14))
-                        .playerBounds(.cover)
-                    }
-                    .accessibilityElement(children: .ignore).accessibilityLabel("Album artwork")
-                    .accessibilityIdentifier("now-playing-artwork")
-                    .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
-                  controls(player)
-                }
-                .clipped()
-                .padding(.horizontal, 24).padding(.vertical, 16)
-                .frame(maxWidth: horizontal ? 1040 : 580)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: content.size.height, alignment: .top)
-                .background(GeometryReader { section in
-                  Color.clear.preference(key: PlayerScrolled.self,
-                    value: section.frame(in: .named("playing-scroll")).minY < -2)
-                })
-                ActivityStatus()
-                if let key = player.key {
-                  VStack(alignment: .leading, spacing: 16) {
-                    Text("Track Details").font(.headline).accessibilityAddTraits(.isHeader)
-                    if let detail = model.snapshot?.playingDetail, detail.id == "details:track:" + key {
-                      TrackMetadataContent(detail: detail)
-                    } else { ProgressView() }
+        GeometryReader { content in
+          let available = max(0, content.size.width - 48)
+          let horizontal =
+            !dynamicTypeSize.isAccessibilitySize
+            && ((inWorkspace && available >= 720)
+              || (available >= 500 && content.size.width > content.size.height * 1.3))
+          ScrollView {
+            VStack(spacing: 0) {
+              PlayerArrangement(
+                availableHeight: max(0, content.size.height - 16), horizontal: horizontal
+              ) {
+                Color.clear.aspectRatio(1, contentMode: .fit)
+                  .overlay {
+                    Artwork(id: player.artwork).clipShape(RoundedRectangle(cornerRadius: 14))
+                      .playerBounds(.cover)
                   }
-                  .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                  .accessibilityIdentifier("playing-track-details")
-                }
+                  .accessibilityElement(children: .ignore).accessibilityLabel("Album artwork")
+                  .accessibilityIdentifier("now-playing-artwork")
+                  .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
+                controls(player)
               }
-            }
-            .accessibilityIdentifier("playing-scroll")
-            .coordinateSpace(name: "playing-scroll")
-            .onPreferenceChange(PlayerScrolled.self) { scrolled in
-              if scrolled && !detailsRequested {
-                detailsRequested = true
-                model.send("now_playing_details", ["visible": true])
-              }
-            }
-            .onDisappear {
-              detailsRequested = false
-              model.send("now_playing_details", ["visible": false])
+              .clipped()
+              .padding(.horizontal, 16).padding(.vertical, 8)
+              .frame(maxWidth: horizontal ? 1200 : 720)
+              .frame(maxWidth: .infinity)
+              .frame(minHeight: content.size.height, alignment: .top)
+              .background(GeometryReader { section in
+                Color.clear.preference(key: PlayerScrolled.self,
+                  value: section.frame(in: .named("playing-scroll")).minY < -2)
+              })
+              ActivityStatus()
             }
           }
-          volumeControls(player).padding(.horizontal, 24).padding(.vertical, 8)
-            .background(model.theme.baseFill)
+          .accessibilityIdentifier("playing-scroll")
+          .coordinateSpace(name: "playing-scroll")
         }
       } else {
         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -469,9 +530,19 @@ struct NowPlayingScreen: View {
           Text("Album Artist: \(artist)").font(.subheadline).foregroundStyle(model.theme.muted)
         }
       }
-      playbackMode(player)
-      PlaybackWaveform(player: player)
       PlaybackTransportControls(player: player)
+      VStack(spacing: 12) {
+        playbackMode(player)
+        PlaybackWaveform(player: player)
+        playerTools(player)
+      }
+      .offset(y: (1 - expansion) * lowerControlsTravel)
+      // Measure the stationary layout slot, outside the moving content.
+      .background {
+        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+          layout.frames[.lowerControls] = frame
+        }
+      }
     }
   }
   @ViewBuilder private func playbackMode(_ player: Player) -> some View {
@@ -484,34 +555,173 @@ struct NowPlayingScreen: View {
         .foregroundStyle(model.theme.muted)
     }
   }
-  private func volumeControls(_ player: Player) -> some View {
-    HStack(spacing: 12) {
+  private func playerTools(_ player: Player) -> some View {
+    HStack(spacing: 8) {
       Button {
         model.open("lyrics")
       } label: {
         Image(systemName: "quote.bubble").font(.title2).frame(width: 44, height: 44)
       }
-      .accessibilityLabel("Lyrics").disabled(player.key == nil)
-      Image(systemName: "speaker.fill")
-      Slider(
-        value: Binding(
-          get: { player.volume }, set: { model.send("volume", ["value": $0]) }),
-        in: 0...1
-      ).accessibilityLabel("Volume")
-      Image(systemName: "speaker.wave.3.fill")
+      .accessibilityLabel("Lyrics").disabled(!(player.lyricsAvailable ?? (player.key != nil)))
+      Button {
+        if let id = player.mediaId, let favorite = player.favorite {
+          model.send("favorite_playing", ["media_id": id, "starred": !favorite])
+        }
+      } label: {
+        Image(systemName: player.favorite == true ? "heart.fill" : "heart")
+          .font(.title2).frame(width: 44, height: 44)
+      }
+      .accessibilityLabel(player.favorite == true ? "Unfavorite Track" : "Favorite Track")
+      .disabled(player.favorite == nil || player.favoriteBusy == true)
+      Button {
+        showsVisualizer = true
+      } label: {
+        Image(systemName: "waveform.path.ecg").frame(width: 44, height: 44)
+      }.accessibilityLabel("Visualizer").disabled(player.key == nil)
+        .sheet(isPresented: $showsVisualizer) { PlaybackVisualizer().environment(model) }
+      Button { model.open("track_info") } label: {
+        Image(systemName: "info.circle").font(.title2).frame(width: 44, height: 44)
+      }.accessibilityLabel("Track Info").disabled(player.key == nil)
+      Button { model.open("related") } label: {
+        Image("SimilarTracks").resizable().scaledToFit().frame(width: 22, height: 22)
+          .frame(width: 44, height: 44)
+      }.accessibilityLabel("Similar Tracks").disabled(player.key == nil)
     }.foregroundStyle(model.theme.muted)
   }
 }
-/// Reserve a square from the viewport so asynchronous playback updates cannot resize the cover.
+private struct PlaybackVisualizer: View {
+  @Environment(AppModel.self) var model
+  @Environment(\.scenePhase) private var phase
+  @Environment(\.dismiss) private var dismiss
+  @State private var mode = "Waveform"
+
+  var body: some View {
+    NavigationStack {
+      VStack {
+        if let frame = model.visualization {
+          Menu {
+            Picker("Visualization", selection: $mode) {
+              ForEach(frame.choices, id: \.self) { choice in Text(choice).tag(choice).disabled(frame.unavailable.contains(choice)) }
+            }
+          } label: {
+            Label(mode, systemImage: "chevron.down").labelStyle(.titleAndIcon)
+              .lineLimit(1).fixedSize().frame(minHeight: 44)
+          }.fixedSize().layoutPriority(1).accessibilityIdentifier("Visualization")
+          if frame.mode == mode, let message = frame.message {
+            Spacer()
+            Text(message).foregroundStyle(model.theme.muted)
+            Spacer()
+          } else if frame.mode == mode {
+            Canvas { context, size in
+              draw(frame, context: context, size: size)
+            }.background(Color.black).accessibilityElement(children: .ignore).accessibilityLabel(mode).accessibilityIdentifier("visualizer-\(mode)")
+          } else { ProgressView() }
+        } else { ProgressView() }
+      }.frame(maxWidth: .infinity, maxHeight: .infinity).padding()
+        .background(model.theme.bg).navigationTitle("Visualizer")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("Done") { dismiss() } }
+        .onChange(of: mode, initial: true) { _, _ in update() }
+        .onChange(of: phase) { _, _ in update() }
+        .onDisappear { model.send("visualizer") }
+    }
+  }
+
+  private func update() {
+    model.send("visualizer", phase == .active ? ["mode": mode] : [:])
+  }
+
+  // The desktop spectral display uses HSL with hue and lightness driven by intensity.
+  private static let spectral = (0...255).map { bin -> Color in
+    let level = Double(bin) / 255
+    let lightness = 0.04 + level * 0.6
+    let brightness = lightness + 0.8 * min(lightness, 1 - lightness)
+    return Color(hue: 0.7 * (1 - level), saturation: 2 * (1 - lightness / brightness), brightness: brightness)
+  }
+
+  private func draw(_ frame: VisualizationFrame, context: GraphicsContext, size: CGSize) {
+    let width = size.width, height = size.height
+    let blue = Color(red: 0, green: 122 / 255, blue: 1)
+    let green = Color(red: 52 / 255, green: 199 / 255, blue: 89 / 255)
+    func bars(_ values: [Double], centered: Bool) {
+      let step = width / CGFloat(max(1, values.count))
+      let progress = centered ? (model.player?.position ?? 0) / max(1, model.player?.duration ?? 0) : 0
+      for (i, value) in values.enumerated() {
+        let h = max(1, CGFloat(value) * height)
+        let rect = CGRect(x: CGFloat(i) * step, y: centered ? (height - h) / 2 : height - h,
+          width: max(1, step - 1), height: h)
+        let color = centered
+          ? (Double(i) <= progress * Double(values.count) ? blue : Color(red: 142 / 255, green: 142 / 255, blue: 147 / 255))
+          : Self.spectral[Int((value * 255).rounded())]
+        context.fill(Path(rect), with: .color(color))
+      }
+    }
+    switch frame.mode {
+    case "Waveform": bars(frame.waveform ?? [], centered: true)
+    case "Spectrum": bars((frame.spectra?.first ?? []).map { Double($0) / 255 }, centered: false)
+    case "Spectrogram":
+      let frames = frame.spectra ?? []
+      let dx = width / CGFloat(max(1, frames.count))
+      for (x, bins) in frames.enumerated() {
+        let dy = height / CGFloat(max(1, bins.count))
+        for (y, bin) in bins.enumerated() where bin > 0 {
+          let rect = CGRect(x: CGFloat(x) * dx, y: height - CGFloat(y + 1) * dy, width: dx + 0.5, height: dy + 0.5)
+          context.fill(Path(rect), with: .color(Self.spectral[Int(bin)]))
+        }
+      }
+    case "Landscape":
+      let frames = frame.spectra ?? []
+      for (row, bins) in frames.enumerated() {
+        var path = Path()
+        for (bin, value) in bins.enumerated() {
+          let point = CGPoint(x: CGFloat(bin) * width / CGFloat(max(1, bins.count - 1)),
+            y: height * (0.25 + 0.75 * CGFloat(row) / CGFloat(max(1, frames.count - 1)) - 0.25 * CGFloat(value) / 255))
+          if bin == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        context.stroke(path, with: .color(Self.spectral[80 + row * 150 / max(1, frames.count)]), lineWidth: 1)
+      }
+    case "Vectorscope":
+      let side = min(width, height)
+      var path = Path()
+      for (i, pair) in (frame.points ?? []).enumerated() where pair.count == 2 {
+        let point = CGPoint(x: width / 2 + CGFloat(pair[1]) * side / 2,
+          y: height / 2 - CGFloat(pair[0]) * side / 2)
+        if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+      }
+      context.stroke(path, with: .color(green), lineWidth: 1)
+    case "Meters":
+      for (channel, amplitude) in (frame.rms ?? []).enumerated() {
+        let y = height * CGFloat(channel + 1) / 3
+        func x(_ amplitude: Double) -> CGFloat {
+          width * CGFloat(max(0, min(1, (20 * log10(max(amplitude, 0.001)) + 60) / 60)))
+        }
+        let end = x(amplitude)
+        for (start, limit, color) in [(0.0, 0.8, green), (0.8, 0.95, Color(red: 1, green: 0.8, blue: 0)), (0.95, 1.0, Color(red: 1, green: 69 / 255, blue: 58 / 255))] {
+          let left = width * start, right = min(end, width * limit)
+          if right > left {
+            context.fill(Path(CGRect(x: left, y: y, width: right - left, height: 12)), with: .color(color))
+          }
+        }
+        if let peaks = frame.peak, peaks.indices.contains(channel) {
+          context.fill(Path(CGRect(x: min(width - 2, x(peaks[channel])), y: y, width: 2, height: 12)), with: .color(.white))
+        }
+        context.draw(Text(channel == 0 ? "L" : "R").foregroundStyle(.white), at: CGPoint(x: 0, y: y - 12), anchor: .leading)
+      }
+    default: break
+    }
+  }
+}
+
+/// Give spare height to the cover. With very tall controls, keep the cover visible and let the page scroll.
 private struct PlayerArrangement: Layout {
   let availableHeight: CGFloat
   let horizontal: Bool
   private func dimensions(_ width: CGFloat, _ subviews: Subviews) -> (CGFloat, CGSize, CGFloat) {
     let gap: CGFloat = horizontal ? 32 : 12
-    let side =
-      horizontal ? min(450, width * 0.45, availableHeight) : min(450, width, availableHeight * 0.48)
+    let wideSide = min(availableHeight, width * 0.52, max(0, width - gap - 264))
     let controls = subviews[1].sizeThatFits(
-      .init(width: horizontal ? max(0, width - side - gap) : width, height: nil))
+      .init(width: horizontal ? max(0, width - wideSide - gap) : width, height: nil))
+    let side = horizontal ? wideSide : min(width, max(availableHeight * 0.48, availableHeight - controls.height - gap))
     return (side, controls, side > 0 ? gap : 0)
   }
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -570,18 +780,49 @@ struct QueueScreen: View {
   @Environment(AppModel.self) var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var editMode = EditMode.inactive
-  var docked = false
-  @State private var history = false
+  var dockVisible: Binding<Bool>? = nil
+  var dockHistory: Binding<Bool>? = nil
+  private var docked: Bool { dockVisible != nil }
+  private var historySelection: Binding<Bool> {
+    dockHistory ?? Binding(get: { model.snapshot?.dockedQueue == "history" },
+      set: { model.send("dock_queue", ["history": $0]) })
+  }
+  private var history: Bool { historySelection.wrappedValue }
   var rows: [MusicRow] { model.snapshot?.queue ?? [] }
   var body: some View {
-    VStack(spacing: 0) {
-      Picker("Queue", selection: $history) {
-        Text("Next").tag(false)
-        Text("History").tag(true)
-      }.pickerStyle(.segmented).padding(.horizontal)
+    Group {
+      if let dockVisible {
+        HStack(spacing: 0) {
+          if dockVisible.wrappedValue {
+            VStack(spacing: 0) {
+              HStack {
+                if editMode.isEditing && !history {
+                  Button("Done", action: toggleEditing)
+                    .accessibilityIdentifier("tablet-queue-done")
+                }
+                Spacer()
+                Text(history ? "History" : "Next").font(.headline)
+                  .accessibilityAddTraits(.isHeader)
+              }.padding(.horizontal, 12).frame(height: 44)
+              entries.listStyle(.plain)
+            }.accessibilityElement(children: .contain)
+              .accessibilityIdentifier("tablet-queue-panel")
+          }
+          queueRail(dockVisible)
+        }
+      } else {
+        phoneQueue
+      }
+    }
+    .background(model.theme.baseFill)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rows.map(\.id))
+    .onChange(of: rows.isEmpty) { _, empty in if empty { editMode = .inactive } }
+  }
+
+  @ViewBuilder private var entries: some View {
       if history {
         List(model.snapshot?.history ?? []) { entry in
-          HStack(spacing: 10) {
+          HStack(spacing: docked ? 4 : 10) {
             Button {
               model.send("history_track", ["id": entry.id, "operation": "play"])
             } label: {
@@ -595,17 +836,23 @@ struct QueueScreen: View {
                 Text("\(entry.artist) · \(entry.album)").font(.subheadline).foregroundStyle(model.theme.muted)
               }.frame(maxWidth: .infinity, alignment: .leading)
             }.buttonStyle(.plain)
-          }.listRowBackground(model.theme.card)
+          }.listRowInsets(docked ? EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 4) : nil).listRowBackground(model.theme.libraryRowBackground(0))
             .contextMenu {
               Button("Play Next", systemImage: "text.insert") {
                 model.send("history_track", ["id": entry.id, "operation": "next"])
               }
             }
+            .disabled(entry.available == false)
         }.scrollContentBackground(.hidden)
+          .overlay {
+            if model.snapshot?.history?.isEmpty == true {
+              ContentUnavailableView("History is empty", systemImage: "clock.arrow.circlepath")
+            }
+          }
       } else {
       List {
           ForEach(rows) { row in
-            HStack(spacing: 10) {
+            HStack(spacing: docked ? 4 : 10) {
               Button {
                 model.send("queue_play", ["index": row.index, "key": row.key])
               } label: {
@@ -616,7 +863,6 @@ struct QueueScreen: View {
               }.buttonStyle(.borderless).accessibilityLabel("Play \(row.title)")
                 .accessibilityValue(row.selected ? "Now Playing" : "")
               Button {
-                Divider()
                 if let details = row.details { model.invoke(details.token) }
               } label: {
                 VStack(alignment: .leading, spacing: 5) {
@@ -624,8 +870,8 @@ struct QueueScreen: View {
                   Text(row.subtitle).font(.subheadline).lineLimit(2).foregroundStyle(model.theme.muted)
                 }.frame(maxWidth: .infinity, alignment: .leading)
               }.buttonStyle(.plain)
-            }.padding(.vertical, 6).listRowBackground(
-              row.selected ? model.theme.tint.opacity(0.16) : model.theme.card
+            }.padding(.vertical, 6).listRowInsets(docked ? EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 4) : nil).listRowBackground(
+              row.selected ? model.theme.tint.opacity(0.16) : model.theme.libraryRowBackground(0)
             )
             .swipeActions {
               Button(role: .destructive) {
@@ -674,10 +920,19 @@ struct QueueScreen: View {
             }
           }
       }
-    }.background(model.theme.baseFill)
+  }
+
+  private var phoneQueue: some View {
+    VStack(spacing: 0) {
+      Picker("Queue", selection: historySelection) {
+        Text("Next").tag(false)
+        Text("History").tag(true)
+      }.pickerStyle(.segmented).padding(.horizontal)
+      entries
+    }
       .navigationTitle("Play Queue").navigationBarTitleDisplayMode(.large)
       .toolbar {
-        if !history && (!docked || editMode.isEditing) {
+        if !history {
           ToolbarItem(placement: .topBarLeading) {
             Button(editMode.isEditing ? "Done" : "Edit Queue",
                    systemImage: editMode.isEditing ? "checkmark" : "pencil", action: toggleEditing)
@@ -693,15 +948,62 @@ struct QueueScreen: View {
             queueType
             QueueToolsMenu(
               tools: model.snapshot?.tools ?? [], invoke: model.invoke,
-              edit: docked && !editMode.isEditing ? toggleEditing : nil,
+              edit: nil,
               canEdit: !rows.isEmpty
             ).equatable()
           }
         }
       }
-      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rows.map(\.id))
-      .onChange(of: rows.isEmpty) { _, empty in if empty { editMode = .inactive } }
   }
+
+  private func queueRail(_ visible: Binding<Bool>) -> some View {
+    let open = visible.wrappedValue
+    let clear = model.snapshot?.tools.first(where: { $0.controlId == "queue-tool:ClearQueue" })
+    return VStack(spacing: 0) {
+      ForEach([false, true], id: \.self) { tab in
+        let selected = open && history == tab
+        TabletRailButton(
+          label: tab ? "Listening History" : "Playing Next",
+          symbol: tab ? "clock.arrow.circlepath" : "music.note.list",
+          selected: selected
+        ) {
+          if selected { visible.wrappedValue = false } else { dockHistory?.wrappedValue = tab }
+        }.accessibilityIdentifier(tab ? "tablet-queue-history" : "tablet-queue-next")
+      }
+      Divider().padding(.horizontal, 12).padding(.vertical, 4)
+      TabletRailButton(label: "Settings", symbol: "gearshape") { model.open("settings") }
+      TabletRailButton(label: "Search", symbol: "magnifyingglass") { model.search() }
+      TabletRailButton(label: "Command Palette", symbol: "command") { model.open("palette") }
+      TabletRailButton(label: "Switch Library", symbol: "books.vertical") {
+        model.open("library_picker")
+      }
+      LibraryRadioButton(compact: true)
+      Spacer(minLength: 0)
+      queueType
+      QueueToolsMenu(
+        tools: model.snapshot?.tools ?? [], invoke: model.invoke,
+        edit: editMode.isEditing ? nil : {
+          dockHistory?.wrappedValue = false
+          toggleEditing()
+        },
+        canEdit: !rows.isEmpty,
+        rail: true
+      )
+      if open {
+        TabletRailButton(label: history ? "Clear History" : "Clear Queue", symbol: "trash") {
+          if history { model.send("clear_history") }
+          else if let clear { model.invoke(clear.token) }
+        }
+        .disabled(history ? model.snapshot?.history?.isEmpty != false : clear == nil || clear?.disabled != nil)
+      }
+    }
+    .foregroundStyle(model.theme.text)
+    .frame(width: tabletRailWidth)
+    .background(model.theme.baseFill)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("tablet-queue-rail")
+  }
+
   private func toggleEditing() {
     withAnimation(reduceMotion ? nil : .default) {
       editMode = editMode.isEditing ? .inactive : .active
@@ -725,12 +1027,16 @@ struct QueueScreen: View {
         }
       }
     } label: {
-      Image(systemName: "list.bullet.rectangle").overlay(alignment: .topTrailing) {
+      let icon = Image(systemName: "list.bullet.rectangle").overlay(alignment: .topTrailing) {
         if let mode = model.snapshot?.queueMode, mode != "Manual Queue" {
           Circle().fill(model.theme.tint).frame(width: 6, height: 6).offset(x: 6, y: -4)
         }
       }
-    }.accessibilityLabel("Queue Type")
+      if docked { icon.frame(width: 44, height: 44).contentShape(Rectangle()) }
+      else { icon }
+    }
+      .menuIndicator(.hidden)
+      .accessibilityLabel("Queue Type")
       .accessibilityValue(model.snapshot?.queueMode ?? "Manual Queue")
   }
   private func move(from: Int, to: Int) {
@@ -742,8 +1048,10 @@ private struct QueueToolsMenu: View, Equatable {
   let invoke: (UInt64) -> Void
   let edit: (() -> Void)?
   let canEdit: Bool
+  var rail = false
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.tools == rhs.tools && lhs.canEdit == rhs.canEdit && (lhs.edit == nil) == (rhs.edit == nil)
+    lhs.tools == rhs.tools && lhs.canEdit == rhs.canEdit && lhs.rail == rhs.rail
+      && (lhs.edit == nil) == (rhs.edit == nil)
   }
   var body: some View {
     Menu {
@@ -774,8 +1082,11 @@ private struct QueueToolsMenu: View, Equatable {
         }
       }
     } label: {
-      Image(systemName: "pencil.and.list.clipboard")
+      let icon = Image(systemName: "pencil.and.list.clipboard")
+      if rail { icon.frame(width: 44, height: 44).contentShape(Rectangle()) }
+      else { icon }
     }
+    .menuIndicator(.hidden)
     .accessibilityLabel("Queue Tools")
   }
 }
@@ -811,8 +1122,11 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
     }.withRenderingMode(.alwaysTemplate)
     slider.setThumbImage(thumb, for: .normal)
     slider.setThumbImage(thumb, for: .highlighted)
+    slider.addTarget(context.coordinator, action: #selector(Coordinator.beginSeek), for: .touchDown)
     slider.addTarget(
       context.coordinator, action: #selector(Coordinator.seek(_:)), for: .valueChanged)
+    slider.addTarget(context.coordinator, action: #selector(Coordinator.endSeek),
+      for: [.touchUpInside, .touchUpOutside, .touchCancel])
     return slider
   }
 
@@ -828,14 +1142,17 @@ private struct PlaybackPositionSlider: UIViewRepresentable {
       slider.value = Float(max(0, min(1, player.position / max(1, player.duration))))
     }
     context.coordinator.commit = { fraction in
-      guard player.key != nil else { return }
-      model.send("seek", ["milliseconds": UInt64(max(0, min(1, fraction)) * player.duration)])
+      guard player.key != nil, let mediaId = player.mediaId else { return }
+      model.send("seek", ["media_id": mediaId, "milliseconds": UInt64(max(0, min(1, fraction)) * player.duration)])
     }
   }
 
   final class Coordinator: NSObject {
     var commit: (Double) -> Void = { _ in }
-    @objc func seek(_ slider: UISlider) { commit(Double(slider.value)) }
+    private var trackingCommit: ((Double) -> Void)?
+    @objc func beginSeek() { trackingCommit = commit }
+    @objc func endSeek() { trackingCommit = nil }
+    @objc func seek(_ slider: UISlider) { (trackingCommit ?? commit)(Double(slider.value)) }
   }
 }
 
@@ -879,9 +1196,10 @@ struct PlaybackWaveform: View {
             )
             .accessibilityAdjustableAction { direction in
               let delta: Double = direction == .increment ? 5000 : -5000
+              guard let mediaId = player.mediaId else { return }
               model.send(
                 "seek",
-                ["milliseconds": UInt64(max(0, min(player.duration, player.position + delta)))])
+                ["media_id": mediaId, "milliseconds": UInt64(max(0, min(player.duration, player.position + delta)))])
             }
           PlaybackPositionSlider(player: player)
         }.contentShape(Rectangle())
@@ -902,8 +1220,8 @@ struct PlaybackWaveform: View {
     }
   }
   private func seek(to x: CGFloat, width: CGFloat) {
-    guard player.key != nil, width > 0, player.duration > 0 else { return }
-    model.send("seek", ["milliseconds": UInt64(max(0, min(1, x / width)) * player.duration)])
+    guard player.key != nil, let mediaId = player.mediaId, width > 0, player.duration > 0 else { return }
+    model.send("seek", ["media_id": mediaId, "milliseconds": UInt64(max(0, min(1, x / width)) * player.duration)])
   }
 
 }

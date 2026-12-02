@@ -35,7 +35,7 @@ pub struct Artist {
 }
 
 /// Album metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
     #[serde(default, rename = "Mood")]
@@ -113,7 +113,7 @@ impl Album {
 }
 
 /// Genre tag.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct GenreTag {
     #[serde(default)]
     pub id: Option<u64>,

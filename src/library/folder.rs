@@ -84,6 +84,17 @@ impl FolderItem {
     }
 }
 
+/// Alphabet destinations belong to a specific ordering of a column's rows.
+#[derive(Debug, Default)]
+pub(crate) struct AlphabetCache {
+    pub filter: Option<(u64, usize)>,
+    pub row_count: usize,
+    pub destinations: Vec<(char, usize, usize)>,
+}
+
+pub(crate) type ColumnAlphabet =
+    std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Option<AlphabetCache>>>>;
+
 /// A single column in the Miller columns view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderColumn {
@@ -93,6 +104,8 @@ pub struct FolderColumn {
     pub title: String,
     /// Items in this column
     pub items: Vec<FolderItem>,
+    #[serde(skip)]
+    pub(crate) alphabet: ColumnAlphabet,
     /// Currently selected index
     pub selected_index: usize,
     #[serde(skip)]
@@ -116,6 +129,7 @@ impl FolderColumn {
             key,
             title,
             items,
+            alphabet: Default::default(),
             selected_index: 0,
             selected_set: Default::default(),
             selection_anchor: None,
@@ -139,6 +153,7 @@ impl FolderColumn {
         use rand::seq::SliceRandom;
         self.original_items = Some(self.items.clone());
         let mut rng = rand::rng();
+        self.alphabet.take();
         self.items.shuffle(&mut rng);
         self.selected_index = 0;
     }
@@ -146,6 +161,7 @@ impl FolderColumn {
     /// Restore original order.
     pub fn unshuffle(&mut self) {
         if let Some(items) = self.original_items.take() {
+            self.alphabet.take();
             self.items = items;
         }
         self.selected_index = 0;

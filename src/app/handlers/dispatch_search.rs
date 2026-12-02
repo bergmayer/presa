@@ -376,9 +376,9 @@ pub fn dispatch(
             if let Some(ref results) = state.list_filter.results
                 && let Some(&item_idx) = results.matched_indices.get(state.list_filter.selected)
             {
-                super::key_input::update_filter_column_selection(state, item_idx);
+                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
             }
-            super::key_input::truncate_filter_right_columns(state);
+            crate::app::browse_drill::truncate_filter_right_columns(state);
         }
         SearchAction::FilteredListDown => {
             // Wrap-around at the bottom: Down on the last match
@@ -396,9 +396,9 @@ pub fn dispatch(
             if let Some(ref results) = state.list_filter.results
                 && let Some(&item_idx) = results.matched_indices.get(state.list_filter.selected)
             {
-                super::key_input::update_filter_column_selection(state, item_idx);
+                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
             }
-            super::key_input::truncate_filter_right_columns(state);
+            crate::app::browse_drill::truncate_filter_right_columns(state);
         }
         SearchAction::SelectFilteredItem => {
             // Pick the item to drill: prefer the current filter
@@ -425,7 +425,7 @@ pub fn dispatch(
                     nav.and_then(|n| n.columns.get(col_idx).map(|c| c.selected_index))
                 });
             if let Some(item_idx) = target_idx {
-                super::key_input::update_filter_column_selection(state, item_idx);
+                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
                 // Anchor `focused_column` to the filter target
                 // before dispatching the drill. Without this, the
                 // drill helper reads `selected_item()` off
@@ -462,7 +462,8 @@ pub fn dispatch(
                 state.alphabet_strip_focused = false;
                 state.list_filter.deactivate();
                 state.miller_scroll_manual = false;
-                let drilldown_actions = super::key_input::get_filter_drilldown_actions(state);
+                let drilldown_actions =
+                    crate::app::browse_drill::get_filter_drilldown_actions(state);
                 follow_ups.extend(drilldown_actions);
             }
         }
@@ -576,7 +577,7 @@ pub fn dispatch(
                 Some(n) => n.focused_column,
                 None => return Ok(vec![]),
             };
-            follow_ups.extend(super::key_input::sort_popup::apply_sort_mode(
+            follow_ups.extend(crate::app::view_options::apply_sort_mode(
                 state, col_idx, mode,
             ));
         }
@@ -585,7 +586,7 @@ pub fn dispatch(
                 Some(n) => n.focused_column,
                 None => return Ok(vec![]),
             };
-            follow_ups.extend(super::key_input::sort_popup::toggle_sort_direction(
+            follow_ups.extend(crate::app::view_options::toggle_sort_direction(
                 state, col_idx,
             ));
         }
@@ -770,6 +771,7 @@ pub fn dispatch(
             state
                 .popups
                 .set_artist_radio_picker(Some(crate::app::state::ArtistRadioPickerState {
+                    launch_focused: false,
                     query: String::new(),
                     filtered_artists: state
                         .library
@@ -963,6 +965,7 @@ fn open_collection(
         }
         RecentTarget::Genre => {
             crate::app::navigation_history::record(state);
+            state.library_navigation.open_columns();
             let genre_key = result.key.clone();
             let genre_title = &result.label;
             state.search.query.clear();
@@ -1110,7 +1113,7 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
             state.list_filter.deactivate();
             return;
         };
-        crate::app::tasks::spawn_blocking(move || {
+        let task = crate::app::tasks::spawn_blocking(move || {
             let Some(results) = filter_with_priority_until(
                 &items,
                 &query,
@@ -1129,6 +1132,7 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
                 .into(),
             );
         });
+        state.list_filter.task = Some(crate::app::tasks::TaskLease::new(&task));
         return;
     }
     let nav = match category {
@@ -1159,7 +1163,7 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
     if let Some(key) = &state.revealed_compilation_artist {
         comp_keys.remove(key);
     }
-    crate::app::tasks::spawn_blocking(move || {
+    let task = crate::app::tasks::spawn_blocking(move || {
         let Some(results) = filter_browse_records_until(
             &items,
             &query,
@@ -1179,6 +1183,7 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
             .into(),
         );
     });
+    state.list_filter.task = Some(crate::app::tasks::TaskLease::new(&task));
 }
 
 fn adventure_launcher_search(_event_tx: &mpsc::Sender<Event>, state: &mut AppState) -> Result<()> {

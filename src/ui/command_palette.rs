@@ -81,7 +81,24 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         .iter()
         .filter_map(|&i| state.palette.entries.get(i))
         .map(|e| {
-            let label_w = chunks[2].width.saturating_sub(e.hint.len() as u16 + 2) as usize;
+            let hint = if matches!(
+                e.command,
+                crate::app::state::PaletteCommandKind::AdjustGridArtwork(0)
+            ) {
+                let size = state.browse_nav().map_or(0, |nav| {
+                    usize::from(crate::app::view_options::artwork_size(
+                        state,
+                        nav.focused_column,
+                    ))
+                });
+                let max = usize::from(crate::app::view_options::MAX_GRID_ARTWORK_SIZE);
+                format!("←{}●{}→", "━".repeat(size), "─".repeat(max - size))
+            } else {
+                e.hint.clone()
+            };
+            let label_w = chunks[2]
+                .width
+                .saturating_sub(hint.chars().count() as u16 + 2) as usize;
             let label = if e.label.chars().count() > label_w {
                 let truncated: String = e.label.chars().take(label_w.saturating_sub(1)).collect();
                 format!("{}…", truncated)
@@ -102,7 +119,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
                     },
                 ),
                 Span::raw(pad),
-                Span::styled(e.hint.clone(), Style::default().fg(t.colors.fg_muted)),
+                Span::styled(hint, Style::default().fg(t.colors.fg_muted)),
             ]))
         })
         .collect();

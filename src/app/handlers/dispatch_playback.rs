@@ -19,6 +19,30 @@ pub fn dispatch(
 
     audio: &mut AudioPlayer,
 ) -> Result<Vec<Action>> {
+    let action = match action {
+        PlaybackAction::TogglePlayPause if state.playback.status == PlayStatus::Buffering => {
+            if state.playback.paused_buffering_attempt == Some(state.playback.request_id) {
+                PlaybackAction::Play
+            } else {
+                PlaybackAction::Pause
+            }
+        }
+        PlaybackAction::Play if state.playback.status == PlayStatus::Playing => return Ok(vec![]),
+        PlaybackAction::Pause
+            if !matches!(
+                state.playback.status,
+                PlayStatus::Playing | PlayStatus::Buffering
+            ) =>
+        {
+            return Ok(vec![]);
+        }
+        PlaybackAction::Play | PlaybackAction::Pause
+            if state.playback.status != PlayStatus::Buffering =>
+        {
+            PlaybackAction::TogglePlayPause
+        }
+        other => other,
+    };
     if matches!(
         action,
         PlaybackAction::Stop
@@ -40,7 +64,10 @@ pub fn dispatch(
         state.set_playback_mode(PlaybackMode::None);
 
         state.consecutive_playback_errors = 0;
-        state.seek_drag = None;
+        #[cfg(feature = "terminal-ui")]
+        {
+            state.seek_drag = None;
+        }
         state.volume_drag = false;
 
         let old_queue = std::mem::take(&mut state.queue);
@@ -77,7 +104,9 @@ pub fn dispatch(
 
     match action {
         PlaybackAction::ShowLyrics => {
-            if let Some(track) = state.current_track().cloned() {
+            if crate::app::lyrics::available(state)
+                && let Some(track) = state.current_track().cloned()
+            {
                 crate::app::lyrics::open(state, event_tx, track, true);
             }
         }
@@ -148,6 +177,21 @@ pub fn dispatch(
             state.playback.request_id = audio.playback_id();
             if state.playback.status != PlayStatus::Stopped {
                 state.playback.status = PlayStatus::Paused;
+            }
+        }
+        PlaybackAction::Pause => {
+            state.playback.paused_buffering_attempt = Some(state.playback.request_id);
+            audio.pause();
+        }
+        PlaybackAction::Play => {
+            if state.playback.paused_buffering_attempt == Some(state.playback.request_id) {
+                if audio.has_audio()
+                    && let Err(error) = audio.resume()
+                {
+                    state.set_error(format!("Audio is unavailable: {error}"));
+                } else {
+                    state.playback.paused_buffering_attempt = None;
+                }
             }
         }
         PlaybackAction::TogglePlayPause => match state.playback.status {

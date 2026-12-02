@@ -5,119 +5,9 @@ use crate::app::action::SystemAction;
 use crate::app::event::*;
 use crate::app::{Action, AppState, Event};
 
+use crate::app::analysis_download::{ANALYSIS_DOWNLOAD_TIMEOUT, prepare_analysis_audio};
 use anyhow::Result;
-use futures::StreamExt;
-use std::sync::Arc;
 use tokio::sync::mpsc;
-
-/// Download audio data from a stream URL for analysis (waveform/spectrogram generation).
-const MAX_ANALYSIS_AUDIO_BYTES: usize = 128 * 1024 * 1024;
-const ANALYSIS_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-
-async fn download_audio_for_analysis(
-    prepared_file: Option<crate::library::MediaFile>,
-    stream_url: &str,
-    headers: reqwest::header::HeaderMap,
-    http_client: reqwest::Client,
-    timeout: std::time::Duration,
-    progress: Option<(&LibraryEventSender, &str)>,
-) -> Result<Arc<[u8]>, String> {
-    if let Some(file) = prepared_file {
-        use tokio::io::AsyncReadExt;
-        let input = tokio::fs::File::open(&file.path)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        input
-            .take(MAX_ANALYSIS_AUDIO_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_ANALYSIS_AUDIO_BYTES {
-            return Err("Audio exceeds analysis limit of 128 MiB".into());
-        }
-        report_analysis_progress(progress, crate::app::state::AnalysisProgress::Decoding).await;
-        return Ok(Arc::from(bytes));
-    }
-    let response = http_client
-        .get(stream_url)
-        .timeout(timeout)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("Analysis request failed: {}", e.without_url()))?;
-    if !response.status().is_success() {
-        return Err(format!("Server returned HTTP {}", response.status()));
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_ANALYSIS_AUDIO_BYTES as u64)
-    {
-        return Err(format!(
-            "Audio exceeds analysis limit of {} MiB",
-            MAX_ANALYSIS_AUDIO_BYTES / (1024 * 1024)
-        ));
-    }
-
-    let total = response.content_length();
-    report_analysis_progress(
-        progress,
-        crate::app::state::AnalysisProgress::Downloading { received: 0, total },
-    )
-    .await;
-    let mut reported = std::time::Instant::now();
-    let initial_capacity = response
-        .content_length()
-        .and_then(|length| usize::try_from(length).ok())
-        .unwrap_or(256 * 1024)
-        .min(MAX_ANALYSIS_AUDIO_BYTES);
-    let mut bytes = Vec::with_capacity(initial_capacity);
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
-        .await
-        .map_err(|_| "Analysis download stalled for 20 seconds".to_string())?
-    {
-        let chunk =
-            chunk.map_err(|error| format!("Analysis download failed: {}", error.without_url()))?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_ANALYSIS_AUDIO_BYTES {
-            return Err(format!(
-                "Audio exceeds analysis limit of {} MiB",
-                MAX_ANALYSIS_AUDIO_BYTES / (1024 * 1024)
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-        if reported.elapsed() >= std::time::Duration::from_millis(500) {
-            report_analysis_progress(
-                progress,
-                crate::app::state::AnalysisProgress::Downloading {
-                    received: bytes.len(),
-                    total,
-                },
-            )
-            .await;
-            reported = std::time::Instant::now();
-        }
-    }
-    report_analysis_progress(progress, crate::app::state::AnalysisProgress::Decoding).await;
-    Ok(Arc::from(bytes))
-}
-
-async fn report_analysis_progress(
-    target: Option<(&LibraryEventSender, &str)>,
-    progress: crate::app::state::AnalysisProgress,
-) {
-    if let Some((sender, key)) = target {
-        let _ = sender
-            .send(
-                VisualizerEvent::AnalysisProgress {
-                    track_key: key.to_owned(),
-                    progress,
-                }
-                .into(),
-            )
-            .await;
-    }
-}
 
 /// Publish independent visualizer jobs as each finishes, sharing one audio download.
 async fn publish_analysis(
@@ -320,7 +210,7 @@ pub async fn dispatch(
                             return Ok(vec![]);
                         }
                     };
-                    let stream_headers = Default::default();
+
                     let http_client = navidrome.map(|s| s.client.http()).unwrap_or_default();
                     let task = crate::app::tasks::spawn(async move {
                         let cache_root = crate::config::XdgPaths::new("textamp").cache_dir;
@@ -412,10 +302,9 @@ pub async fn dispatch(
                         } else {
                             None
                         };
-                        let audio_data = match download_audio_for_analysis(
+                        let audio_data = match prepare_analysis_audio(
                             prepared_file,
                             &stream_url,
-                            stream_headers,
                             http_client,
                             ANALYSIS_DOWNLOAD_TIMEOUT,
                             Some((&event_tx, &track_key)),
@@ -555,7 +444,7 @@ pub async fn dispatch(
                                 return Ok(vec![]);
                             }
                         };
-                        let stream_headers = Default::default();
+
                         let http_client = navidrome.map(|s| s.client.http()).unwrap_or_default();
                         let task = crate::app::tasks::spawn(async move {
                             let cache_dir = crate::config::XdgPaths::new("textamp")
@@ -597,10 +486,9 @@ pub async fn dispatch(
                                 }
                             }
 
-                            let audio_data = match download_audio_for_analysis(
+                            let audio_data = match prepare_analysis_audio(
                                 prepared_file,
                                 &stream_url,
-                                stream_headers,
                                 http_client,
                                 ANALYSIS_DOWNLOAD_TIMEOUT,
                                 Some((&event_tx, &track_key)),
@@ -805,10 +693,9 @@ mod analysis_download_tests {
                 .unwrap();
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let result = download_audio_for_analysis(
+        let result = prepare_analysis_audio(
             None,
             &format!("http://{address}/stream?token=private-value"),
-            Default::default(),
             reqwest::Client::new(),
             Duration::from_millis(100),
             None,

@@ -3,6 +3,11 @@ use crate::app::state::View;
 #[derive(Clone, Default)]
 pub struct Player {
     pub active: bool,
+    pub favorite: Option<bool>,
+    pub media_id: u64,
+    pub similar_available: bool,
+    pub similar: Option<std::sync::Arc<Result<Vec<crate::library::models::Track>, String>>>,
+    pub lyrics_available: bool,
     pub fullscreen: bool,
     pub viewer: crate::app::state::DesktopFullscreenView,
     pub repeat: crate::app::state::RepeatMode,
@@ -14,6 +19,7 @@ pub struct Player {
     pub xy: Vec<(f32, f32)>,
     pub meters: crate::app::meters::StudioMeters,
     pub message: String,
+    pub artist_label: String,
     pub station: String,
 }
 #[derive(Default)]
@@ -24,7 +30,7 @@ pub struct Projection {
 pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Player {
     let viewer = state.desktop_player_fullscreen;
     let active = matches!(state.view, View::Queue | View::NowPlaying) || viewer.is_open();
-    let mode = if viewer.is_artwork() && !state.gui_multiple_windows {
+    let mode = if viewer.is_artwork() {
         0
     } else {
         state.visualizer_tab as usize + 1
@@ -35,11 +41,33 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
     }
     let mut model = Player {
         active,
+        media_id: state.playback.preparation_id,
+        similar_available: crate::app::sources::navidrome::recommendations::available(state)
+            && !state.downloads.is_offline(),
+        favorite: state
+            .current_track()
+            .filter(|_| {
+                !state.downloads.is_offline()
+                    && !state.sources.nav_tasks.contains_key("metadata-write")
+            })
+            .and_then(|t| {
+                crate::app::sources::navidrome::commands::favorite_status(
+                    state,
+                    &crate::app::sources::navidrome::commands::FavoriteItem::Track(
+                        t.rating_key.clone(),
+                    ),
+                )
+            }),
+        lyrics_available: crate::app::lyrics::available(state),
         fullscreen: viewer.is_open(),
         viewer,
         repeat: state.queue.repeat,
         mode,
         track: state.current_track().cloned(),
+        artist_label: state
+            .current_track()
+            .map(|track| state.library.compilations.artist_label(track).into_owned())
+            .unwrap_or_default(),
         artwork: projection.artwork.clone(),
         station: state
             .station_starting
@@ -49,7 +77,7 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
             .unwrap_or_default(),
         ..Default::default()
     };
-    if !active && !state.desktop_player_visible && !state.gui_multiple_windows {
+    if !active && !state.desktop_player_visible && !state.desktop_visualizer_window {
         return model;
     }
     model.meters = projection.meters.update(
@@ -76,36 +104,11 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
         }
         2..=3 | 5 => {
             if let Some(data) = state.spectrogram.data().filter(|d| d.frame_count > 0) {
-                match mode {
-                    2 => {
-                        model.spectra.push(data.resample_spectrum(
-                            data.frame_at_position(state.playback.position_ms),
-                            96,
-                        ))
-                    }
-                    3 => {
-                        for frame in 0..192 {
-                            model
-                                .spectra
-                                .push(data.resample_spectrum(frame * data.frame_count / 192, 64));
-                        }
-                    }
-                    5 => {
-                        for row in 0..32 {
-                            let age = (31 - row) as u64 * 12_000 / 31;
-                            let bins = if age > state.playback.position_ms {
-                                vec![0; 64]
-                            } else {
-                                data.resample_spectrum(
-                                    data.frame_at_position(state.playback.position_ms - age),
-                                    64,
-                                )
-                            };
-                            model.spectra.push(bins);
-                        }
-                    }
-                    _ => {}
-                }
+                model.spectra = crate::app::visualization::spectral_frames(
+                    data,
+                    state.visualizer_tab,
+                    state.playback.position_ms,
+                );
             } else {
                 model.message = state.spectrogram.error().cloned().unwrap_or_else(|| {
                     if state.spectrogram.generating() {
@@ -152,25 +155,6 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
 #[cfg(test)]
 mod projection_tests {
     use super::{Projection, project};
-
-    #[test]
-    fn detached_visualizer_retains_waveform_when_player_is_closed_or_showing_artwork() {
-        let mut state = crate::app::AppState::new();
-        state.gui_multiple_windows = true;
-        state.waveform.succeed(crate::media::WaveformData {
-            track_key: "track".into(),
-            duration_ms: 1000,
-            bins: vec![0.5; 8],
-            version: 1,
-            created_at: 0,
-        });
-        let mut cache = Projection::default();
-        assert!(!project(&state, &mut cache).waveform.is_empty());
-        state.desktop_player_fullscreen = crate::app::state::DesktopFullscreenView::Artwork;
-        let model = project(&state, &mut cache);
-        assert!(!model.waveform.is_empty());
-        assert!(model.viewer.is_artwork());
-    }
 
     #[test]
     fn idle_visualizers_have_no_placeholder_prompt() {

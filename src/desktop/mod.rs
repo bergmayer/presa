@@ -44,14 +44,14 @@ mod text_session;
 mod theme;
 mod theme_preview;
 mod views;
-mod workflows;
+
 mod workspace;
 use crate::app::{action::PlaybackAction, state::PaletteCommandKind};
 use engine::{Command, Engine, Snapshot};
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Icon,
+    button::Button,
     menu::ContextMenuExt,
     slider::{SliderEvent, SliderState},
 };
@@ -65,7 +65,6 @@ gpui_kit::actions!(
         Palette,
         Library,
         NowPlaying,
-        Visualizer,
         Settings,
         PlayPause,
         MoveUp,
@@ -76,7 +75,6 @@ gpui_kit::actions!(
         ActivateFollowing,
         Minimize,
         CloseWindow,
-        ResetView,
         Hide,
         HideOthers,
         ShowAll,
@@ -96,15 +94,7 @@ fn native_menus_for_snapshot(snapshot: &Snapshot) -> Vec<Menu> {
     } else {
         menu_catalog::menus(&snapshot.menu_commands)
     };
-    if snapshot.separate_player
-        && snapshot.presentation.active() == Some(crate::app::launch::WindowedMode::Gui)
-        && let Some(window) = menus.iter_mut().find(|menu| menu.name == "Window")
-    {
-        let index = window.items.iter().position(|item| matches!(item, MenuItem::Action { action, .. } if action.as_any().is::<NowPlaying>())).map_or(window.items.len(), |index| index+1);
-        window
-            .items
-            .insert(index, MenuItem::action("Visualizer", Visualizer));
-    }
+
     commands::check_view_options(&mut menus, &snapshot.view_options);
     menus
 }
@@ -184,274 +174,107 @@ impl Render for QueueDrag {
         gpui_kit::component::label::Label::new(self.label.clone()).p_2()
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WindowRole {
-    Library,
-    NowPlaying,
-    Queue,
-    Visualizer,
-}
-impl WindowRole {
-    fn index(self) -> usize {
-        match self {
-            Self::Library => 0,
-            Self::NowPlaying => 1,
-            Self::Queue => 2,
-            Self::Visualizer => 4,
-        }
-    }
-}
-/// Cascade new native windows within the usable display bounds.
-fn cascade_bounds(preferred: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
-    let mut bounds = Bounds::centered(None, preferred, cx);
-    let offset = px((cx.windows().len() % 8) as f32 * 28.);
-    if let Some(display) = cx.primary_display() {
-        let visible = display.visible_bounds();
-        bounds.origin.x = (bounds.origin.x + offset)
-            .min(visible.origin.x + visible.size.width - preferred.width)
-            .max(visible.origin.x);
-        bounds.origin.y = (bounds.origin.y + offset)
-            .min(visible.origin.y + visible.size.height - preferred.height)
-            .max(visible.origin.y);
-    }
-    bounds
+#[derive(Clone)]
+struct PlaylistDrag {
+    generation: u64,
+    label: String,
+    addition: crate::app::sources::navidrome::playlist_edit::Addition,
 }
 
-const SETTINGS_WINDOW: usize = 3;
-type SettingsWindow = (AnyWindowHandle, Entity<settings::ConnectionSettings>);
-#[derive(Clone, Default)]
-struct WindowRegistry {
-    settings_editor: std::rc::Rc<std::cell::RefCell<Option<SettingsWindow>>>,
-    documents: std::rc::Rc<std::cell::RefCell<[Option<AnyWindowHandle>; 5]>>,
-    workflows: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AnyWindowHandle>>>,
+impl PlaylistDrag {
+    fn add_to(&self, playlist: String) -> Command {
+        use crate::app::sources::navidrome::{NavAction, commands};
+        Command::GuardedActions {
+            generation: self.generation,
+            target: None,
+            actions: vec![
+                NavAction::Command(commands::Command::Append {
+                    playlist,
+                    addition: self.addition.clone(),
+                })
+                .into(),
+            ],
+        }
+    }
 }
-/// Foreground ownership survives document projections that omit other windows' content.
-enum HandoffWindow {
-    Workflow(String),
-    Settings,
-    Library,
-}
-impl HandoffWindow {
-    fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
-        if let Some(surface) = &snapshot.surface {
-            Some(if snapshot.separate_player {
-                Self::Workflow(surface.id.clone())
-            } else {
-                Self::Library
-            })
+
+impl Render for PlaylistDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::AnimationExt;
+        let preview = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .max_w(px(280.))
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Plus)
+                    .size_4()
+                    .text_color(cx.theme().primary),
+            )
+            .child(div().truncate().child(self.label.clone()));
+        if cx.reduce_motion() {
+            preview.into_any_element()
         } else {
-            snapshot.settings_progress.as_ref().map(|_| Self::Settings)
+            preview
+                .with_animation(
+                    "playlist-drag-lift",
+                    gpui::Animation::new(std::time::Duration::from_millis(130)),
+                    |preview, progress| preview.opacity(0.65 + 0.35 * progress),
+                )
+                .into_any_element()
         }
     }
 }
-impl WindowRegistry {
-    fn activate_handoff_window(&self, target: Option<HandoffWindow>, cx: &mut App) {
-        let handle = match target {
-            Some(HandoffWindow::Workflow(id)) => self.workflows.borrow().get(&id).copied(),
-            Some(HandoffWindow::Settings) => self
-                .settings_editor
-                .borrow()
-                .as_ref()
-                .map(|(handle, _)| *handle),
-            Some(HandoffWindow::Library) => self.borrow()[WindowRole::Library.index()],
-            None => None,
-        };
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-        }
-    }
+
+use crate::app::windowed_presentation::Workspace as PlayerPage;
+type SettingsEditor = Entity<settings::ConnectionSettings>;
+#[derive(Clone, Default)]
+struct MainWindow {
+    settings_editor: std::rc::Rc<std::cell::RefCell<Option<SettingsEditor>>>,
+    main: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>>,
 }
-impl std::ops::Deref for WindowRegistry {
-    type Target = std::cell::RefCell<[Option<AnyWindowHandle>; 5]>;
-    fn deref(&self) -> &Self::Target {
-        &self.documents
-    }
-}
-/// Native window coordination continues when no document window is visible.
-fn monitor_windows(
-    engine: std::sync::Arc<Engine>,
-    windows: WindowRegistry,
-    desktop: Entity<Desktop>,
-    cx: &mut App,
-) {
+fn monitor_playlist_file_requests(engine: std::sync::Arc<Engine>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        let mut requests = (0, 0, 0);
-        let mut queue_request = 0;
-        let mut queue_multi = false;
-        let mut surface_request = 0;
-        let mut surface_id = None;
-        let mut menus = None;
-        let mut playlist_files = std::collections::HashSet::new();
-        let mut presentation_identity = engine.snapshot.borrow().presentation.identity();
+        let mut last_prompt = None;
         let mut updates = engine.snapshot.clone();
         while updates.changed().await.is_ok() {
             cx.update(|cx| {
-                if engine.snapshot.borrow().presentation.active()
-                    == Some(crate::app::launch::WindowedMode::Text)
-                {
+                let snapshot = updates.borrow();
+                if snapshot.presentation.active() == Some(crate::app::launch::WindowedMode::Text) {
                     return;
                 }
+                let prompt = snapshot
+                    .surface
+                    .as_ref()
+                    .filter(|model| model.playlist_file.is_some());
+                if let Some(model) = prompt
+                    && last_prompt.as_ref() != Some(&model.id)
                 {
-                    let snapshot = engine.snapshot.borrow();
-                    let models: Vec<_> = snapshot
-                        .surfaces
-                        .iter()
-                        .chain(snapshot.surface.iter())
-                        .filter(|model| model.playlist_file.is_some())
-                        .collect();
-                    playlist_files.retain(|id| models.iter().any(|model| &model.id == id));
-                    for model in models {
-                        if playlist_files.insert(model.id.clone()) {
-                            surface_view::prompt_playlist_file(model, engine.commands.clone(), cx);
-                        }
-                    }
+                    surface_view::prompt_playlist_file(model, engine.commands.clone(), cx);
                 }
-                let queue_snapshot = engine.snapshot.borrow().clone();
-                let returning_from_text =
-                    presentation_identity != queue_snapshot.presentation.identity();
-                presentation_identity = queue_snapshot.presentation.identity();
-                if queue_snapshot.queue_request != queue_request
-                    || queue_snapshot.separate_player != queue_multi
-                {
-                    queue_request = queue_snapshot.queue_request;
-                    queue_multi = queue_snapshot.separate_player;
-                    if queue_snapshot.separate_player && queue_snapshot.queue_open {
-                        let _ = open_desktop_window(
-                            engine.clone(),
-                            windows.clone(),
-                            WindowRole::Queue,
-                            cx,
-                        );
-                    }
-                }
-                let library_open = windows.borrow()[WindowRole::Library.index()]
-                    .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok());
-                if library_open {
-                    if returning_from_text {
-                        windows.activate_handoff_window(
-                            HandoffWindow::from_snapshot(&queue_snapshot),
-                            cx,
-                        );
-                    }
-                    let snapshot = engine.snapshot.borrow();
-                    requests = (
-                        snapshot.player_window_request,
-                        snapshot.settings_request,
-                        snapshot.library_window_request,
-                    );
-                    surface_request = snapshot.surface_request;
-                    surface_id = snapshot.surface.as_ref().map(|model| model.id.clone());
-                    return;
-                }
-                let snapshot = engine.snapshot.borrow().clone();
-                let menu_state = (
-                    snapshot.separate_player,
-                    snapshot.radio_commands.clone(),
-                    snapshot.view_options.clone(),
-                    menu_catalog::signature(&snapshot.menu_commands),
-                );
-                if menus.as_ref() != Some(&menu_state) {
-                    cx.set_menus(native_menus_for_snapshot(&snapshot));
-                    menus = Some(menu_state);
-                }
-                if !snapshot.separate_player {
-                    let _ = open_desktop_window(
-                        engine.clone(),
-                        windows.clone(),
-                        WindowRole::Library,
-                        cx,
-                    );
-                    return;
-                }
-                let mut workflows = windows.workflows.borrow_mut();
-                workflows.retain(|id, handle| {
-                    if snapshot.surfaces.iter().any(|model| &model.id == id) {
-                        true
-                    } else {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                        false
-                    }
-                });
-                for model in snapshot
-                    .surfaces
-                    .iter()
-                    .filter(|model| model.playlist_file.is_none())
-                {
-                    if !workflows.contains_key(&model.id) {
-                        match surface_view::open_native(
-                            model.clone(),
-                            engine.commands.clone(),
-                            engine.snapshot.clone(),
-                            cx,
-                        ) {
-                            Ok(handle) => {
-                                workflows.insert(model.id.clone(), handle);
-                            }
-                            Err(error) => tracing::error!(%error,"Open workflow window"),
-                        }
-                    }
-                }
-                let active = snapshot.surface.as_ref().map(|model| model.id.clone());
-                if (snapshot.surface_request != surface_request || active != surface_id)
-                    && let Some(handle) = active.as_ref().and_then(|id| workflows.get(id))
-                {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                }
-                surface_id = active;
-                surface_request = snapshot.surface_request;
-                drop(workflows);
-                if snapshot.library_window_request != requests.2 {
-                    let _ = open_desktop_window(
-                        engine.clone(),
-                        windows.clone(),
-                        WindowRole::Library,
-                        cx,
-                    );
-                }
-                if snapshot.player_window_request != requests.0 {
-                    let _ = open_player_windows(engine.clone(), windows.clone(), cx);
-                }
-                if snapshot.settings_request != requests.1 {
-                    desktop.update(cx, |desktop, cx| {
-                        if desktop.snapshot.presentation.active()
-                            == Some(crate::app::launch::WindowedMode::Text)
-                        {
-                            desktop.command(PaletteCommandKind::OpenSettings);
-                        } else {
-                            desktop.open_settings(cx);
-                        }
-                    });
-                }
-                requests = (
-                    snapshot.player_window_request,
-                    snapshot.settings_request,
-                    snapshot.library_window_request,
-                );
+                last_prompt = prompt.map(|model| model.id.clone());
             });
         }
         cx.update(|cx| cx.quit());
     })
     .detach();
 }
-fn open_player_windows(
-    engine: std::sync::Arc<Engine>,
-    windows: WindowRegistry,
-    cx: &mut App,
-) -> anyhow::Result<()> {
-    open_desktop_window(engine.clone(), windows.clone(), WindowRole::Visualizer, cx)?;
-    open_desktop_window(engine, windows, WindowRole::NowPlaying, cx)?;
-    Ok(())
-}
 
 fn open_desktop_window(
     engine: std::sync::Arc<Engine>,
-    windows: WindowRegistry,
-    role: WindowRole,
+    windows: MainWindow,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<Desktop>)> {
-    let existing = windows.borrow()[role.index()];
+    let existing = *windows.main.borrow();
     if let Some(handle) = existing {
-        // Existing windows retain their own selection, scroll and focus state.
         if let Ok(entity) = handle.update(cx, |root, window, cx| {
             window.activate_window();
             root.downcast::<gpui_kit::base::Root>()
@@ -466,69 +289,30 @@ fn open_desktop_window(
         }
     }
     let registry = windows.clone();
-    let commands = engine.commands.clone();
-    let closing_engine = engine.clone();
     let (handle, entity) = open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some(
-                    match role {
-                        WindowRole::Library => "Textamp — Library",
-                        WindowRole::NowPlaying => "Textamp — Now Playing",
-                        WindowRole::Queue => "Textamp — Play Queue",
-                        WindowRole::Visualizer => "Textamp — Visualizer",
-                    }
-                    .into(),
-                ),
+                title: Some("Textamp".into()),
                 ..gpui_kit::component::TitleBar::title_bar_options()
             }),
-            show: role == WindowRole::NowPlaying
-                || !std::env::args().any(|arg| arg == "--settings")
-                || !engine.snapshot.borrow().separate_player,
-            window_min_size: Some(if role == WindowRole::Queue {
-                size(px(320.), px(240.))
-            } else {
-                size(px(260.), px(140.))
-            }),
-            window_bounds: Some(WindowBounds::Windowed(cascade_bounds(
-                if role == WindowRole::Queue {
-                    size(px(360.), px(640.))
-                } else if role == WindowRole::Visualizer {
-                    size(px(960.), px(420.))
-                } else if role == WindowRole::NowPlaying {
-                    size(px(840.), px(550.))
-                } else {
-                    size(px(1180.), px(780.))
-                },
+            window_min_size: Some(size(px(260.), px(140.))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1180.), px(780.)),
                 cx,
             ))),
             ..gpui_kit::component::TitleBar::window_options()
         },
         cx,
         |window, cx| {
-            #[cfg(target_os = "macos")]
-            if role == WindowRole::Library {
-                native_presentation::register(window);
-            }
-            if role == WindowRole::NowPlaying {
-                let _ = commands.try_send(Command::PlayerWindowVisible(true));
-            }
-            window.on_window_should_close(cx, move |_, cx| {
-                if !closing_engine.snapshot.borrow().separate_player {
-                    cx.quit();
-                    return false;
-                }
-                if role == WindowRole::NowPlaying {
-                    let _ = commands.try_send(Command::PlayerWindowVisible(false));
-                } else if role == WindowRole::Queue {
-                    let _ = commands.try_send(Command::QueueWindowClosed);
-                }
-                true
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                false
             });
-            cx.new(|cx| Desktop::new(engine, role, registry, window, cx))
+            cx.new(|cx| Desktop::new(engine, PlayerPage::Library, registry, window, cx))
         },
     )?;
-    windows.borrow_mut()[role.index()] = Some(handle);
+    *windows.main.borrow_mut() = Some(handle);
     Ok((handle, entity))
 }
 /// Ownership of a Kit dialog and its acknowledgement by application state.
@@ -595,11 +379,10 @@ struct Desktop {
     syncing_filter: bool,
     filter_expected: String,
     pending_centered_rows: std::collections::HashMap<String, usize>,
-    grid_widths: std::collections::HashMap<String, Pixels>,
+    grid_layouts: std::collections::HashMap<String, motion::GridLayout>,
     initial_column_height: Pixels,
     engine: std::sync::Arc<Engine>,
-    role: WindowRole,
-    presentation: WindowRole,
+    presentation: PlayerPage,
     library_size: Size<Pixels>,
     arrow_repeat: navigation::ArrowRepeat,
     rapid_navigation: bool,
@@ -610,7 +393,7 @@ struct Desktop {
         std::collections::VecDeque<(u64, std::collections::HashMap<String, Point<Pixels>>)>,
     sidebar_scroll: ScrollHandle,
     details_scroll: ScrollHandle,
-    windows: WindowRegistry,
+    windows: MainWindow,
     snapshot: Snapshot,
     applied_theme: Option<crate::app::theme::ThemeName>,
     focus: FocusHandle,
@@ -622,7 +405,9 @@ struct Desktop {
     volume_expected: f32,
     visualizer_bounds: Option<Bounds<Pixels>>,
     mini_return_size: Option<Size<Pixels>>,
-    show_visualizer: bool,
+    mini_return_focus: FocusHandle,
+    tool_windows: std::collections::HashMap<&'static str, AnyWindowHandle>,
+    detached_lyrics: bool,
     sheet_size: Size<Pixels>,
     queue_width: Pixels,
     sheet_header_height: Pixels,
@@ -644,8 +429,6 @@ struct Desktop {
     layout_epoch: u64,
     scroll_pin: Option<String>,
     queue_focused: bool,
-    scroll_activity: std::collections::HashMap<String, (std::time::Instant, Pixels)>,
-    letter_shortcuts: Option<(String, std::time::Instant)>,
     _subscriptions: Vec<Subscription>,
     radio_browser: Option<Entity<surface_view::SurfaceView>>,
     player_reader: Option<Entity<surface_view::SurfaceView>>,
@@ -655,7 +438,7 @@ struct Desktop {
     transport_art: Option<std::sync::Arc<Image>>,
     inspector_art: Option<std::sync::Arc<Image>>,
     image_cache: std::cell::RefCell<std::collections::HashMap<String, std::sync::Arc<Image>>>,
-    visible_rows: std::collections::HashMap<String, (std::ops::Range<usize>, usize, u64)>,
+    visible_rows: std::collections::HashMap<String, (Vec<(usize, String)>, usize, u64)>,
     _refresh: Task<()>,
 }
 impl Desktop {
@@ -676,8 +459,8 @@ impl Desktop {
         snapshot
             .columns
             .get(column)
-            .and_then(|c| self.grid_widths.get(&c.identity))
-            .map_or(2, |width| filter::columns_for_width(f32::from(*width)))
+            .and_then(|c| self.grid_layouts.get(&c.identity))
+            .map_or(2, |layout| layout.columns)
     }
     fn grid(&self, snapshot: &Snapshot, column: usize) -> crate::app::view_options::AlbumGrid {
         filter::grid(snapshot, column, self.grid_columns_for(snapshot, column))
@@ -685,8 +468,8 @@ impl Desktop {
 
     fn new(
         engine: std::sync::Arc<Engine>,
-        role: WindowRole,
-        windows: WindowRegistry,
+        role: PlayerPage,
+        windows: MainWindow,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -827,14 +610,9 @@ impl Desktop {
                 && this.snapshot.presentation.active()
                     == Some(crate::app::launch::WindowedMode::Gui)
                 && this.snapshot.presentation.pending().is_none()
-                && matches!(this.role, WindowRole::Library | WindowRole::NowPlaying)
             {
-                let role = if this.snapshot.separate_player {
-                    this.role
-                } else {
-                    this.presentation
-                };
-                let workspace = if role == WindowRole::NowPlaying {
+                let role = this.presentation;
+                let workspace = if role == PlayerPage::NowPlaying {
                     crate::app::windowed_presentation::Workspace::NowPlaying
                 } else {
                     crate::app::windowed_presentation::Workspace::Library
@@ -875,7 +653,7 @@ impl Desktop {
             syncing_filter: false,
             filter_expected: String::new(),
             pending_centered_rows: Default::default(),
-            grid_widths: Default::default(),
+            grid_layouts: Default::default(),
             initial_column_height: window.viewport_size().height,
             inspector_art: None,
             transport_art: None,
@@ -887,7 +665,6 @@ impl Desktop {
             player_devices: None,
             overlay: OverlayHost::Closed,
             engine: engine.clone(),
-            role,
             presentation: role,
             library_size: size(px(1180.), px(780.)),
             arrow_repeat: navigation::ArrowRepeat::default(),
@@ -901,10 +678,10 @@ impl Desktop {
             windows,
             snapshot: Snapshot {
                 theme: initial_theme,
-                separate_player: engine.snapshot.borrow().separate_player,
+
                 settings_request: engine.snapshot.borrow().settings_request,
-                player_window_request: engine.snapshot.borrow().player_window_request,
-                library_window_request: engine.snapshot.borrow().library_window_request,
+                player_reveal_generation: engine.snapshot.borrow().player_reveal_generation,
+                library_reveal_generation: engine.snapshot.borrow().library_reveal_generation,
                 ..Default::default()
             },
             applied_theme: Some(initial_theme),
@@ -917,7 +694,9 @@ impl Desktop {
             volume_expected: 0.,
             visualizer_bounds: None,
             mini_return_size: None,
-            show_visualizer: true,
+            mini_return_focus: cx.focus_handle().tab_stop(true),
+            tool_windows: Default::default(),
+            detached_lyrics: false,
             sheet_size: size(
                 window.viewport_size().width,
                 (window.viewport_size().height
@@ -952,8 +731,6 @@ impl Desktop {
             layout_epoch: 0,
             scroll_pin: None,
             queue_focused: false,
-            scroll_activity: Default::default(),
-            letter_shortcuts: None,
             _subscriptions: subscriptions,
             _refresh: refresh,
         }
@@ -988,7 +765,6 @@ impl Desktop {
             }
         }
         let first_graphical_frame = !self.initial_window_ready
-            && self.role == WindowRole::Library
             && snapshot.presentation.pending().is_none()
             && snapshot.presentation.active() == Some(crate::app::launch::WindowedMode::Gui);
         if first_graphical_frame && let Some(identity) = snapshot.presentation.identity() {
@@ -1001,21 +777,20 @@ impl Desktop {
                 });
             });
         }
+        if snapshot.view_reset_generation != self.snapshot.view_reset_generation {
+            self.reset_panel_sizes(cx);
+        }
         if let Some(visible) = snapshot.sidebar_visible {
             self.sidebar_visible = visible;
         }
         let returning_from_text = self.snapshot.presentation.active()
             == Some(crate::app::launch::WindowedMode::Text)
             && snapshot.presentation.active() == Some(crate::app::launch::WindowedMode::Gui);
-        let handoff_window = returning_from_text
-            .then(|| HandoffWindow::from_snapshot(&snapshot))
-            .flatten();
         if let Some(identity) = snapshot.presentation.identity() {
             self.engine.commands.observe(identity);
         }
         #[cfg(target_os = "macos")]
-        if self.role == WindowRole::Library {
-            native_presentation::register(window);
+        {
             use crate::app::launch::WindowedMode;
             if let Some(preparation) = snapshot.presentation.pending() {
                 if native_presentation::modal_active() {
@@ -1028,30 +803,13 @@ impl Desktop {
                         WindowedMode::Text => {
                             if self.presentation_feedback != Some(preparation.identity) {
                                 let settings_editor = self.windows.settings_editor.borrow().clone();
-                                if let Some((handle, editor)) = settings_editor {
-                                    let staged = if handle == window.window_handle() {
+                                if let Some(editor) = settings_editor {
+                                    if let Err(error) =
                                         editor.update(cx, |editor, cx| editor.handoff(window, cx))
-                                    } else {
-                                        handle
-                                            .update(cx, |_, window, cx| {
-                                                editor.update(cx, |editor, cx| {
-                                                    editor.handoff(window, cx)
-                                                })
-                                            })
-                                            .and_then(|result| result)
-                                    };
-                                    if let Err(error) = staged {
-                                        tracing::warn!(%error, "Keep the current presentation until Settings is preserved");
+                                    {
+                                        tracing::warn!(%error, "Could not preserve Settings");
                                         return;
                                     }
-                                }
-                                if self
-                                    .windows
-                                    .settings_editor
-                                    .borrow()
-                                    .as_ref()
-                                    .is_some_and(|(handle, _)| *handle == window.window_handle())
-                                {
                                     window.close_dialog(cx);
                                     self.windows.settings_editor.borrow_mut().take();
                                 }
@@ -1148,7 +906,6 @@ impl Desktop {
             if snapshot.presentation.active() == Some(WindowedMode::Text) {
                 if self.snapshot.presentation.active() != Some(WindowedMode::Text) {
                     self.suspended_dialogs = Some(window.suspend_dialogs(cx));
-                    native_presentation::suspend(true);
                 }
                 if let Some(frame) = snapshot.text_frame.clone() {
                     if self
@@ -1201,7 +958,6 @@ impl Desktop {
                 return;
             }
             if self.snapshot.presentation.active() == Some(WindowedMode::Text) {
-                native_presentation::suspend(false);
                 self.text_surface = None;
                 self.focus.focus(window, cx);
                 if let Some(dialogs) = self.suspended_dialogs.take() {
@@ -1235,98 +991,27 @@ impl Desktop {
                 self.jump_viewports.pop_front();
             }
         }
-        if self.role == WindowRole::Visualizer && !snapshot.separate_player {
-            window.remove_window();
-            return;
-        }
-        if snapshot.separate_player {
-            let artwork_viewer = snapshot.player.viewer.is_artwork();
-            match self.role {
-                WindowRole::Library => snapshot.player.fullscreen = false,
-                WindowRole::NowPlaying if !artwork_viewer => snapshot.player.fullscreen = false,
-                WindowRole::Visualizer => {
-                    snapshot.player.fullscreen &= !artwork_viewer;
-                }
-                _ => {}
-            }
-        }
-        if self.role == WindowRole::Queue {
-            snapshot.player.fullscreen = false;
-            snapshot.player.viewer = crate::app::state::DesktopFullscreenView::Closed;
-        }
-        if self.role == WindowRole::Queue && (!snapshot.separate_player || !snapshot.queue_open) {
-            window.remove_window();
-            return;
-        }
-        if self.role == WindowRole::NowPlaying && !snapshot.separate_player {
-            let _ = open_desktop_window(
-                self.engine.clone(),
-                self.windows.clone(),
-                WindowRole::Library,
-                cx,
-            );
-            window.remove_window();
-            return;
-        }
-        let entering_multiple_windows = self.role == WindowRole::Library
-            && snapshot.separate_player
-            && snapshot.presentation.active() == Some(crate::app::launch::WindowedMode::Gui)
-            && snapshot.presentation.pending().is_none()
-            && (first_graphical_frame || returning_from_text || !self.snapshot.separate_player);
-        if matches!(self.role, WindowRole::Library | WindowRole::NowPlaying)
-            && (snapshot.player_window_request != self.snapshot.player_window_request
-                || entering_multiple_windows)
-        {
-            if !snapshot.separate_player {
-                self.presentation = if snapshot.sheet_browser {
-                    self.sheet_sidebar_root =
-                        snapshot.sheet_root_request == Some(snapshot.player_window_request);
-                    WindowRole::Library
-                } else {
-                    WindowRole::NowPlaying
-                };
-                window.activate_window();
-            } else if self.role == WindowRole::NowPlaying {
-                window.activate_window();
+        if snapshot.player_reveal_generation != self.snapshot.player_reveal_generation {
+            self.presentation = if snapshot.sheet_browser {
+                self.sheet_sidebar_root =
+                    snapshot.sheet_root_request == Some(snapshot.player_reveal_generation);
+                PlayerPage::Library
             } else {
-                let _ = open_player_windows(self.engine.clone(), self.windows.clone(), cx);
-            }
+                PlayerPage::NowPlaying
+            };
+            window.activate_window();
         }
-        if snapshot.library_window_request != self.snapshot.library_window_request {
-            if !snapshot.separate_player {
-                self.presentation = WindowRole::Library;
+        if snapshot.library_reveal_generation != self.snapshot.library_reveal_generation {
+            {
+                self.presentation = PlayerPage::Library;
                 if player::is_mini(window.viewport_size()) {
                     window.resize(self.library_size);
                 }
                 window.activate_window();
-            } else if self.role == WindowRole::Library {
-                window.activate_window();
-            } else {
-                let _ = open_desktop_window(
-                    self.engine.clone(),
-                    self.windows.clone(),
-                    WindowRole::Library,
-                    cx,
-                );
             }
         }
-        if self.role == WindowRole::Library
-            && self.snapshot.separate_player
-            && !snapshot.separate_player
-        {
-            self.presentation = match snapshot.presentation.workspace() {
-                Some(crate::app::windowed_presentation::Workspace::NowPlaying) => {
-                    WindowRole::NowPlaying
-                }
-                _ => WindowRole::Library,
-            };
-        }
-        snapshot.player.active = if snapshot.separate_player {
-            self.role
-        } else {
-            self.presentation
-        } != WindowRole::Library;
-        if !snapshot.queue_open && !snapshot.separate_player {
+        snapshot.player.active = self.presentation != PlayerPage::Library;
+        if !snapshot.queue_open {
             self.queue_focused = false;
         }
         if self.snapshot.workspace.is_some()
@@ -1335,15 +1020,7 @@ impl Desktop {
         {
             self.focus.focus(window, cx);
         }
-        if snapshot.player.active {
-            if snapshot.separate_player {
-                snapshot.surface = None;
-                snapshot.section = "Now Playing".into();
-                snapshot.filter = Default::default();
-                snapshot.columns.clear();
-                snapshot.preview = None;
-            }
-        }
+
         if snapshot.generation != self.snapshot.generation {
             self.column_layout = None;
             self.pane_targets.clear();
@@ -1454,17 +1131,14 @@ impl Desktop {
                 .focus(window, cx);
         }
         if snapshot.radio_commands != self.snapshot.radio_commands
-            || snapshot.separate_player != self.snapshot.separate_player
+            || false
             || snapshot.view_options != self.snapshot.view_options
             || menu_catalog::signature(&snapshot.menu_commands)
                 != menu_catalog::signature(&self.snapshot.menu_commands)
         {
             cx.set_menus(native_menus_for_snapshot(&snapshot));
         }
-        if self.role == WindowRole::Library
-            && (snapshot.settings_request != self.snapshot.settings_request
-                || self.settings_host_needs_update(&snapshot, cx))
-        {
+        if snapshot.settings_request != self.snapshot.settings_request {
             self.open_settings(cx);
         }
         if self.applied_theme != Some(snapshot.theme) {
@@ -1509,7 +1183,7 @@ impl Desktop {
             self.volume_slider
                 .update(cx, |s, cx| s.set_value(snapshot.volume, window, cx));
         }
-        self.grid_widths.retain(|key, _| {
+        self.grid_layouts.retain(|key, _| {
             snapshot
                 .columns
                 .iter()
@@ -1555,7 +1229,7 @@ impl Desktop {
                             || current.selected != previous.selected
                     },
                 ));
-        if (jump_changed || restoring) && self.role == WindowRole::Library {
+        if jump_changed || restoring {
             self.queue_focused = false;
             self.focus.focus(window, cx);
         }
@@ -1628,26 +1302,32 @@ impl Desktop {
                 && snapshot.filter.query.is_empty())
         {
             self.scroll_pin = None;
-            if let Some(column) = snapshot.columns.get(snapshot.focused_column)
+            let jump = (snapshot.navigation_origin == browser::Origin::AlphabetJump)
+                .then_some(snapshot.alphabet_scroll)
+                .flatten();
+            let target_column = jump.map_or(snapshot.focused_column, |(column, _)| column);
+            if let Some(column) = snapshot.columns.get(target_column)
                 && let Some(handle) = self.scroll_handles.get(&column.identity)
             {
-                let selected = filter::indices(&snapshot, snapshot.focused_column)
+                let selected = filter::indices(&snapshot, target_column)
                     .and_then(|indices| indices.iter().position(|row| *row == column.selected))
                     .unwrap_or(column.selected);
-                let row = if column.album_info_selected {
+                let row = if let Some((_, position)) = jump {
+                    position + filter::header_count(&snapshot, target_column)
+                } else if column.album_info_selected {
                     0
                 } else {
-                    selected + filter::header_count(&snapshot, snapshot.focused_column)
+                    selected + filter::header_count(&snapshot, target_column)
                 };
                 if column.artist_header.is_some() || column.album_page.is_some() {
                     self.pending_centered_rows
                         .insert(column.identity.clone(), row);
                 } else if snapshot.navigation_origin == browser::Origin::AlphabetJump {
-                    let row = self.grid(&snapshot, snapshot.focused_column).band(row);
+                    let row = self.grid(&snapshot, target_column).band(row);
                     handle.scroll_to_item_strict(row, ScrollStrategy::Center);
                 } else {
                     handle.scroll_to_item(
-                        self.grid(&snapshot, snapshot.focused_column).band(row),
+                        self.grid(&snapshot, target_column).band(row),
                         ScrollStrategy::Nearest,
                     );
                 }
@@ -1694,84 +1374,39 @@ impl Desktop {
             }
         }
         use gpui_kit::component::scroll::ScrollbarHandle;
-        let now = std::time::Instant::now();
-        for (identity, handle) in &self.scroll_handles {
-            let offset = handle.offset().y;
-            if let Some((last, previous)) =
-                self.scroll_activity.insert(identity.clone(), (now, offset))
-            {
-                let seconds = now.duration_since(last).as_secs_f32();
-                let distance = f32::from(offset - previous).abs();
-                if distance > 60.
-                    && seconds > 0.
-                    && distance / seconds > 650.
-                    && snapshot
-                        .columns
-                        .iter()
-                        .any(|c| c.identity == *identity && c.alphabet_ascending.is_some())
-                {
-                    self.letter_shortcuts = Some((
-                        identity.clone(),
-                        now + std::time::Duration::from_millis(1400),
-                    ));
-                }
-            }
-        }
-        self.scroll_activity
-            .retain(|key, _| self.scroll_handles.contains_key(key));
-        if self
-            .letter_shortcuts
-            .as_ref()
-            .is_some_and(|(_, until)| now > *until)
         {
-            self.letter_shortcuts = None;
-        }
-        let mut workflow_windows = self.windows.workflows.borrow_mut();
-        if snapshot.separate_player && self.role == WindowRole::Library {
-            if let Some(previous) = self.overlay.begin_dismissal() {
-                let _ = previous.update(cx, |_, window, cx| window.close_dialog(cx));
-                self.overlay = OverlayHost::Closed;
-            }
-            workflow_windows.retain(|id, handle| {
-                if snapshot.surfaces.iter().any(|model| &model.id == id) {
-                    true
-                } else {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    false
-                }
-            });
-            for model in snapshot
-                .surfaces
-                .iter()
-                .filter(|model| model.playlist_file.is_none())
+            if self.detached_lyrics
+                && let Some(model) = snapshot.surface.as_ref().filter(|s| s.lyrics.is_some())
             {
-                if !workflow_windows.contains_key(&model.id) {
-                    match surface_view::open_native(
-                        model.clone(),
-                        self.engine.commands.clone(),
-                        self.engine.snapshot.clone(),
-                        cx,
-                    ) {
-                        Ok(handle) => {
-                            workflow_windows.insert(model.id.clone(), handle);
+                if !self.tool_windows.contains_key("Lyrics") {
+                    let model = model.clone();
+                    let commands = self.engine.commands.clone();
+                    let updates = self.engine.snapshot.clone();
+                    match open_window(player::tool_options("Lyrics", cx), cx, |window, cx| {
+                        let id = model.id.clone();
+                        let port = commands.clone();
+                        cx.new(|cx| {
+                            cx.on_release(move |_, _| {
+                                let _ = port.try_send(Command::CloseSurface(id));
+                            })
+                            .detach();
+                            surface_view::SurfaceView::new(
+                                model, false, commands, updates, window, cx,
+                            )
+                        })
+                    }) {
+                        Ok((handle, _)) => {
+                            self.tool_windows.insert("Lyrics", handle);
                         }
-                        Err(error) => tracing::error!(%error,"Open workflow window"),
+                        Err(err) => {
+                            tracing::warn!("Opening Lyrics window failed: {err}");
+                            self.detached_lyrics = false;
+                        }
                     }
                 }
-            }
-            if (snapshot.surface_request != self.snapshot.surface_request
-                || snapshot.surface.as_ref().map(|model| &model.id)
-                    != self.snapshot.surface.as_ref().map(|model| &model.id))
-                && let Some(handle) = snapshot
-                    .surface
-                    .as_ref()
-                    .and_then(|model| workflow_windows.get(&model.id))
-            {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-            }
-        } else if !snapshot.separate_player {
-            for (_, handle) in workflow_windows.drain() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            } else if let Some(handle) = self.tool_windows.remove("Lyrics") {
+                self.detached_lyrics = false;
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
             }
             let dock_reader = (snapshot.player.active || snapshot.sheet_browser)
                 && self.mini_return_size.is_none();
@@ -1779,7 +1414,9 @@ impl Desktop {
                 .surface
                 .as_ref()
                 .filter(|model| {
-                    model.playlist_file.is_none() && !(dock_reader && model.player_reader)
+                    model.playlist_file.is_none()
+                        && !(dock_reader && model.player_reader)
+                        && !(self.detached_lyrics && model.lyrics.is_some())
                 })
                 .map(|model| model.id.clone());
             let reopen_requested =
@@ -1793,7 +1430,9 @@ impl Desktop {
                     }
                 }
                 if let Some(model) = snapshot.surface.clone().filter(|model| {
-                    model.playlist_file.is_none() && !(dock_reader && model.player_reader)
+                    model.playlist_file.is_none()
+                        && !(dock_reader && model.player_reader)
+                        && !(self.detached_lyrics && model.lyrics.is_some())
                 }) {
                     let commands = self.engine.commands.clone();
                     let updates = self.engine.snapshot.clone();
@@ -1836,9 +1475,9 @@ impl Desktop {
         {
             sheet.update(model);
         }
-        drop(workflow_windows);
+
         if returning_from_text {
-            self.windows.activate_handoff_window(handoff_window, cx);
+            window.activate_window();
         }
         self.snapshot = snapshot;
         cx.notify();
@@ -1855,17 +1494,13 @@ impl Desktop {
             });
         }
     }
-    fn reset_view(&mut self, cx: &mut Context<Self>) {
-        let _ = self.engine.commands.try_send(Command::Action(
-            crate::app::action::NavigationAction::ResetDesktopPanels.into(),
-        ));
+    fn reset_panel_sizes(&mut self, cx: &mut Context<Self>) {
         self.sidebar_width = px(motion::SIDEBAR_WIDTH);
         self.queue_width = px(motion::SIDEBAR_WIDTH);
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.column_layout = None;
         self.column_scroll = ScrollHandle::new();
         self.sidebar_scroll = ScrollHandle::new();
-        self.letter_shortcuts = None;
         cx.notify();
     }
     fn sheet_open(&self) -> bool {
@@ -1914,34 +1549,16 @@ impl Render for Desktop {
         }
         self.sample_column_motion(window, cx);
         let mini = self.mini_return_size.is_some()
-            || matches!(self.role, WindowRole::Library | WindowRole::NowPlaying)
-                && self.snapshot.player.active
-                && player::is_mini(window.viewport_size());
+            || self.snapshot.player.active && player::is_mini(window.viewport_size());
         if !mini && !player::is_mini(window.viewport_size()) {
             self.library_size = window.viewport_size();
         }
-        let single = self.role != WindowRole::Queue && !self.snapshot.separate_player && !mini;
-        let workspace = if self.role == WindowRole::Queue {
-            div()
-                .size_full()
-                .flex()
-                .child(div().flex_1().min_w_0().child(self.queue_panel(cx)))
-                .child(
-                    div()
-                        .w(px(motion::SIDEBAR_RAIL_WIDTH))
-                        .child(self.queue_shortcuts(window, cx)),
-                )
-                .into_any_element()
-        } else if self.snapshot.player.fullscreen {
+        let workspace = if self.snapshot.player.fullscreen {
             self.fullscreen_workspace(cx)
-        } else if self.role == WindowRole::Visualizer {
-            self.player_content(false, cx)
         } else if mini {
             self.mini_player(window, cx)
-        } else if single {
-            self.single_player_workspace(window, cx)
         } else {
-            self.workspace(window, cx).into_any_element()
+            self.single_player_workspace(window, cx)
         };
         let workspace = if self.snapshot.theme == crate::app::theme::ThemeName::BrushedAluminum
             && !self.snapshot.player.fullscreen
@@ -1950,15 +1567,9 @@ impl Render for Desktop {
         } else {
             workspace
         };
-        let mut transport =
-            (self.role != WindowRole::Queue && !mini && !single && !self.snapshot.player.active)
-                .then(|| self.transport(false, cx).into_any_element());
-        let integrated_transport =
-            self.role == WindowRole::Library && !mini && !self.snapshot.player.fullscreen;
+        let integrated_transport = !mini && !self.snapshot.player.fullscreen;
         let workspace = if integrated_transport {
-            let bar = transport
-                .take()
-                .unwrap_or_else(|| self.transport(true, cx).into_any_element());
+            let bar = self.transport(true, cx).into_any_element();
             let controls = div()
                 .relative()
                 .flex_none()
@@ -1984,30 +1595,7 @@ impl Render for Desktop {
         } else {
             workspace
         };
-        let titlebar = if matches!(self.role, WindowRole::Queue | WindowRole::Visualizer) {
-            gpui_kit::component::TitleBar::new()
-                .child(if self.role == WindowRole::Visualizer {
-                    "Visualizer"
-                } else {
-                    "Play Queue"
-                })
-                .into_any_element()
-        } else if mini {
-            gpui_kit::component::TitleBar::new()
-                .child(
-                    Button::new("mini-expand")
-                        .ghost()
-                        .small()
-                        .icon(gpui_kit::component::Icon::new(
-                            gpui_kit::assets::IconName::Maximize2,
-                        ))
-                        .tooltip("Show Full Now Playing")
-                        .on_click(cx.listener(|this, _, window, cx| this.leave_mini(window, cx))),
-                )
-                .into_any_element()
-        } else {
-            self.titlebar(cx).into_any_element()
-        };
+        let titlebar = self.titlebar(cx).into_any_element();
         self.drawn_presentation = self.snapshot.presentation.identity();
         div()
             .size_full()
@@ -2019,25 +1607,8 @@ impl Render for Desktop {
                 window.minimize_window();
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                if !this.snapshot.separate_player {
-                    cx.quit();
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.role == WindowRole::NowPlaying {
-                    let _ = this
-                        .engine
-                        .commands
-                        .try_send(Command::PlayerWindowVisible(false));
-                } else if this.role == WindowRole::Queue {
-                    let _ = this.engine.commands.try_send(Command::QueueWindowClosed);
-                }
-                window.remove_window();
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|this, _: &ResetView, _, cx| {
-                this.reset_view(cx);
+            .on_action(cx.listener(|_, _: &CloseWindow, _, cx| {
+                cx.quit();
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, item: &ItemCommand, _, _| {
@@ -2094,10 +1665,6 @@ impl Render for Desktop {
                         None => return,
                     },
                 };
-                if code == KeyCode::Esc && this.role == WindowRole::Queue {
-                    let _ = this.engine.commands.try_send(Command::QueueWindowClosed);
-                    return;
-                }
                 if code == KeyCode::Esc && this.queue_focused {
                     let _ = this.engine.commands.try_send(Command::ToggleQueue);
                     return;
@@ -2148,6 +1715,10 @@ impl Render for Desktop {
                 });
             }))
             .on_action(cx.listener(|this, _: &Activate, window, cx| {
+                if this.mini_return_size.is_some() && this.mini_return_focus.is_focused(window) {
+                    this.leave_mini(window, cx);
+                    return;
+                }
                 if !this.focus.is_focused(window)
                     && !this
                         .pane_focus
@@ -2306,7 +1877,7 @@ impl Render for Desktop {
                 if !queue && !library && this.pane_focus.step(true, true, window, cx) {
                     return;
                 }
-                if this.queue_focused || this.role == WindowRole::Queue {
+                if this.queue_focused {
                     this.queue_focused = false;
                     cx.notify();
                     return;
@@ -2336,7 +1907,7 @@ impl Render for Desktop {
                 if !queue && !library && this.pane_focus.step(false, true, window, cx) {
                     return;
                 }
-                if this.queue_focused || this.role == WindowRole::Queue {
+                if this.queue_focused {
                     this.pane_focus.step(false, false, window, cx);
                     return;
                 }
@@ -2431,7 +2002,7 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .key_context("Textamp")
             .on_action(cx.listener(|this, _: &keyboard::NextFocus, window, cx| {
-                if window.has_active_dialog(cx) {
+                if window.has_active_dialog(cx) || this.mini_return_size.is_some() {
                     window.focus_next(cx);
                     cx.stop_propagation();
                 } else {
@@ -2445,7 +2016,7 @@ impl Render for Desktop {
             }))
             .on_action(
                 cx.listener(|this, _: &keyboard::PreviousFocus, window, cx| {
-                    if window.has_active_dialog(cx) {
+                    if window.has_active_dialog(cx) || this.mini_return_size.is_some() {
                         window.focus_prev(cx);
                         cx.stop_propagation();
                     } else {
@@ -2483,7 +2054,6 @@ impl Render for Desktop {
                         .unwrap_or(&event.keystroke.key);
                     if this.snapshot.player.active
                         && !this.queue_focused
-                        && this.role != WindowRole::Queue
                         && let Some(mode) = text
                             .chars()
                             .next()
@@ -2521,6 +2091,11 @@ impl Render for Desktop {
                 if !this.focus.is_focused(window)
                     && !this
                         .pane_focus
+                        .handle(keyboard::Pane::Transport)
+                        .contains_focused(window, cx)
+                    && !this.seek_focus.is_focused(window)
+                    && !this
+                        .pane_focus
                         .handle(keyboard::Pane::Library)
                         .is_focused(window)
                     && !this
@@ -2551,11 +2126,9 @@ impl Render for Desktop {
                     .overflow_hidden()
                     .child(workspace),
             )
-            .when_some(transport, |root, transport| root.child(transport))
-            .when(
-                !integrated_transport && !mini && self.role != WindowRole::Queue,
-                |root| root.child(self.status_strip(false, cx)),
-            )
+            .when(!integrated_transport && !mini, |root| {
+                root.child(self.status_strip(false, cx))
+            })
             .into_any_element()
     }
 }
@@ -2578,16 +2151,11 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
         .with_assets(assets::AllAssets)
         .with_quit_mode(gpui::QuitMode::Explicit);
     let engine = std::sync::Arc::new(engine);
-    let windows = WindowRegistry::default();
+    let windows = MainWindow::default();
     let reopen_engine = engine.clone();
     let reopen_windows = windows.clone();
     application.on_reopen(move |cx| {
-        let _ = open_desktop_window(
-            reopen_engine.clone(),
-            reopen_windows.clone(),
-            WindowRole::Library,
-            cx,
-        );
+        let _ = open_desktop_window(reopen_engine.clone(), reopen_windows.clone(), cx);
     });
     application.run(move |cx| {
         tracing::info!("Initializing GPUI");
@@ -2645,11 +2213,6 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
                 "cmd-s",
                 settings::SaveConnectionForm,
                 Some("TextampSettings"),
-            ),
-            KeyBinding::new(
-                "enter",
-                Activate,
-                Some("Textamp && !TextampSlider && !Input"),
             ),
             KeyBinding::new(
                 "cmd-enter",
@@ -2847,9 +2410,8 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
         cx.set_menus(native_menus_for_snapshot(&engine.snapshot.borrow()));
         let settings_only = std::env::args().any(|arg| arg == "--settings");
         let (_, desktop) =
-            open_desktop_window(engine.clone(), windows.clone(), WindowRole::Library, cx)
-                .expect("open Textamp");
-        monitor_windows(engine.clone(), windows, desktop.clone(), cx);
+            open_desktop_window(engine.clone(), windows.clone(), cx).expect("open Textamp");
+        monitor_playlist_file_requests(engine.clone(), cx);
 
         if settings_only {
             desktop.update(cx, |desktop, cx| desktop.open_settings(cx));
@@ -2862,21 +2424,6 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
                     .commands
                     .try_send(Command::RadioByName(action.name.clone()));
             });
-        });
-        let visualizer_engine = engine.clone();
-        let visualizer_windows = desktop.read(cx).windows.clone();
-        cx.on_action(move |_: &Visualizer, cx| {
-            if visualizer_engine.snapshot.borrow().separate_player
-                && visualizer_engine.snapshot.borrow().presentation.active()
-                    == Some(crate::app::launch::WindowedMode::Gui)
-            {
-                let _ = open_desktop_window(
-                    visualizer_engine.clone(),
-                    visualizer_windows.clone(),
-                    WindowRole::Visualizer,
-                    cx,
-                );
-            }
         });
         let cycle_commands = engine.commands.clone();
         cx.on_action(move |_: &CycleApplicationMode, _| {
@@ -2914,11 +2461,7 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
             let _ = native_engine
                 .commands
                 .try_send(Command::RememberPalette(native.key()));
-            let palette = snapshot
-                .surface
-                .as_ref()
-                .filter(|surface| surface.palette)
-                .or_else(|| snapshot.surfaces.iter().find(|surface| surface.palette));
+            let palette = snapshot.surface.as_ref().filter(|surface| surface.palette);
             let origin = if palette.is_some() {
                 cx.try_global::<menu_catalog::Origin>().cloned()
             } else {
@@ -2952,42 +2495,16 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
                 desktop.command(action.command());
             });
         });
-        let layout = desktop.clone();
-        cx.on_action(move |_: &ResetView, cx| {
-            layout.update(cx, |desktop, cx| desktop.reset_view(cx));
-        });
         let navigation = desktop.clone();
         cx.on_action(move |_: &Library, cx| {
-            let desktop = navigation.clone();
-            cx.defer(move |cx| {
-                desktop.update(cx, |desktop, cx| {
-                    let _ = open_desktop_window(
-                        desktop.engine.clone(),
-                        desktop.windows.clone(),
-                        WindowRole::Library,
-                        cx,
-                    );
-                    desktop.command(PaletteCommandKind::GotoLibrary)
-                });
+            navigation.update(cx, |desktop, _| {
+                desktop.command(PaletteCommandKind::GotoLibrary)
             });
         });
         let navigation = desktop.clone();
         cx.on_action(move |_: &NowPlaying, cx| {
-            let desktop = navigation.clone();
-            cx.defer(move |cx| {
-                desktop.update(cx, |desktop, cx| {
-                    let _ = open_desktop_window(
-                        desktop.engine.clone(),
-                        desktop.windows.clone(),
-                        if desktop.engine.snapshot.borrow().separate_player {
-                            WindowRole::NowPlaying
-                        } else {
-                            WindowRole::Library
-                        },
-                        cx,
-                    );
-                    desktop.command(PaletteCommandKind::GotoNowPlaying)
-                });
+            navigation.update(cx, |desktop, _| {
+                desktop.command(PaletteCommandKind::GotoNowPlaying)
             });
         });
         let desktop_settings = desktop.clone();
@@ -3050,5 +2567,5 @@ fn provider_logo(provider: crate::services::web_search::Provider) -> impl gpui::
     };
     let image = player::image_from_bytes(bytes, crate::app::state::ArtworkMode::Auto)
         .expect("bundled provider PNG");
-    gpui::img(image).size(gpui::px(20.))
+    gpui::img(image).size(gpui::px(24.)).flex_shrink_0()
 }

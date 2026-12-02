@@ -266,7 +266,7 @@ fn render_albums(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: R
             };
             let line2 = Line::from(Span::styled(format!("     {}", artist_display), line2_fg));
 
-            ListItem::new(Text::from(vec![line1, line2])).style(item_bg)
+            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
         })
         .collect();
 
@@ -379,7 +379,7 @@ fn render_tracks(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: R
             ));
             let line2 = Line::from(Span::styled(format!("     {}", subtitle_display), line2_fg));
 
-            ListItem::new(Text::from(vec![line1, line2])).style(item_bg)
+            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
         })
         .collect();
 
@@ -490,7 +490,7 @@ fn render_artists(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: 
             let line1 = Line::from(Span::styled(format!(" {}", title_display), line1_fg));
             let line2 = Line::from(Span::styled(format!("     {}", genre_display), line2_fg));
 
-            ListItem::new(Text::from(vec![line1, line2])).style(item_bg)
+            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
         })
         .collect();
 

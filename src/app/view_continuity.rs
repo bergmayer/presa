@@ -46,6 +46,7 @@ impl BrowseAnchors {
     }
 }
 /// Capture terminal feedback after rendering without retaining terminal geometry.
+#[cfg(feature = "terminal-ui")]
 pub fn capture_terminal(state: &AppState) -> BrowseAnchors {
     let columns = state
         .hit_regions

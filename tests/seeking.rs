@@ -47,7 +47,7 @@ fn exercise_drag(state: &mut AppState, area: Rect) {
         ),
         60_000 * middle as u64 / (area.width - 1) as u64,
     );
-    assert_eq!(state.seek_drag, Some(area));
+    assert_eq!(state.seek_drag, Some((area, state.playback.preparation_id)));
     // Crossing rows must not switch between the waveform and transport scales.
     assert_seek(
         mouse(state, MouseEventKind::Drag(MouseButton::Left), area.x, 0),
@@ -77,6 +77,10 @@ fn exercise_drag(state: &mut AppState, area: Rect) {
         )
         .is_empty()
     );
+    let down = MouseEventKind::Down(MouseButton::Left);
+    assert!(!mouse(state, down, area.x + middle, area.y).is_empty());
+    state.playback.preparation_id += 1;
+    assert!(mouse(state, MouseEventKind::Up(MouseButton::Left), area.x, 41).is_empty());
 }
 
 #[test]

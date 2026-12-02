@@ -95,6 +95,9 @@ pub fn menus(commands: &[Command]) -> Vec<Menu> {
         items: vec![],
     })
     .collect();
+    use app::view_options;
+    let mut options = Vec::new();
+    let mut options_position = None;
     for item in commands {
         let Some(key) = app::command_history::key(&item.entry.command) else {
             continue;
@@ -110,7 +113,21 @@ pub fn menus(commands: &[Command]) -> Vec<Menu> {
         if let MenuItem::Action { disabled, .. } = &mut leaf {
             *disabled = item.disabled;
         }
-        insert(&mut menu.items, tail, leaf);
+        let option_group = view_options::command_option(&item.entry.command)
+            .map(|option| (view_options::group(option), view_options::order(option)))
+            .or_else(|| {
+                matches!(
+                    item.entry.command,
+                    app::state::PaletteCommandKind::AdjustGridArtwork(_)
+                )
+                .then_some((view_options::Group::View, usize::MAX))
+            });
+        if let Some((group, order)) = option_group {
+            options_position.get_or_insert(menu.items.len());
+            options.push((group, order, leaf));
+        } else {
+            insert(&mut menu.items, tail, leaf);
+        }
     }
     let app = &mut menus[0].items;
     let quit = app.iter().position(|item| matches!(item, MenuItem::Action {action,..} if action.as_any().downcast_ref::<Invoke>().is_some_and(|invoke|invoke.key == "Quit"))).map(|index|app.remove(index));
@@ -140,8 +157,29 @@ pub fn menus(commands: &[Command]) -> Vec<Menu> {
         MenuItem::action("Select All", input::SelectAll),
     ]);
     let view = &mut menus[3].items;
+    if let Some(position) = options_position {
+        options.sort_by_key(|(_, order, _)| *order);
+        for (offset, group) in [view_options::Group::Sort, view_options::Group::View]
+            .into_iter()
+            .enumerate()
+        {
+            let items = options
+                .extract_if(.., |(candidate, _, _)| *candidate == group)
+                .map(|(_, _, item)| item)
+                .collect();
+            view.insert(
+                position + offset,
+                MenuItem::submenu(Menu {
+                    name: group.label().into(),
+                    disabled: false,
+                    items,
+                }),
+            );
+        }
+    }
+
     view.insert(0, MenuItem::action("Command Palette", super::Palette));
-    view.insert(0, MenuItem::action("Reset View", super::ResetView));
+
     #[cfg(target_os = "macos")]
     menus[7].items.push(MenuItem::action(
         "Audio Player…",

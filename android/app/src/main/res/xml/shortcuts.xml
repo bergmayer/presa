@@ -1,0 +1,8 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="search" android:icon="@drawable/search" android:shortcutShortLabel="@string/search_shortcut">
+        <intent android:action="org.textamp.mobile.SEARCH" android:targetPackage="org.textamp.mobile" android:targetClass="org.textamp.mobile.PhoneActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="random_album_radio" android:icon="@drawable/radio" android:shortcutShortLabel="@string/radio_shortcut">
+        <intent android:action="org.textamp.mobile.RANDOM_ALBUM_RADIO" android:targetPackage="org.textamp.mobile" android:targetClass="org.textamp.mobile.PhoneActivity"/>
+    </shortcut>
+</shortcuts>

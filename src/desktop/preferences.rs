@@ -138,7 +138,7 @@ mod tests {
         let pages = project(&state);
         let page = pages
             .iter()
-            .find(|page| page.page == SettingsPage::Audio)
+            .find(|page| page.page == SettingsPage::Behavior)
             .unwrap();
         assert!(page.items.iter().all(|item| item.label != "Sound Output"));
         let item = page

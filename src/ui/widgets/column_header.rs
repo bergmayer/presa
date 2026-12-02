@@ -265,6 +265,7 @@ pub fn render(frame: &mut Frame, state: &RenderState<'_>) {
                 ColumnControl::Next => "▹ ",
                 ColumnControl::Play => "▷ ",
                 ColumnControl::Add => "+ ",
+                ColumnControl::SavePlaylist => "▣ ",
                 ColumnControl::PlaylistEdit => {
                     if state
                         .browse_nav()

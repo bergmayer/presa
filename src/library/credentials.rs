@@ -36,6 +36,28 @@ pub fn load_source(provider: &str, id: &str) -> Result<Option<Zeroizing<String>>
         .map(|mut value| Zeroizing::new(value.take())))
 }
 
+/// Move a folder-scoped AudioMuse secret in a single private-file replacement.
+pub(crate) fn migrate_analysis_folder(
+    old_key: &str,
+    account_key: &str,
+    use_connection: bool,
+) -> Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let path = crate::config::XdgPaths::new("textamp")
+        .data_dir
+        .join("audiomuse-credentials.toml");
+    let mut credentials = read(&path)?;
+    let Some(password) = credentials.remove(old_key) else {
+        return Ok(());
+    };
+    if use_connection {
+        credentials.insert(account_key.into(), password);
+    }
+    let text = Zeroizing::new(toml::to_string(&credentials)?);
+    write_private_file(&path, text.as_bytes())?;
+    Ok(())
+}
+
 pub fn save(id: &str, password: SecretString) -> Result<()> {
     save_source("folder", id, password)
 }

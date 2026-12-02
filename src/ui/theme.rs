@@ -118,6 +118,29 @@ impl Theme {
         }
     }
 
+    pub fn library_row(&self, position: usize) -> Style {
+        if position.is_multiple_of(2) {
+            return Style::default();
+        }
+        if self.name == ThemeName::BrushedAluminum {
+            return Style::default().bg(Color::Rgb(242, 246, 252));
+        }
+        let rgb = |color| match color {
+            Color::Rgb(r, g, b) => Some([r, g, b]),
+            Color::Black => Some([0; 3]),
+            Color::White => Some([255; 3]),
+            _ => None,
+        };
+        if let Some((bg, fg)) = rgb(self.colors.bg_primary).zip(rgb(self.colors.fg_primary)) {
+            let [r, g, b] = crate::app::theme_palette::mix(bg, fg, 0.07);
+            Style::default().bg(Color::Rgb(r, g, b))
+        } else {
+            Style::default()
+                .bg(self.colors.bg_highlight)
+                .fg(self.colors.fg_secondary)
+        }
+    }
+
     /// Get the theme name.
     pub fn name(&self) -> ThemeName {
         self.name

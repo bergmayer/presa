@@ -6,19 +6,9 @@ use crate::app::state::{PaletteCommandKind, PlaybackMode, View};
 use crate::app::{Action, AppState};
 use crate::library::station::{Station, StationKind};
 
-pub(super) fn nav_key(source: &crate::navidrome::Source, folder: &Option<String>) -> String {
-    serde_json::to_string(&(
-        "navidrome",
-        &source.id,
-        &source.url,
-        &source.username,
-        folder,
-    ))
-    .expect("string tuple")
-}
 pub fn choice_key(choice: &LibraryChoice, _state: &AppState) -> Option<String> {
     match choice {
-        LibraryChoice::Navidrome { source, folder, .. } => Some(nav_key(source, folder)),
+        LibraryChoice::Navidrome { source } => Some(source.analysis_key(None)),
         _ => None,
     }
 }
@@ -33,7 +23,7 @@ pub fn enabled(state: &AppState) -> bool {
     }
     let key = match &state.sources.active {
         ActiveSource::Folder(_) | ActiveSource::None => return false,
-        ActiveSource::Navidrome(s) => nav_key(&s.source, &s.client.folder),
+        ActiveSource::Navidrome(s) => s.source.analysis_key(s.client.folder.as_deref()),
     };
     !state.sources.sonic_disabled_libraries.contains(&key)
 }

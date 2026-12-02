@@ -209,7 +209,9 @@ fn begin(
         title: station.title.clone(),
         continue_playback,
     });
-    state.set_view(View::Queue);
+    if state.library_playback_view.is_none() {
+        state.set_view(View::Queue);
+    }
     launch(tx, state, station, false, seed);
 }
 pub fn refill(tx: &mpsc::Sender<Event>, state: &mut AppState) {

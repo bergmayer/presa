@@ -46,6 +46,44 @@ async fn album_details_requests_similar_music_once_for_its_own_seed() {
         .track_pane_similar
         .insert("album-seed".into(), Ok(vec![]));
     assert!(tick(&mut state).is_empty());
+    assert!(
+        textamp::app::details::project(&state)
+            .unwrap()
+            .similar
+            .is_none()
+    );
+}
+
+#[test]
+fn album_biography_skips_generic_credits_but_keeps_named_performers() {
+    let state = common::navidrome_state();
+    for (name, eligible) in [
+        (" Various Artists ", false),
+        ("v/a", false),
+        ("Unknown Artist", false),
+        ("Various Artists Orchestra", true),
+    ] {
+        let track = Track {
+            grandparent_title: Some(name.into()),
+            grandparent_rating_key: Some("credit".into()),
+            ..Default::default()
+        };
+        let mut column = BrowseColumn::new_with_tracks("Album", vec![], vec![track]);
+        column.play_all_row = Some(PlayAllRow::Album {
+            rating_key: "release".into(),
+            title: "Album".into(),
+        });
+        assert_eq!(
+            textamp::app::details::album_artist(&state, &column).is_some(),
+            eligible,
+            "{name}"
+        );
+        assert_eq!(
+            textamp::app::details::album_bio(&state, &column).is_some(),
+            eligible,
+            "{name}"
+        );
+    }
 }
 
 fn state(category: BrowseCategory) -> AppState {
@@ -72,6 +110,30 @@ fn state(category: BrowseCategory) -> AppState {
         nav.focused_column = 0;
     }
     state
+}
+
+#[test]
+fn album_track_subtitles_show_guests_in_an_ordinary_album() {
+    let mut state = state(BrowseCategory::Library);
+    for (artist, expected) in [("Artist", false), ("Guest Credit", true)] {
+        let col = &mut state.artist_nav.columns[0];
+        let tracks = std::sync::Arc::make_mut(&mut col.tracks);
+        tracks[1].original_title = Some(artist.into());
+        col.items = BrowseItem::from_tracks(tracks);
+        let screen = draw_at_height(&mut state, 48);
+        let first = screen.find("First").expect("first track row");
+        let second = screen.find("Second").expect("second track row");
+        assert_eq!(
+            screen[first..second].contains("Artist"),
+            expected,
+            "{screen}"
+        );
+        assert_eq!(
+            screen[second..].contains("Guest Credit"),
+            expected,
+            "{screen}"
+        );
+    }
 }
 
 fn album_with_recommendations() -> AppState {
@@ -239,7 +301,7 @@ fn artist_biography_completion_preserves_the_album_cursor() {
             is_placeholder: false,
         })
         .to_vec();
-    column.tracks.clear();
+    column.tracks = Default::default();
     column.selected_index = 1;
     column.artist_header = Some(ArtistInfoDetails {
         artist_key: "artist".into(),
@@ -352,7 +414,8 @@ fn an_empty_biography_keeps_its_reader_and_the_album_search_button() {
         details::album_bio, dispatch::handle_core_event, event::UiEvent, state::ArtistBioPopup,
     };
     let mut state = state(BrowseCategory::Library);
-    state.artist_nav.columns[0].tracks[0].grandparent_rating_key = Some("artist".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].grandparent_rating_key =
+        Some("artist".into());
     let label = |s: &AppState| album_bio(s, &s.artist_nav.columns[0]).unwrap().label;
     assert_eq!(label(&state), "Search Google");
     state.popups.set_artist_bio(Some(ArtistBioPopup {
@@ -400,7 +463,8 @@ fn open_album_switches_from_search_to_the_completed_artist_biography() {
     };
     let mut state = state(BrowseCategory::Library);
     state.web_search_provider = textamp::services::web_search::Provider::DuckDuckGo;
-    state.artist_nav.columns[0].tracks[0].grandparent_rating_key = Some("artist".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].grandparent_rating_key =
+        Some("artist".into());
     let header = |id| ArtistInfoDetails {
         artist_key: "artist".into(),
         artist_name: "Artist".into(),
@@ -460,7 +524,8 @@ fn open_album_switches_from_search_to_the_completed_artist_biography() {
 fn terminal_album_exposes_biography_play_and_album_info_together() {
     use textamp::app::column_controls::ColumnControl;
     let mut state = state(BrowseCategory::Library);
-    state.artist_nav.columns[0].tracks[0].grandparent_rating_key = Some("artist".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].grandparent_rating_key =
+        Some("artist".into());
     let mut artist = BrowseColumn::new("Artist", vec![]);
     artist.artist_header = Some(textamp::app::state::ArtistInfoDetails {
         artist_key: "artist".into(),
@@ -514,7 +579,7 @@ fn terminal_album_exposes_biography_play_and_album_info_together() {
 #[test]
 fn track_detail_uses_only_distinct_art_and_includes_embedded_lyrics() {
     let mut state = state(BrowseCategory::Library);
-    let track = &mut state.artist_nav.columns[0].tracks[0];
+    let track = &mut std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0];
     track.thumb = Some("album-cover".into());
     track.parent_thumb = track.thumb.clone();
     track.lyrics = Some("First line\nSecond line".into());
@@ -526,7 +591,7 @@ fn track_detail_uses_only_distinct_art_and_includes_embedded_lyrics() {
     state.track_pane_focused = true;
     let screen = draw(&mut state);
     assert!(screen.contains("Second line"));
-    state.artist_nav.columns[0].tracks[0].lyrics =
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].lyrics =
         Some(format!("{}\nFinal lyric", "Verse\n".repeat(25)));
     let screen = draw(&mut state);
     assert!(!screen.contains("Final lyric"));
@@ -535,13 +600,15 @@ fn track_detail_uses_only_distinct_art_and_includes_embedded_lyrics() {
         draw(&mut state);
     }
     assert!(draw(&mut state).contains("Final lyric"));
-    state.artist_nav.columns[0].tracks[0].thumb = Some("single-cover".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].thumb =
+        Some("single-cover".into());
     assert!(
         textamp::app::details::project(&state)
             .unwrap()
             .track_artwork
     );
-    state.artist_nav.columns[0].tracks[0].parent_rating_key = Some("album".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].parent_rating_key =
+        Some("album".into());
     state.artwork.grid_cache.insert("one".into(), vec![1, 2]);
     state.artwork.grid_cache.insert("album".into(), vec![1, 2]);
     assert!(
@@ -646,7 +713,7 @@ async fn album_details_keyboard_opens_metadata_and_returns_without_playing() {
 #[test]
 fn default_album_grid_draws_two_covers_on_one_row_in_a_narrow_column() {
     let mut state = state(BrowseCategory::Library);
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.terminal_width = 80;
     state.terminal_height = 24;
     let albums = ["The First Release", "The Second Release"];
@@ -699,7 +766,7 @@ fn narrow_terminal_keeps_the_focused_album_wide_enough_to_browse() {
         album,
     ];
     state.artist_nav.focused_column = 2;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.terminal_width = 80;
     state.terminal_height = 24;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -729,7 +796,7 @@ fn wheel_scrolls_the_album_track_list_without_moving_its_selection() {
     }
     let column = &mut state.artist_nav.columns[0];
     column.items = BrowseItem::from_tracks(&tracks);
-    column.tracks = tracks;
+    column.tracks = tracks.into();
     draw(&mut state);
     let region = state.hit_regions.miller_columns.as_ref().unwrap().columns[0].inner;
     assert!(region.height >= 10);
@@ -791,7 +858,8 @@ fn mouse_album_details_and_first_track_have_distinct_hit_regions() {
 async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
     use textamp::app::action::SystemAction;
     let mut state = state(BrowseCategory::Library);
-    state.artist_nav.columns[0].tracks[0].parent_thumb = Some("fixture-cover".into());
+    std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].parent_thumb =
+        Some("fixture-cover".into());
     state.artwork.navigation = textamp::app::state::ArtworkNavigation::Moving {
         last_motion: std::time::Instant::now(),
     };
@@ -865,6 +933,7 @@ fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
         })
         .collect();
     let mut column = BrowseColumn::new("Artist", items);
+    state.initialize_column_artwork(&mut column);
     column.artist_header = Some(ArtistInfoDetails {
         artist_key: "artist".into(),
         artist_name: "Artist".into(),

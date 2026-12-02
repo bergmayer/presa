@@ -38,15 +38,14 @@ does not start playback. Startup opens the last selection, or another saved sour
 if that selection was removed. With no sources, normal Browse offers an add-library
 prompt. There is no authentication screen for a retired backend.
 
-Server accounts can contain multiple music folders. A single folder has one entry;
-“All music” is useful only for multiple folders. Passwords are private stored secrets
+Each Navidrome account appears once and includes every accessible music folder. Passwords are private stored secrets
 or environment overrides, not URL components. Removing an account never deletes
 music. Existing personal Plex credential files are left untouched but never read.
 
 ## Caches and discovery
 
 Server libraries persist their catalog and supported extensions per account,
-server and selected music folder. Local/WebDAV libraries persist a directory-only
+and server. Cache totals include files left by older folder-specific caches. Local/WebDAV libraries persist a directory-only
 index of the root and the next two directory levels. Background scans
 never preload track listings or audio. Opened folder listings use a separate
 512 MiB disk cache shared across libraries. After 15 minutes, a visited listing
@@ -57,8 +56,7 @@ appears first; weekly refresh and manual F5 update it. Failed refreshes retain u
 prior data. Navidrome playlist contents preserve server order and duplicates in
 separate snapshots.
 
-Background artwork warming covers catalog albums and unique playlist albums,
-including albums outside the selected music folder. Available playlist cover
+Background artwork warming covers catalog albums and unique playlist albums. Available playlist cover
 requests take priority over the remaining catalog covers. All frontends use the same
 library-scoped image cache. Album and cover identities reference one stored image.
 Each library retains up to 2 GiB of artwork: background fills stop at capacity,

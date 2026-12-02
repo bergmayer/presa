@@ -77,10 +77,7 @@ fn view_options_header_targets_clicked_column_without_sorting_or_playing() {
             state.palette.entries[i].command,
             textamp::app::state::PaletteCommandKind::SetAlbumLayout(true)
         )));
-        assert_eq!(
-            textamp::app::command_catalog::disabled_reason(&state, &grid).is_none(),
-            region.col_idx == 1
-        );
+        assert!(textamp::app::command_catalog::disabled_reason(&state, &grid).is_none());
         assert!(state.popups.sort().is_none());
         state.palette.open = false;
     }
@@ -209,6 +206,26 @@ fn artist_mix_header_targets_the_artist_shown_in_that_column() {
         task: None,
         image_index: 0,
     });
+    assert!(
+        !textamp::app::column_controls::controls(&state, 1).contains(&ColumnControl::ArtistMix)
+    );
+    let albums: Vec<_> = (0..20)
+        .map(|i| textamp::library::models::Album {
+            rating_key: format!("album-{i}"),
+            parent_rating_key: Some(format!("artist-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let tracks: Vec<_> = albums
+        .iter()
+        .map(|album| textamp::library::models::Track {
+            rating_key: format!("track-{}", album.rating_key),
+            parent_rating_key: Some(album.rating_key.clone()),
+            ..Default::default()
+        })
+        .collect();
+    state.library.radio_availability =
+        textamp::services::radio::Availability::build(&tracks, &albums).into();
     state.terminal_width = 120;
     state.terminal_height = 40;
     Terminal::new(TestBackend::new(120, 40))

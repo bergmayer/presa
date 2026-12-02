@@ -60,6 +60,7 @@ fn opens_artist(actions: &[Action], key: &str) -> bool {
 #[test]
 fn queue_artist_labels_open_library_without_playing_or_matching_track_titles() {
     let mut state = fixture();
+    state.docked_queue.set_visible(true);
     let buffer = draw(&mut state);
     let queue = state
         .hit_regions
@@ -230,6 +231,7 @@ fn artist_labels_handle_unicode_and_clipped_names_and_modal_capture() {
 #[test]
 fn an_explicit_artist_identity_disambiguates_equal_names() {
     let mut state = fixture();
+    state.docked_queue.set_visible(true);
     std::sync::Arc::make_mut(&mut state.library.artists).insert(
         0,
         Artist {

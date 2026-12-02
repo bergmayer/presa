@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -184,9 +184,12 @@ impl Worker {
 }
 #[derive(Deserialize)]
 struct Storage {
+    #[cfg(target_os = "macos")]
     name: String,
     device: String,
+    #[cfg(target_os = "macos")]
     capacity: u64,
+    #[cfg(target_os = "macos")]
     available: u64,
 }
 impl Storage {
@@ -201,6 +204,7 @@ impl Storage {
         )
     }
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn scan(location: u32, name: &str) -> Result<Vec<Volume>> {
     let mut worker = Worker::open(location, &std::env::current_exe()?)?;
     let mut result = vec![];
@@ -275,6 +279,8 @@ pub(crate) struct Session {
     storage: u32,
     root: PathBuf,
     objects: HashMap<String, Object>,
+    listed: HashSet<u32>,
+    incremental: bool,
     pub(crate) work: tempfile::TempDir,
     cache: PathBuf,
     device_identity: String,
@@ -329,6 +335,8 @@ impl Session {
             storage,
             root,
             objects,
+            listed: HashSet::new(),
+            incremental: false,
             work,
             cache: v.mount.clone(),
         })
@@ -343,7 +351,8 @@ impl Session {
         let mut objects = HashMap::new();
         for object in fresh.objects.into_values() {
             let path = self.root.join(&object.name);
-            if object.folder
+            if !self.incremental
+                && object.folder
                 && object.name.starts_with("Textamp ")
                 && library.as_ref().is_none_or(|active| *active == object.name)
             {
@@ -362,36 +371,12 @@ impl Session {
         }
         self.worker = fresh.worker;
         self.objects = objects;
+        self.listed.clear();
         Ok(())
     }
-    pub(crate) fn snapshot(&mut self, source: Option<&str>) -> Result<()> {
-        if let Some(receipt) = self.objects.get(&object_key(
-            &self.root.join(super::super::scrobbles::RECEIPTS),
-        )) {
-            self.worker.read(
-                receipt,
-                &self.root.join(super::super::scrobbles::RECEIPTS),
-                LIMIT,
-            )?;
-        }
-        if let Some(source) = source {
-            let active = format!("Textamp {}", super::super::plain_name(source));
-            for o in self.objects.values() {
-                if !o.folder || !o.name.starts_with("Textamp ") || o.name == active {
-                    continue;
-                }
-                if let Some(index) = self
-                    .worker
-                    .directory(self.storage, o.id, false)?
-                    .iter()
-                    .find(|o| o.name == INDEX)
-                {
-                    let dir = self.root.join(&o.name);
-                    fs::create_dir_all(&dir)?;
-                    self.worker.read(index, &dir.join(INDEX), LIMIT)?;
-                }
-            }
-        }
+    pub(crate) fn snapshot(&mut self, source: Option<&str>, incremental: bool) -> Result<()> {
+        self.incremental = incremental;
+        let selected_root: Vec<_> = self.objects.values().cloned().collect();
         let mut stack: Vec<_> = self
             .objects
             .values()
@@ -406,11 +391,16 @@ impl Session {
             .collect();
         while let Some((dir, parent)) = stack.pop() {
             fs::create_dir_all(&dir)?;
+            self.listed.insert(parent);
             for obj in self.worker.directory(self.storage, parent, true)? {
                 let path = dir.join(&obj.name);
                 ensure!(!path.exists(), "Duplicate player path");
                 if obj.folder {
-                    stack.push((path.clone(), obj.id));
+                    if incremental {
+                        fs::create_dir(&path)?;
+                    } else {
+                        stack.push((path.clone(), obj.id));
+                    }
                 } else if obj.name == INDEX
                     || obj.name == super::super::scrobbles::RECEIPTS
                     || obj.name == MARKER
@@ -425,16 +415,33 @@ impl Session {
         }
         let stores: Vec<u32> = self.worker.call(json!({"op":"stores"}))?;
         for storage in stores {
-            if let Some(log) = self
-                .worker
-                .list(storage, ROOT)?
+            let root_entries: Vec<_> = if storage == self.storage {
+                selected_root.clone()
+            } else {
+                self.worker.list(storage, ROOT)?
+            };
+            let mut logs: Vec<_> = root_entries
                 .iter()
-                .find(|o| o.name == ".scrobbler.log")
+                .filter(|object| !object.folder && object.name == ".scrobbler.log")
+                .cloned()
+                .collect();
+            // Reborn can write its log in the configured music directory.
+            if let Some(music) = root_entries
+                .iter()
+                .find(|object| object.folder && object.name.eq_ignore_ascii_case("music"))
             {
+                logs.extend(
+                    self.worker
+                        .list(storage, music.id)?
+                        .into_iter()
+                        .filter(|object| !object.folder && object.name == ".scrobbler.log"),
+                );
+            }
+            for log in logs {
                 let path = self.root.join(".scrobbler.log");
                 if path.exists() {
                     let part = tempfile::NamedTempFile::new()?;
-                    self.worker.read(log, part.path(), LIMIT)?;
+                    self.worker.read(&log, part.path(), LIMIT)?;
                     let bytes = fs::read(part.path())?;
                     if bytes != fs::read(&path)? {
                         let mut f = fs::OpenOptions::new().append(true).open(path)?;
@@ -442,15 +449,59 @@ impl Session {
                         f.write_all(&bytes)?;
                     }
                 } else {
-                    self.worker.read(log, &path, LIMIT)?;
+                    self.worker.read(&log, &path, LIMIT)?;
+                }
+            }
+        }
+        if self.root.join(".scrobbler.log").is_file() {
+            for obj in &selected_root {
+                if obj.name == super::super::scrobbles::RECEIPTS {
+                    self.worker
+                        .read(obj, &self.root.join(&obj.name), obj.size)?;
+                } else if super::super::scrobbles::is_segment(&obj.name) {
+                    self.worker.read(obj, &self.root.join(&obj.name), LIMIT)?;
                 }
             }
         }
         Ok(())
     }
+    fn lookup(&mut self, path: &Path) -> Result<Option<Object>> {
+        ensure!(path.starts_with(&self.root), "Outside the player");
+        let parent = path.parent().context("Missing player directory")?;
+        if self.incremental && parent != self.root {
+            let Some(folder) = self.lookup(parent)? else {
+                return Ok(None);
+            };
+            ensure!(folder.folder, "Expected player folder");
+            if !self.listed.contains(&folder.id) {
+                let entries = self.worker.directory(self.storage, folder.id, true)?;
+                self.objects.extend(
+                    entries
+                        .into_iter()
+                        .map(|object| (object_key(&parent.join(&object.name)), object)),
+                );
+                self.listed.insert(folder.id);
+            }
+        }
+        Ok(self.objects.get(&object_key(path)).cloned())
+    }
+    pub(crate) fn inspect(&mut self, path: &Path) -> Result<()> {
+        if self.incremental
+            && !path.exists()
+            && let Some(object) = self.lookup(path)?
+        {
+            if object.folder {
+                fs::create_dir_all(path)?;
+            } else {
+                fs::create_dir_all(path.parent().context("Missing player directory")?)?;
+                fs::File::create_new(path)?.set_len(object.size)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn hydrate(&mut self, path: &Path) -> Result<()> {
-        if let Some(obj) = self.objects.get(&object_key(path)) {
-            self.worker.read(obj, path, u32::MAX.into())?;
+        if let Some(obj) = self.lookup(path)? {
+            self.worker.read(&obj, path, u32::MAX.into())?;
         }
         Ok(())
     }
@@ -483,13 +534,13 @@ impl Session {
         Ok(id)
     }
     pub(crate) fn put(&mut self, path: &Path, file: &Path) -> Result<()> {
+        let existing = self.lookup(path)?;
         let parent = self.parent(path.parent().context("Missing player directory")?)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .context("Invalid filename")?;
         let size = fs::metadata(file)?.len();
-        let existing = self.objects.get(&object_key(path)).cloned();
         let children = self.worker.list(self.storage, parent)?;
         let folded = name.to_lowercase();
         let actual = children.iter().find(|o| o.name.to_lowercase() == folded);
@@ -553,7 +604,7 @@ impl Session {
         Ok(())
     }
     pub(crate) fn remove(&mut self, path: &Path) -> Result<()> {
-        if let Some(obj) = self.objects.get(&object_key(path)) {
+        if let Some(obj) = self.lookup(path)? {
             ensure!(!obj.folder, "Expected a player file");
             self.worker
                 .call::<bool>(json!({"op":"delete","id":obj.id}))?;

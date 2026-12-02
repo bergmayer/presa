@@ -27,7 +27,7 @@ async fn audio_setting_persists_and_controls_the_next_stream_url() {
     ));
     state.view = View::Settings;
     state.settings_state.section = SettingsSection::Textamp;
-    state.settings_state.page = SettingsPage::Audio;
+    state.settings_state.page = SettingsPage::Behavior;
     state.settings_state.focus = SettingsFocus::Content;
     state.settings_state.item_index = state
         .textamp_settings()

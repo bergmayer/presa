@@ -12,7 +12,8 @@ static void workerError(NSString *reason, BOOL reconnect) {
 static void fail(NSString *reason) { workerError(reason, NO); }
 static void interrupted(NSString *reason) { workerError(reason, YES); }
 static uint32_t number(NSData *data, NSUInteger offset, NSUInteger size) {
-    if (offset > data.length || size > data.length - offset || size > 4) fail(@"Invalid MTP response");
+    if (offset > data.length || size > data.length - offset || size > 4)
+        interrupted(@"Truncated MTP response");
     uint32_t value = 0;
     memcpy(&value, (const char *)data.bytes + offset, size);
     return value;
@@ -39,9 +40,13 @@ static NSData *requestStatus(ICCameraDevice *device, uint16_t op, NSArray<NSNumb
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     if (!done) interrupted(@"MTP player timed out");
     if (error) interrupted(error.localizedDescription);
+    if (reply.length < 12)
+        interrupted([NSString stringWithFormat:@"Truncated MTP reply to command %04x (%lu bytes)",
+                      op, (unsigned long)reply.length]);
     uint32_t status = number(reply, 6, 2);
+    if (status == 0x2003) interrupted(@"MTP session closed");
     if (result) *result = status;
-    else if (status == 0x2007 || status == 0x2003) interrupted(@"MTP session interrupted");
+    else if (status == 0x2007) interrupted(@"MTP session interrupted");
     else if (status != 0x2001) fail([NSString stringWithFormat:@"Player rejected MTP command %04x (%04x)", op, status]);
     if (response) *response = reply;
     return body;
@@ -118,8 +123,9 @@ static id execute(ICCameraDevice *device, NSDictionary *command) {
         [info increaseLengthBy:3];
         NSData *reply;
         request(device, 0x100c, @[storage,parent], info, &reply);
+        if (reply.length < 24) interrupted(@"Truncated MTP object creation reply");
         uint32_t created = number(reply,20,4);
-        if (!created || created == UINT32_MAX) fail(@"Player returned an invalid object handle");
+        if (!created || created == UINT32_MAX) interrupted(@"Player returned an invalid object handle");
         if (!folder) {
             uint16_t status;
             requestStatus(device, 0x100d, @[], data, NULL, &status);

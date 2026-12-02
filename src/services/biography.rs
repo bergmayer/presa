@@ -9,6 +9,25 @@ const WIKIDATA: &str = "https://www.wikidata.org/w/api.php";
 const WIKIPEDIA: &str = "https://en.wikipedia.org/w/api.php";
 const MAX_IMAGES: usize = 8;
 
+/// Generic catalog credits do not identify a biography subject.
+pub(crate) fn identifies_artist(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && ![
+            "Various Artists",
+            "Various",
+            "VA",
+            "V/A",
+            "V.A.",
+            "V.A",
+            "Unknown Artist",
+            "[unknown]",
+            "Unknown",
+        ]
+        .iter()
+        .any(|credit| name.eq_ignore_ascii_case(credit))
+}
+
 /// Explicit user-initiated search; sends only the displayed artist name.
 pub fn google_search_url(artist: &str) -> String {
     let query = format!("{} music artist biography", artist.trim());

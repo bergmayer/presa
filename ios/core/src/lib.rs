@@ -1,5 +1,5 @@
 //! C ownership boundary for the native iOS presentation.
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use textamp::mobile::{Client, Options};
 
 /// Owned byte buffer. Release exactly once with `textamp_bytes_free`.
@@ -29,25 +29,35 @@ fn bytes(value: Option<Vec<u8>>) -> Bytes {
 /// Start a runtime. Returns null and writes an owned error string on failure.
 /// # Safety
 /// `options` must be a valid UTF-8 C string. `error` must point to writable pointer storage.
+/// The callback context must remain valid until `textamp_stop` returns. The callback
+/// can run on a Rust worker and must only signal that a drain is ready.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn textamp_start(
     options: *const c_char,
     error: *mut *mut c_char,
     output_session: extern "C" fn(bool) -> bool,
+    context: *mut c_void,
+    updates_available: extern "C" fn(*mut c_void),
 ) -> *mut Client {
+    // The host keeps the pointed-to object alive and handles thread safety.
+    let context = context.expose_provenance();
     // Safety: the caller supplies valid terminated input and writable output storage.
     let result = unsafe { CStr::from_ptr(options) }
         .to_str()
         .map_err(anyhow_string)
         .and_then(|text| serde_json::from_str::<Options>(text).map_err(anyhow_string))
         .and_then(|options| {
-            Client::start(options, move |active| {
-                if output_session(active) {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("iOS could not change the audio session").into())
-                }
-            })
+            Client::start_notifying(
+                options,
+                move |active| {
+                    if output_session(active) {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("iOS could not change the audio session").into())
+                    }
+                },
+                move || updates_available(std::ptr::with_exposed_provenance_mut(context)),
+            )
             .map_err(anyhow_string)
         });
     match result {
@@ -93,7 +103,17 @@ pub unsafe extern "C" fn textamp_send(
 pub unsafe extern "C" fn textamp_drain(client: *const Client) -> Bytes {
     // Safety: the caller retains the handle until the serial bridge stops.
     let update = unsafe { &*client }.drain();
+    if update.is_null() {
+        return bytes(None);
+    }
     bytes(serde_json::to_vec(&update).ok())
+}
+/// Request a full model after a client decoding failure.
+/// # Safety
+/// `client` must be live for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn textamp_resync(client: *const Client) {
+    unsafe { &*client }.resync();
 }
 /// Copy cached artwork bytes into a caller-owned buffer.
 /// # Safety

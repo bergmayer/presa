@@ -4,6 +4,25 @@ use super::{SpectrogramData, WaveformData};
 use super::{spectrogram, waveform};
 use std::sync::Arc;
 
+/// A prepared file stays alive across independent waveform and spectrum workers.
+#[derive(Clone, Debug)]
+pub enum AnalysisAudio {
+    File(crate::library::MediaFile),
+    Bytes(Arc<[u8]>),
+}
+
+impl From<Arc<[u8]>> for AnalysisAudio {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for AnalysisAudio {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes.into())
+    }
+}
+
 const MAX_BUCKETS: usize = 8192;
 const FFT_SIZE: usize = 2048;
 const HOP: usize = FFT_SIZE / 2;
@@ -161,12 +180,12 @@ impl Spectra {
 pub fn analyze_audio(
     key: String,
     duration: u64,
-    audio: Arc<[u8]>,
+    audio: impl Into<AnalysisAudio>,
     spectrum: bool,
 ) -> Result<(WaveformData, Option<SpectrogramData>), waveform::WaveformError> {
     let mut envelope = Envelope::default();
     let mut spectra = spectrum.then(Spectra::default);
-    waveform::decode_audio(audio, |samples, rate| {
+    waveform::decode_audio(audio.into(), |samples, rate| {
         envelope.push(samples);
         if let Some(spectra) = &mut spectra {
             spectra.push(samples, rate);

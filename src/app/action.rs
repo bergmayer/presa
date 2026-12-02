@@ -90,7 +90,6 @@ pub enum NavigationAction {
     OpenRadioStation(String),
     ToggleQueuePanel,
     ToggleSidebar,
-    ResetDesktopPanels,
     Undo,
     Back,
     ToggleFullscreen,
@@ -247,14 +246,6 @@ pub enum MillerAction {
         playlist_key: String,
         replace_child: bool,
     },
-    /// Fetch the next page of a lazy-loaded playlist tracks column.
-    /// `offset` is how many tracks the column already has; the server
-    /// returns the next chunk after that. Not a drill — extends the
-    /// existing column in place.
-    LoadMorePlaylistTracks {
-        playlist_key: String,
-        offset: u32,
-    },
     PlayPlaylistTrackFromMiller {
         column_index: usize,
         track_index: usize,
@@ -294,6 +285,8 @@ pub enum MillerAction {
 pub enum PlaybackAction {
     OutputInterrupted,
     TogglePlayPause,
+    Play,
+    Pause,
     Stop,
     /// Stop local audio and discard playback state without reporting to server.
     /// Used while credentials/server identity are being replaced, when any
@@ -329,6 +322,7 @@ pub enum PlaybackAction {
 #[derive(Debug, Clone)]
 pub enum QueueLoadIntent {
     ReplaceAndPlay {
+        shuffled: bool,
         request_id: u64,
         label: Option<String>,
     },
@@ -371,6 +365,9 @@ pub enum QueueAction {
     EnqueueArtistTracks {
         artist_key: String,
         artist_name: String,
+    },
+    PlayAlbumShuffled {
+        rating_key: String,
     },
     PlayAlbumNow {
         rating_key: String,
@@ -687,6 +684,21 @@ pub enum SettingsAction {
     SetRemixAllowSameArtist(bool),
     SetShowCompilationOnlyArtists(bool),
     SetAlbumGrid(bool),
+    SetArtistGrid(bool),
+    SetColumnGrid {
+        kind: crate::app::state::SortColumnType,
+        grid: bool,
+    },
+    RememberDatedAlbumSort {
+        kind: crate::app::state::SortColumnType,
+        mode: crate::app::state::ColumnSortMode,
+        ascending: bool,
+    },
+    SetColumnArtworkSize {
+        kind: crate::app::state::SortColumnType,
+        size: u8,
+    },
+    ResetViewPreferences,
     RememberSearchResult(Box<super::library_details::RecentResult>),
     SetSinglesTrackLimit(u32),
     SetTranscodeBitrate(u32),
@@ -696,7 +708,6 @@ pub enum SettingsAction {
     ActivatePreference(crate::app::state::TextampSetting),
 
     SaveSettings,
-    ClearLibraryCache,
     ClearSourceCache(crate::app::sources::LibraryChoice),
     ManageLibrary(crate::app::sources::LibraryChoice),
     RescanSourceCache(crate::app::sources::LibraryChoice),
@@ -717,7 +728,6 @@ pub enum SettingsAction {
         entries: Vec<(crate::app::sources::LibraryChoice, Result<u64, String>)>,
         artwork: Vec<(String, usize, u64)>,
     },
-    LibraryCacheCleared(Result<usize, String>),
     ClearArtworkCache(crate::app::sources::LibraryChoice),
     ArtworkCacheCleared {
         choice: crate::app::sources::LibraryChoice,

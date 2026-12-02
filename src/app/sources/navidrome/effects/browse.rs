@@ -2,31 +2,15 @@ use super::*;
 use crate::app::state::{AllTracksScope, BrowseColumn, BrowseItem};
 
 pub fn album_tracks(state: &AppState, key: &str) -> Vec<Track> {
-    let key = state
-        .library
-        .compilations
-        .complete_releases
-        .get(key)
-        .map_or(key, String::as_str);
-    if let Some(members) = state.library.compilations.release_members.get(key) {
-        let mut tracks: Vec<_> = members
-            .iter()
-            .flat_map(|member| indexed_album_tracks(state, member))
-            .collect();
-        fn order(track: &Track) -> (u32, u32, &str, &str) {
-            (
-                track.parent_index.unwrap_or(1),
-                track.index.unwrap_or(u32::MAX),
-                &track.title,
-                &track.rating_key,
-            )
-        }
-        tracks.sort_by(|a, b| order(a).cmp(&order(b)));
-        let mut seen = std::collections::HashSet::new();
-        tracks.retain(|track| seen.insert(track.rating_key.clone()));
-        return tracks;
+    let keys = state.library.compilations.album_keys(key);
+    let joined = keys.clone().nth(1).is_some();
+    let mut tracks: Vec<_> = keys
+        .flat_map(|member| indexed_album_tracks(state, member))
+        .collect();
+    if joined {
+        crate::services::compilations::order_release_tracks(&mut tracks);
     }
-    indexed_album_tracks(state, key)
+    tracks
 }
 fn indexed_album_tracks(state: &AppState, key: &str) -> Vec<Track> {
     if let Some(tracks) = state
@@ -94,6 +78,12 @@ fn artist_track_refs<'a>(state: &'a AppState, key: &str) -> Vec<&'a Track> {
                 || t.parent_rating_key
                     .as_deref()
                     .is_some_and(|k| albums.contains(k))
+                || state
+                    .library
+                    .compilations
+                    .track_credits
+                    .get(&t.rating_key)
+                    .is_some_and(|credits| credits.iter().any(|a| a.rating_key == key))
                 || name.as_ref().is_some_and(|n| {
                     *n == crate::services::artist_alias_service::normalize_artist_name(
                         t.track_artist(),
@@ -112,6 +102,82 @@ fn album_name(state: &AppState, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn load_album(
+    state: &mut AppState,
+    tx: &mpsc::Sender<Event>,
+    session: &Session,
+    key: String,
+    tracks: Vec<Track>,
+    completion: impl FnOnce(Result<Vec<Track>, AsyncError>) -> Action + Send + 'static,
+    follow: &mut Vec<Action>,
+) {
+    if let Some(members) = state.library.compilations.release_members.get(&key) {
+        if state.downloads.is_offline()
+            || state.library.compilations.release_listing_complete(
+                &key,
+                &tracks,
+                &state.library.albums,
+                false,
+            )
+        {
+            follow.push(completion(Ok(tracks)));
+        } else {
+            let members = members.clone();
+            let session = session.clone();
+            spawn(state, tx, "album-browse", async move {
+                let listing = session.release_tracks(&members, false).await;
+                let result = match listing {
+                    Err(_) if !tracks.is_empty() => Ok(tracks),
+                    other => other.map_err(failure),
+                };
+                Ok(vec![completion(result)])
+            });
+        }
+        return;
+    }
+    let known = state.library.albums.iter().find(|a| a.rating_key == key);
+    let count_changed = known
+        .and_then(|a| a.leaf_count)
+        .is_some_and(|count| count as usize != tracks.len());
+    let refresh = count_changed || state.sources.nav_collection.is_some();
+    let offline = state.downloads.is_offline();
+    if !tracks.is_empty() && (!refresh || offline) {
+        follow.push(completion(Ok(tracks)));
+        return;
+    }
+    let known_member = known.is_some();
+    let session = session.clone();
+    spawn(state, tx, "album-browse", async move {
+        let store = session.cache_store()?;
+        let cached = session.cached_album_listing(&store, &key).await;
+        if offline
+            || (!refresh
+                && cached
+                    .as_ref()
+                    .is_some_and(|hit| !hit.stale && !hit.value.is_empty())
+                && !known_member)
+        {
+            return Ok(vec![completion(Ok(cached
+                .map(|hit| hit.value)
+                .unwrap_or(tracks)))]);
+        }
+        match session.browse_album_tracks(&key, known_member).await {
+            Ok(rows) => Ok(vec![
+                NavAction::ReconcileObservations.into(),
+                completion(Ok(rows)),
+            ]),
+            Err(error) => {
+                let fallback = if tracks.is_empty() {
+                    cached.map(|hit| hit.value)
+                } else {
+                    Some(tracks)
+                };
+                Ok(vec![completion(fallback.ok_or_else(|| failure(error)))])
+            }
+        }
+    });
+}
+
 pub fn intercept(
     action: &Action,
     state: &mut AppState,
@@ -122,7 +188,7 @@ pub fn intercept(
         return Some(vec![]);
     }
     let mut follow = vec![];
-    match action.clone() {
+    match action {
         Action::Miller(MillerAction::LoadArtistAlbumsForMiller {
             artist_key,
             replace_child,
@@ -133,10 +199,10 @@ pub fn intercept(
                 .artists
                 .iter()
                 .chain(&state.library.track_artists)
-                .find(|a| a.rating_key == artist_key)
+                .find(|a| &a.rating_key == artist_key)
                 .map(|a| a.title.clone())
                 .unwrap_or_default();
-            let tracks = artist_track_refs(state, &artist_key);
+            let tracks = artist_track_refs(state, artist_key);
             let keys: std::collections::HashSet<_> = tracks
                 .iter()
                 .filter_map(|t| t.parent_rating_key.as_deref())
@@ -149,7 +215,7 @@ pub fn intercept(
                     compilations
                         .single_artist
                         .iter()
-                        .filter(|(owner, _)| *owner != &artist_key)
+                        .filter(|(owner, _)| *owner != artist_key)
                         .flat_map(|(_, albums)| albums),
                 )
                 .map(|a| a.rating_key.as_str())
@@ -160,16 +226,22 @@ pub fn intercept(
                 .iter()
                 .filter(|a| {
                     !separate.contains(a.rating_key.as_str())
-                        && (a.parent_rating_key.as_deref() == Some(&artist_key)
+                        && (a.parent_rating_key.as_deref() == Some(artist_key)
                             || keys.contains(a.rating_key.as_str()))
+                        || compilations
+                            .guest_albums
+                            .get(artist_key)
+                            .is_some_and(|albums| albums.contains(&a.rating_key))
                 })
                 .cloned()
                 .collect();
             let request_id = state.artist_nav_request_id;
             let catalog_artist = !tracks.is_empty()
-                || compilations.artist_map.contains_key(&artist_key)
-                || compilations.single_artist.contains_key(&artist_key);
+                || compilations.artist_map.contains_key(artist_key)
+                || compilations.single_artist.contains_key(artist_key);
             let fetch_key = artist_key.clone();
+            let artist_key = artist_key.clone();
+            let replace_child = *replace_child;
             let completion = move |result| {
                 MillerAction::ArtistAlbumsForMillerLoaded {
                     request_id,
@@ -205,15 +277,17 @@ pub fn intercept(
         }) => {
             state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
             let request_id = state.artist_nav_request_id;
-            let tracks = album_tracks(state, &album_key);
-            let album_title = album_name(state, &album_key);
+            let tracks = album_tracks(state, album_key);
+            let album_title = album_name(state, album_key);
             let fetch_key = state
                 .library
                 .compilations
                 .complete_releases
-                .get(&album_key)
+                .get(album_key)
                 .cloned()
                 .unwrap_or_else(|| album_key.clone());
+            let album_key = album_key.clone();
+            let replace_child = *replace_child;
             let completion = move |result: Result<Vec<Track>, crate::app::action::AsyncError>| {
                 let album_title = if album_title.is_empty() {
                     result
@@ -234,17 +308,15 @@ pub fn intercept(
                 }
                 .into()
             };
-            if tracks.is_empty() {
-                let session = session.clone();
-                // Account-wide playlists can reference albums outside the selected folder.
-                spawn(state, tx, "album-browse", async move {
-                    Ok(vec![completion(
-                        session.album_tracks(&fetch_key).await.map_err(failure),
-                    )])
-                });
-            } else {
-                follow.push(completion(Ok(tracks)));
-            }
+            load_album(
+                state,
+                tx,
+                session,
+                fetch_key,
+                tracks,
+                completion,
+                &mut follow,
+            );
         }
         Action::Miller(MillerAction::LoadArtistAllTracksForMiller {
             artist_key,
@@ -252,7 +324,9 @@ pub fn intercept(
         }) => {
             state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
             let request_id = state.artist_nav_request_id;
-            let tracks = artist_tracks(state, &artist_key);
+            let tracks = artist_tracks(state, artist_key);
+            let artist_key = artist_key.clone();
+            let replace_child = *replace_child;
             let completion = move |result| {
                 MillerAction::ArtistAllTracksForMillerLoaded {
                     request_id,
@@ -281,17 +355,17 @@ pub fn intercept(
             });
             let mut col = BrowseColumn::new("all albums", items);
             state.initialize_column_artwork(&mut col);
-            state.artist_nav.drill_column(col, replace_child);
+            state.artist_nav.drill_column(col, *replace_child);
             state.miller_reveal_right = true;
         }
         Action::Miller(MillerAction::LoadAllLibraryTracksForMiller { replace_child }) => {
-            let tracks = state.library.all_tracks.as_ref().clone();
+            let tracks = state.library.all_tracks.clone();
             let col = BrowseColumn::new_with_tracks(
                 "all tracks",
                 BrowseItem::from_tracks(&tracks),
                 tracks,
             );
-            state.artist_nav.drill_column(col, replace_child);
+            state.artist_nav.drill_column(col, *replace_child);
             state.miller_reveal_right = true;
         }
         Action::Miller(MillerAction::LoadGenreTracksForMiller {
@@ -299,15 +373,35 @@ pub fn intercept(
             replace_child,
         }) => {
             state.tag_nav_request_id = state.tag_nav_request_id.wrapping_add(1);
-            follow.push(
-                MillerAction::GenreTracksForMillerLoaded {
-                    request_id: state.tag_nav_request_id,
-                    album_name: album_name(state, &album_key),
-                    result: Ok(album_tracks(state, &album_key)),
-                    album_key,
-                    replace_child,
-                }
-                .into(),
+            let request_id = state.tag_nav_request_id;
+            let name = album_name(state, album_key);
+            let tracks = album_tracks(state, album_key);
+            let key = album_key.clone();
+            let fetch_key = state
+                .library
+                .compilations
+                .complete_releases
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| key.clone());
+            let replace_child = *replace_child;
+            load_album(
+                state,
+                tx,
+                session,
+                fetch_key,
+                tracks,
+                move |result| {
+                    MillerAction::GenreTracksForMillerLoaded {
+                        request_id,
+                        album_name: name,
+                        result,
+                        album_key: key,
+                        replace_child,
+                    }
+                    .into()
+                },
+                &mut follow,
             );
         }
         Action::Miller(MillerAction::LoadGenreAlbumsForMiller {
@@ -319,14 +413,14 @@ pub fn intercept(
                 .library
                 .albums
                 .iter()
-                .filter(|a| a.genre.iter().any(|g| g.tag == genre_key))
+                .filter(|a| a.genre.iter().any(|g| &g.tag == genre_key))
                 .cloned()
                 .collect();
             follow.push(
                 MillerAction::GenreAlbumsForMillerLoaded {
                     request_id: state.tag_nav_request_id,
-                    genre_name: genre_key,
-                    replace_child,
+                    genre_name: genre_key.clone(),
+                    replace_child: *replace_child,
                     result: Ok(albums),
                 }
                 .into(),
@@ -356,7 +450,7 @@ pub fn intercept(
         }
         Action::Data(DataAction::LoadAlbumTracks { rating_key }) => follow.push(
             MillerAction::LoadAlbumTracksForMiller {
-                album_key: rating_key,
+                album_key: rating_key.clone(),
                 replace_child: false,
             }
             .into(),
@@ -407,31 +501,22 @@ pub fn intercept(
                 .library
                 .playlists
                 .iter()
-                .find(|playlist| playlist.rating_key == playlist_key)
+                .find(|playlist| &playlist.rating_key == playlist_key)
                 .cloned();
+            let playlist_key = playlist_key.clone();
             spawn(state, tx, "playlist-browse", async move {
                 let result =
                     super::super::playlists::tracks(&session, &playlist_key, playlist.as_ref())
                         .await;
-                let completion = match result {
-                    Ok(tracks) => PlaylistEvent::PlaylistFirstPageLoaded {
-                        library_key,
-                        request_id,
-                        playlist_key,
-                        total: Some(tracks.len() as u32),
-                        tracks,
-                    },
-                    Err(error) => PlaylistEvent::PlaylistTracksForMillerFailed {
-                        library_key,
-                        request_id,
-                        playlist_key,
-                        error: failure(error),
-                    },
+                let completion = PlaylistEvent {
+                    library_key,
+                    request_id,
+                    playlist_key,
+                    tracks: result.map_err(failure),
                 };
                 Ok(vec![event(completion)])
             });
         }
-        Action::Miller(MillerAction::LoadMorePlaylistTracks { .. }) => {}
         Action::Miller(MillerAction::RefreshAlbumTracks { album_key }) => {
             state.track_pane_similar.retain(|_, result| result.is_ok());
             let tag_section = state.browse_category.is_tag_section();
@@ -442,20 +527,40 @@ pub fn intercept(
                 state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
                 (state.artist_nav_request_id, state.artist_nav.focused_column)
             };
+            let canonical = state.library.compilations.canonical_album(album_key);
+            let members = state
+                .library
+                .compilations
+                .release_members
+                .get(canonical)
+                .cloned();
+            let known_member = state
+                .library
+                .albums
+                .iter()
+                .any(|album| album.rating_key == canonical);
+            let key = canonical.to_owned();
             let session = session.clone();
             spawn(state, tx, "album-browse", async move {
-                Ok(vec![
+                let result = match members {
+                    Some(members) => session.release_tracks(&members, true).await,
+                    None => session.browse_album_tracks(&key, known_member).await,
+                }
+                .map_err(failure);
+                let mut actions = vec![];
+                if result.is_ok() {
+                    actions.push(NavAction::ReconcileObservations.into());
+                }
+                actions.push(
                     MillerAction::AlbumTracksRefreshed {
                         request_id,
                         tag_section,
                         column_index,
-                        result: session
-                            .fetch_album_tracks(&album_key)
-                            .await
-                            .map_err(failure),
+                        result,
                     }
                     .into(),
-                ])
+                );
+                Ok(actions)
             });
         }
         Action::Browse(BrowseAction::RefreshTagView) => {
@@ -477,7 +582,7 @@ pub fn intercept(
             follow.push(
                 BrowseAction::TagListLoaded {
                     library_key: state.active_library.clone().unwrap_or_default(),
-                    section,
+                    section: *section,
                     result: Ok(state.library.album_genres.as_ref().clone()),
                 }
                 .into(),
@@ -506,7 +611,7 @@ pub fn intercept(
                         section: state.browse_category,
                         tag_key: key,
                         tag_title: title,
-                        replace_child,
+                        replace_child: *replace_child,
                         result: Ok(albums),
                     }
                     .into(),
@@ -514,7 +619,7 @@ pub fn intercept(
             }
         }
         Action::Browse(BrowseAction::LoadStations) => super::super::radio::load(state),
-        Action::Folders(action) => return Some(folders(action, state)),
+        Action::Folders(action) => return Some(folders(action.clone(), state)),
         Action::Navigation(NavigationAction::SetCategory { category, .. })
             if !matches!(
                 category,
@@ -729,6 +834,7 @@ mod complete_release_tests {
             &[],
             &[],
             &state.library.all_tracks,
+            &state.library.compilations,
         );
         for key in ["a", "b", "va"] {
             let tracks = album_tracks(&state, key);
@@ -771,6 +877,7 @@ mod complete_release_tests {
             &[],
             &[],
             &state.library.all_tracks,
+            &state.library.compilations,
         );
         state
             .library

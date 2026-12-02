@@ -18,7 +18,147 @@ pub(super) fn is_mini(viewport: Size<Pixels>) -> bool {
     viewport.width < px(720.) || viewport.height < px(520.)
 }
 
+pub(super) fn tool_options(title: &str, cx: &App) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.to_owned().into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(610.), px(440.)),
+            cx,
+        ))),
+        ..Default::default()
+    }
+}
+
+struct PlayerTool {
+    owner: WeakEntity<Desktop>,
+    title: &'static str,
+}
+impl Render for PlayerTool {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self
+            .owner
+            .update(cx, |owner, cx| match self.title {
+                "Visualizer" => owner.player_content(false, cx),
+                "Track Info" => div()
+                    .child(owner.now_playing_title(cx))
+                    .child(owner.now_playing_metadata(cx))
+                    .into_any_element(),
+                _ => owner.similar_window_content(cx),
+            })
+            .ok();
+        let body = div()
+            .id("player-tool")
+            .size_full()
+            .p_3()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .children(content);
+        if self.title == "Visualizer" {
+            body.into_any_element()
+        } else {
+            body.overflow_y_scrollbar().into_any_element()
+        }
+    }
+}
 impl Desktop {
+    fn similar_window_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let model = &self.snapshot.player;
+        let tracks = match model.similar.as_deref() {
+            Some(Ok(tracks)) if !tracks.is_empty() => tracks,
+            Some(Err(message)) => return div().child(message.clone()).into_any_element(),
+            Some(Ok(_)) => return div().child("No similar tracks found.").into_any_element(),
+            None => {
+                return div()
+                    .child(if model.similar_available && model.track.is_some() {
+                        "Loading similar tracks…"
+                    } else {
+                        "Similar tracks unavailable."
+                    })
+                    .into_any_element();
+            }
+        };
+        let generation = self.snapshot.generation;
+        div()
+            .flex()
+            .flex_col()
+            .children(tracks.iter().enumerate().map(|(index, track)| {
+                let track = track.clone();
+                Button::new(("similar-result", index))
+                    .ghost()
+                    .justify_start()
+                    .label(format!("{} — {}", track.title, track.track_artist()))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        let action = crate::app::action::BrowseAction::OpenDetailsInLibrary {
+                            track: Box::new(track.clone()),
+                            destination: crate::app::library_details::Destination::Track,
+                        };
+                        let _ = this.engine.commands.try_send(Command::GuardedActions {
+                            generation,
+                            target: None,
+                            actions: vec![action.into()],
+                        });
+                    }))
+            }))
+            .into_any_element()
+    }
+    pub(super) fn open_player_tool(&mut self, title: &'static str, cx: &mut Context<Self>) {
+        let owner = cx.entity();
+        let app: &mut App = cx;
+        app.defer(move |cx| {
+            if owner
+                .read(cx)
+                .tool_windows
+                .get(title)
+                .copied()
+                .is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, _| window.activate_window())
+                        .is_ok()
+                })
+            {
+                return;
+            }
+            let port = owner.read(cx).engine.commands.clone();
+            match open_window(tool_options(title, cx), cx, |_, cx| {
+                cx.new(|cx| {
+                    if title != "Track Info" {
+                        cx.on_release(move |_, _| {
+                            let _ = port.try_send(Command::PlayerTool {
+                                visualizer: title == "Visualizer",
+                                open: false,
+                            });
+                        })
+                        .detach();
+                    }
+                    cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                    PlayerTool {
+                        owner: owner.downgrade(),
+                        title,
+                    }
+                })
+            }) {
+                Ok((handle, _)) => {
+                    owner.update(cx, |this, _| this.tool_windows.insert(title, handle));
+                    if title != "Track Info" {
+                        let _ = owner
+                            .read(cx)
+                            .engine
+                            .commands
+                            .try_send(Command::PlayerTool {
+                                visualizer: title == "Visualizer",
+                                open: true,
+                            });
+                    }
+                }
+                Err(err) => tracing::warn!("Opening {title} window failed: {err}"),
+            }
+        });
+    }
+
     pub(super) fn track_detail_button(
         &self,
         id: &'static str,
@@ -125,21 +265,19 @@ impl Desktop {
                         ),
                 )
             })
-            .when(!self.snapshot.separate_player, |view| {
-                view.child(
-                    div().absolute().right(px(4.)).top_2().child(
-                        Button::new("close-fullscreen")
-                            .debug_selector(|| "close-fullscreen".into())
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Glyph::X))
-                            .accessibility_label("Close Full Screen")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                let _ = this.engine.commands.try_send(Command::ExitPlayer);
-                            })),
-                    ),
-                )
-            })
+            .child(
+                div().absolute().right(px(4.)).top_2().child(
+                    Button::new("close-fullscreen")
+                        .debug_selector(|| "close-fullscreen".into())
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(Glyph::X))
+                        .accessibility_label("Close Full Screen")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.engine.commands.try_send(Command::ExitPlayer);
+                        })),
+                ),
+            )
             .into_any_element()
     }
 
@@ -200,7 +338,7 @@ impl Desktop {
             .bordered(false)
             .label_width(px(80.));
         if let Some(track) = &model.track {
-            let rows = crate::app::details::now_playing_rows(track);
+            let rows = crate::app::details::now_playing_rows(track, &model.artist_label);
             for (label, value) in rows {
                 if label == "Artist" || label == "Album" {
                     let target = track.clone();
@@ -315,7 +453,9 @@ impl Desktop {
             .snapshot
             .surface
             .as_ref()
-            .filter(|model| expanded && model.player_reader)
+            .filter(|model| {
+                expanded && model.player_reader && !(self.detached_lyrics && model.lyrics.is_some())
+            })
             .cloned();
         if let Some(model) = reader.as_ref() {
             if self
@@ -337,12 +477,7 @@ impl Desktop {
         } else {
             self.player_reader = None;
         }
-        let show_body = reader.is_some() || self.show_visualizer;
-        let header_height = if show_body {
-            self.sheet_header_height
-        } else {
-            self.sheet_size.height
-        };
+        let header_height = self.sheet_header_height;
         let hero_side = (f32::from(header_height) - 32.)
             .max(90.)
             .min((player_width - 260.).max(90.));
@@ -354,7 +489,7 @@ impl Desktop {
                     .player_reader
                     .clone()
                     .map(|view| view.into_any_element())
-                    .or_else(|| self.show_visualizer.then(|| self.player_content(false, cx)));
+                    .unwrap_or_else(|| self.player_content(false, cx));
                 let cover = self.transport_art.clone();
                 let header_owner = cx.entity().downgrade();
                 let header_default = px(crate::ui::layout::player_header(
@@ -402,7 +537,7 @@ impl Desktop {
                             div()
                                 .debug_selector(|| "visualizer-pane".into())
                                 .size_full()
-                                .children(body),
+                                .child(body),
                         ),
                 );
                 let mut sheet = div()
@@ -414,17 +549,15 @@ impl Desktop {
                         self.snapshot.theme == crate::app::theme::ThemeName::BrushedAluminum,
                         |sheet| sheet.child(super::theme::aluminum_surface()),
                     )
-                    .when(show_body, |v| {
-                        v.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top_0()
-                                .h(self.sheet_size.height)
-                                .child(panels),
-                        )
-                    });
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .h(self.sheet_size.height)
+                            .child(panels),
+                    );
                 sheet = sheet.child(
                     div()
                         .absolute()
@@ -567,6 +700,7 @@ impl Desktop {
 
     pub(super) fn enter_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mini_return_size = Some(window.viewport_size());
+        self.mini_return_focus.focus(window, cx);
         window.resize(size(px(360.), px(396.)));
         cx.stop_propagation();
         cx.notify();
@@ -620,8 +754,14 @@ impl Desktop {
                 PlaybackAction::ShowLyrics,
             ),
         ] {
-            let button = Button::new(id).small().tooltip(label).on_click(cx.listener(
-                move |this, _, window, cx| {
+            let button = Button::new(id)
+                .small()
+                .disabled(
+                    matches!(action, PlaybackAction::ShowLyrics)
+                        && !self.snapshot.player.lyrics_available,
+                )
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if matches!(action, PlaybackAction::ShowLyrics) {
                         this.leave_mini(window, cx);
                         this.command(PaletteCommandKind::GotoNowPlaying);
@@ -630,8 +770,7 @@ impl Desktop {
                         .engine
                         .commands
                         .try_send(Command::Action(action.clone().into()));
-                },
-            ));
+                }));
             controls = controls.child(super::theme::playback_button(
                 button,
                 icon,
@@ -640,14 +779,14 @@ impl Desktop {
         }
         if self.mini_return_size.is_some() {
             return div()
+                .key_context("TextampMini")
                 .relative()
                 .size_full()
                 .bg(cx.theme().background)
                 .child(
                     div()
                         .id("mini-artwork-return")
-                        .focusable()
-                        .tab_stop(true)
+                        .track_focus(&self.mini_return_focus)
                         .focus(|style| style.border_1().border_color(cx.theme().selection))
                         .debug_selector(|| "mini-artwork-return".into())
                         .size_full()
@@ -766,19 +905,6 @@ impl Desktop {
             )
             .into_any_element()
     }
-    pub(super) fn now_playing(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let presentation = self.player_content(true, cx);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(div().flex_1().min_h_0().child(presentation))
-            .when(
-                self.snapshot.player.active && self.role != WindowRole::Library,
-                |view| view.child(self.transport(false, cx)),
-            )
-            .into_any_element()
-    }
 
     fn history_row(&self, index: usize) -> AnyElement {
         use gpui_kit::component::menu::ContextMenuExt;
@@ -803,10 +929,6 @@ impl Desktop {
                 .or_else(|| self.cached_artwork(&t.rating_key))
         });
         gpui_kit::component::list::ListItem::new(("history-track", index))
-            .when_some(
-                super::theme::aluminum_list_stripe(self.snapshot.theme, index),
-                |row, stripe| row.bg(stripe),
-            )
             .debug_selector(move || format!("history-track-{index}"))
             .w_full()
             .h(px(40.))
@@ -912,30 +1034,10 @@ impl Desktop {
         } else {
             self.player_queue(cx)
         };
-        let queue_owner = cx.entity().downgrade();
-        let measure_queue = self.role == WindowRole::Queue;
         let queue = div()
             .debug_selector(|| "play-queue".into())
             .track_focus(self.pane_focus.handle(super::keyboard::Pane::Queue))
             .tab_group()
-            .on_prepaint(move |bounds, window, cx| {
-                if !measure_queue {
-                    return;
-                }
-                let changed = queue_owner
-                    .update(cx, |this, _| {
-                        let changed = this.queue_width != bounds.size.width;
-                        this.queue_width = bounds.size.width;
-                        changed
-                    })
-                    .unwrap_or(false);
-                if changed {
-                    let owner = queue_owner.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = owner.update(cx, |_, cx| cx.notify());
-                    });
-                }
-            })
             .size_full()
             .flex()
             .flex_col()
@@ -943,7 +1045,7 @@ impl Desktop {
             .bg(cx.theme().sidebar)
             .child(
                 div()
-                    .h(px(36.))
+                    .h(super::theme::COLUMN_HEADER_HEIGHT)
                     .px_3()
                     .flex_none()
                     .flex()
@@ -952,7 +1054,8 @@ impl Desktop {
                     .child(
                         div()
                             .debug_selector(|| "queue-heading".into())
-                            .text_sm()
+                            .text_size(super::theme::COLUMN_HEADER_FONT_SIZE)
+                            .line_height(super::theme::COLUMN_HEADER_LINE_HEIGHT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if history { "History" } else { "Next" }),
                     ),
@@ -1039,7 +1142,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::component::sidebar::SidebarItem;
-        let visible = self.role == WindowRole::Queue || self.snapshot.queue_open;
+        let visible = self.snapshot.queue_open;
         div()
             .track_focus(self.pane_focus.handle(super::keyboard::Pane::Rail))
             .tab_group()
@@ -1075,13 +1178,8 @@ impl Desktop {
                                 let _ = this.engine.commands.try_send(Command::ToggleQueue);
                                 return;
                             }
-                            let mut actions =
+                            let actions =
                                 vec![crate::app::action::QueueAction::ShowHistory(history).into()];
-                            if !visible {
-                                actions.push(
-                                    crate::app::action::NavigationAction::ToggleQueuePanel.into(),
-                                );
-                            }
                             let _ = this.engine.commands.try_send(Command::GuardedActions {
                                 generation: this.snapshot.generation,
                                 target: None,
@@ -1182,9 +1280,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::base::motion::{Spring, spring};
-        if self.snapshot.separate_player {
-            return content;
-        }
+
         let shown = self.snapshot.queue_open;
         let progress = spring(
             "queue-dock",
@@ -1406,14 +1502,7 @@ impl Desktop {
         let model = self.snapshot.player.clone();
         let fullscreen = model.fullscreen;
         let artwork_size = (f32::from(self.sheet_size.height) * 0.65).clamp(176., 500.);
-        if self.role == WindowRole::NowPlaying && self.snapshot.separate_player && !fullscreen {
-            let information = self.player_information(artwork_size, cx);
-            return div()
-                .size_full()
-                .p_4()
-                .child(information)
-                .into_any_element();
-        }
+
         let modes = TabBar::new("now-playing-modes")
             .w_full()
             .h(px(28.))
@@ -1445,9 +1534,7 @@ impl Desktop {
             .items_center()
             .justify_between()
             .gap_3()
-            .when(fullscreen && !self.snapshot.separate_player, |row| {
-                row.pr_6()
-            })
+            .when(fullscreen, |row| row.pr_6())
             .child(
                 div()
                     .debug_selector(|| "visualizer-mode-tabs".into())
@@ -1461,7 +1548,7 @@ impl Desktop {
                         Scrollbar::horizontal(&self.visualizer_mode_scroll).viewport_from_layout(),
                     ),
             )
-            .when(!fullscreen && !self.snapshot.separate_player, |row| {
+            .when(!fullscreen, |row| {
                 row.child(
                     Button::new("expand-visualizer")
                         .debug_selector(|| "expand-visualizer".into())
@@ -1631,7 +1718,7 @@ impl Desktop {
                         .child(text),
                 )
             });
-        if fullscreen || self.role == WindowRole::Visualizer {
+        if fullscreen {
             return div()
                 .size_full()
                 .flex()
@@ -1739,10 +1826,10 @@ impl Desktop {
             .debug_selector(|| "up-next-panel".into())
             .size_full()
             .px_4()
-            .py_2()
+            .py_1()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_0()
             .child(
                 div()
                     .flex()

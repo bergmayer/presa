@@ -63,7 +63,12 @@ struct ColumnList: UIViewRepresentable {
   let showAlbumNotes: () -> Void
   var dismissFilterKeyboard: () -> Void
 
-  private var artworkColumns: Int { max(2, Int((paneWidth - ColumnListContainer.scrubberWidth) / 130)) }
+  @State private var showsScrubber = false
+  private var artworkColumns: Int { column.gridColumns(in: tableWidth) }
+  private var tableWidth: CGFloat {
+    let hasAlphabet = column.sections?.contains { !$0.label.isEmpty } ?? false
+    return max(1, paneWidth - ColumnListContainer.gutterWidth(hasAlphabet: hasAlphabet, hasScrubber: showsScrubber))
+  }
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
   func makeUIView(context: Context) -> ColumnListContainer {
@@ -84,18 +89,21 @@ struct ColumnList: UIViewRepresentable {
     table.keyboardDismissMode = .interactive
     table.alwaysBounceVertical = true
     table.sectionHeaderTopPadding = 0
-    table.sectionIndexMinimumDisplayRowCount = 0
     table.accessibilityIdentifier = "library-column"
-    return ColumnListContainer(table: table)
+    let container = ColumnListContainer(table: table)
+    container.onAlphabetJump = { [weak coordinator, weak table] index in
+      guard let table else { return }
+      coordinator?.jumpToAlphabetSection(index, in: table)
+    }
+    return container
   }
   func updateUIView(_ container: ColumnListContainer, context: Context) {
+    container.onScrubberVisibilityChange = { shown in
+      DispatchQueue.main.async { showsScrubber = shown }
+    }
     context.coordinator.update(self, table: container.table)
     container.setNeedsLayout()
   }
-  static func dismantleUIView(_ table: ColumnListContainer, coordinator: Coordinator) {
-    coordinator.removeIndexPreview()
-  }
-
   final class Coordinator: NSObject, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     private var parent: ColumnList
     private var rows: [Int: MusicRow] = [:]
@@ -113,8 +121,90 @@ struct ColumnList: UIViewRepresentable {
     private var theme = AppTheme()
     private var gridColumns = 1
     private var rowHeight: CGFloat = 76
-    private let indexPreview = UILabel()
-    private var hideIndexPreview: Task<Void, Never>?
+    private var renderedWidth: CGFloat = 0
+    private var gridAnimator: UIViewPropertyAnimator?
+    private var gridOverlay: UIView?
+
+    private struct GridTile {
+      let position: Int
+      let key: String
+      let view: UIView
+    }
+
+    private func finishGridTransition(_ table: UITableView) {
+      if let gridAnimator, gridAnimator.state == .active { gridAnimator.stopAnimation(true) }
+      gridAnimator = nil
+      gridOverlay?.removeFromSuperview()
+      gridOverlay = nil
+      table.alpha = 1
+    }
+
+    private func tileFrame(_ slot: Int, columns: Int, in band: CGRect, rtl: Bool) -> CGRect {
+      let width = albumTileWidth(band.width - 16, columns: columns)
+      let index = rtl ? columns - slot - 1 : slot
+      return CGRect(x: band.minX + 8 + CGFloat(index) * (width + 10), y: band.minY + 5,
+        width: width, height: max(1, band.height - 10))
+    }
+
+    private func captureGrid(_ table: UITableView) -> (UIView, [GridTile])? {
+      guard table.window != nil, let container = table.superview,
+        !table.isTracking, !table.isDecelerating, !UIAccessibility.isReduceMotionEnabled else { return nil }
+      let overlay = UIView(frame: table.frame)
+      overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      overlay.clipsToBounds = true
+      overlay.isUserInteractionEnabled = false
+      overlay.accessibilityElementsHidden = true
+      let rtl = table.effectiveUserInterfaceLayoutDirection == .rightToLeft
+      let tiles = (table.indexPathsForVisibleRows ?? []).flatMap { path -> [GridTile] in
+        guard path.section < sections.count, let cell = table.cellForRow(at: path) else { return [] }
+        let start = position(path)
+        let grid = gridRange(path.section)
+        guard grid.contains(start) else { return [] }
+        return (start..<min(grid.upperBound, start + gridColumns)).compactMap { index in
+          guard let row = rows[index] else { return nil }
+          let frame = tileFrame(index - start, columns: gridColumns, in: cell.contentView.bounds, rtl: rtl)
+          guard let tile = cell.contentView.resizableSnapshotView(from: frame, afterScreenUpdates: false, withCapInsets: .zero) else { return nil }
+          let rect = cell.contentView.convert(frame, to: container)
+          tile.frame = rect.offsetBy(dx: -table.frame.minX, dy: -table.frame.minY)
+          overlay.addSubview(tile)
+          return GridTile(position: index, key: row.key, view: tile)
+        }
+      }
+      return tiles.isEmpty ? nil : (overlay, tiles)
+    }
+
+    private func animateGrid(_ capture: (UIView, [GridTile]), in table: UITableView) {
+      let (overlay, tiles) = capture
+      table.superview?.insertSubview(overlay, aboveSubview: table)
+      gridOverlay = overlay
+      let rtl = table.effectiveUserInterfaceLayoutDirection == .rightToLeft
+      let destinations = tiles.map { tile -> CGRect in
+        let path = indexPath(tile.position)
+        let start = position(path)
+        guard rows[tile.position]?.key == tile.key, gridRange(path.section).contains(start) else {
+          return tile.view.frame
+        }
+        let band = table.rectForRow(at: path)
+        return tileFrame(tile.position - start, columns: gridColumns,
+          in: CGRect(x: 0, y: band.minY - table.contentOffset.y,
+            width: parent.tableWidth, height: band.height), rtl: rtl)
+      }
+      table.alpha = 0.02
+      let animator = UIViewPropertyAnimator(duration: 0.32, dampingRatio: 1) {
+        for (tile, frame) in zip(tiles, destinations) { tile.view.frame = frame }
+      }
+      animator.addAnimations({
+        table.alpha = 1
+        overlay.alpha = 0
+      }, delayFactor: 0.5)
+      animator.addCompletion { [weak self, weak table, weak overlay] _ in
+        guard let self, let table, self.gridOverlay === overlay else { return }
+        self.gridAnimator = nil
+        self.finishGridTransition(table)
+      }
+      gridAnimator = animator
+      animator.startAnimation()
+    }
 
     init(_ parent: ColumnList) { self.parent = parent }
 
@@ -137,23 +227,18 @@ struct ColumnList: UIViewRepresentable {
       parent.model.send("playlist_gesture", ["owner": parent.column.id,
         "marks": [["index": row.index, "key": row.key, "selected": row.batchSelected != true]]])
     }
-    func removeIndexPreview() {
-      hideIndexPreview?.cancel()
-      indexPreview.removeFromSuperview()
-    }
-
     func update(_ next: ColumnList, table: UITableView) {
       let old = parent.column
       let reset = !initialized || old.id != next.column.id || old.filter != next.column.filter
       if old.id != next.column.id { requestedArtwork.removeAll() }
-      let height = UIFontMetrics.default.scaledValue(for: 76)
+      let height = UIFontMetrics.default.scaledValue(for: next.column.showsRowArtwork == true ? next.column.thumbnailSize + 24 : 76)
       let relatedChanged = old.albumPage?.similar != next.column.albumPage?.similar
         || old.relatedArtists != next.column.relatedArtists
         || old.albumPage?.message != next.column.albumPage?.message
-      let columns = next.column.gridStart != nil && !next.selecting && next.column.playlistEditing != true
+      let columns = next.column.gridRanges?.isEmpty == false && !next.selecting && next.column.playlistEditing != true
         ? next.artworkColumns : 1
       let structureChanged =
-        reset || gridColumns != columns || old.gridStart != next.column.gridStart || old.gridEnd != next.column.gridEnd || old.showsRecommendations != next.column.showsRecommendations || old.count != next.column.count || old.sections != next.column.sections
+        reset || gridColumns != columns || old.showsRowArtwork != next.column.showsRowArtwork || renderedWidth != next.tableWidth || old.gridRanges != next.column.gridRanges || old.showsRecommendations != next.column.showsRecommendations || old.count != next.column.count || old.sections != next.column.sections
         || height != rowHeight
       let editing = next.selecting || next.column.playlistEditing == true
       let contentChanged =
@@ -193,12 +278,23 @@ struct ColumnList: UIViewRepresentable {
 
       }
       let reflow = initialized && !reset && columns != gridColumns
-      let anchor = reflow ? table.indexPathsForVisibleRows?.first(where: { $0.section < sections.count }) : nil
-      let anchorPosition = anchor.map { position($0) }
+      if structureChanged { finishGridTransition(table) }
+      let outgoing = reflow && columns > 1 && gridColumns > 1
+        && old.count == next.column.count && old.sections == next.column.sections
+        && old.gridRanges == next.column.gridRanges
+        ? captureGrid(table) : nil
+      let visible = reflow ? (table.indexPathsForVisibleRows ?? []) : []
+      let selectedPath = old.selectedPosition.flatMap { position in
+        initialized && position < old.count && !sections.isEmpty ? indexPath(position) : nil
+      }
+      let selectedAnchor = selectedPath.flatMap { visible.contains($0) ? $0 : nil }
+      let anchor = selectedAnchor ?? visible.first(where: { $0.section < sections.count })
+      let anchorPosition = selectedAnchor != nil ? old.selectedPosition : anchor.map { position($0) }
       let anchorOffset = anchor.map { table.rectForRow(at: $0).minY - table.contentOffset.y }
       gridColumns = columns
       theme = next.model.theme
       rowHeight = height
+      renderedWidth = next.tableWidth
       if structureChanged { gesture = nil }
       parent = next
       if let list = table as? PlaylistTable {
@@ -214,8 +310,6 @@ struct ColumnList: UIViewRepresentable {
       table.tintColor = UIColor(next.model.theme.tint)
       table.backgroundColor = next.model.theme.tableBackground
       table.separatorColor = UIColor(next.model.theme.muted.opacity(0.2))
-      table.sectionIndexColor = UIColor(next.model.theme.tint)
-      table.sectionIndexBackgroundColor = .clear
       table.indicatorStyle = next.colorScheme == .dark ? .white : .black
       if !initialized || contentChanged || structureChanged {
         rows = Dictionary(
@@ -225,8 +319,17 @@ struct ColumnList: UIViewRepresentable {
             next.column.sections.flatMap { $0.isEmpty ? nil : $0 } ?? [
               ColumnSection(label: "", position: 0)
             ]
+          // Split sections at tile boundaries so interleaved command rows stay full width.
+          let existing = Set(sections.map(\.position))
+          let boundaries = Set((next.column.gridRanges ?? []).flatMap { [$0.start, $0.end] })
+          sections += boundaries.subtracting(existing).filter { $0 < next.column.count }
+            .map { ColumnSection(label: "", position: $0) }
+          sections.sort { $0.position < $1.position }
           indexedSections = sections.indices.filter { !sections[$0].label.isEmpty }
             .sorted { sections[$0].label < sections[$1].label }
+          (table.superview as? ColumnListContainer)?.setAlphabetTitles(
+            indexedSections.map { sections[$0].label }
+          )
 
           requestedWindow = nil
           let reload = {
@@ -243,9 +346,8 @@ struct ColumnList: UIViewRepresentable {
               table.setContentOffset(CGPoint(x: 0, y: min(bottom, max(top, y))), animated: false)
             }
           }
-          if reflow && table.window != nil && !UIAccessibility.isReduceMotionEnabled {
-            UIView.transition(with: table, duration: 0.16, options: [.transitionCrossDissolve, .beginFromCurrentState, .allowUserInteraction], animations: reload)
-          } else { reload() }
+          UIView.performWithoutAnimation(reload)
+          if let outgoing { animateGrid(outgoing, in: table) }
           if reset, next.column.count > 0 {
             let target = old.filter != next.column.filter ? 0 : next.column.selectedPosition ?? 0
             if (album != nil || next.column.artistHeader != nil) && target == 0 {
@@ -292,9 +394,10 @@ struct ColumnList: UIViewRepresentable {
     private func gridRange(_ section: Int) -> Range<Int> {
       let start = sections[section].position
       let end = section + 1 < sections.count ? sections[section + 1].position : parent.column.count
-      guard gridColumns > 1, let first = parent.column.gridStart, let last = parent.column.gridEnd else { return start..<start }
-      let lower = min(end, max(start, first))
-      return lower..<max(lower, min(last, end))
+      guard !parent.selecting, parent.column.playlistEditing != true,
+        let range = parent.column.gridRanges?.first(where: { $0.start <= start && start < $0.end })
+      else { return start..<start }
+      return start..<min(end, range.end)
     }
     private func position(_ path: IndexPath) -> Int {
       guard path.section < sections.count else { return parent.column.count }
@@ -341,27 +444,32 @@ struct ColumnList: UIViewRepresentable {
         let model = parent.model
         let tiles = (0..<gridColumns).map { start + $0 < range.upperBound ? rows[start + $0] : nil }
         cell.contentConfiguration = UIHostingConfiguration {
-          HStack(alignment: .top, spacing: 10) {
-            ForEach(tiles.indices, id: \.self) { slot in
-              if let row = tiles[slot] {
-                Button {
-                  model.send("select", ["owner": column.id, "index": row.index, "key": row.key])
-                } label: {
-                  VStack(alignment: .leading, spacing: 4) {
-                    Color.clear.aspectRatio(1, contentMode: .fit).overlay { Artwork(id: row.artwork) }.clipShape(RoundedRectangle(cornerRadius: 6))
-                    ViewThatFits(in: .horizontal) {
-                      Text(row.albumCaption).fixedSize()
-                      if let balanced = row.balancedCaption { Text(balanced).fixedSize() }
-                      Text(row.albumCaption).lineLimit(3)
-                    }.font(.subheadline)
-                    if column.artistHeader == nil, !row.subtitle.isEmpty { Text(row.subtitle).font(.caption).lineLimit(1) }
-                  }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(row.albumCaption).contextMenu {
-                  ForEach(row.context ?? []) { command in
-                    Button(command.label) { model.invoke(command.token) }.disabled(command.disabled != nil)
+          GeometryReader { geometry in
+            let width = albumTileWidth(geometry.size.width, columns: tiles.count)
+            HStack(alignment: .top, spacing: 10) {
+              ForEach(tiles.indices, id: \.self) { slot in
+                if let row = tiles[slot] {
+                  Button {
+                    model.send("select", ["owner": column.id, "index": row.index, "key": row.key])
+                  } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                      if column.showsRowArtwork != false {
+                        Color.clear.aspectRatio(1, contentMode: .fit).overlay { Artwork(id: row.artwork) }.clipShape(RoundedRectangle(cornerRadius: 6))
+                      }
+                      ViewThatFits(in: .horizontal) {
+                        Text(row.albumCaption).fixedSize()
+                        if let balanced = row.balancedCaption { Text(balanced).fixedSize() }
+                        Text(row.albumCaption).lineLimit(3)
+                      }.font(.subheadline)
+                      if column.artistHeader == nil, !row.subtitle.isEmpty { Text(row.subtitle).font(.caption).lineLimit(1) }
+                    }.frame(width: width, alignment: .leading).contentShape(Rectangle())
+                  }.buttonStyle(.plain).accessibilityLabel(row.albumCaption).contextMenu {
+                    ForEach(row.context ?? []) { command in
+                      Button(command.label) { model.invoke(command.token) }.disabled(command.disabled != nil)
+                    }
                   }
-                }
-              } else { Color.clear.frame(maxWidth: .infinity) }
+                } else { Color.clear.frame(width: width) }
+              }
             }
           }.foregroundStyle(model.theme.text).environment(model)
         }.margins(.horizontal, 8).margins(.vertical, 5)
@@ -379,7 +487,8 @@ struct ColumnList: UIViewRepresentable {
         !editing
         && (marked || (parent.showsSelection && rows[position(path)]?.selected == true))
       cell.backgroundColor =
-        selected ? UIColor(parent.model.theme.tint) : UIColor(parent.model.theme.card)
+        UIColor(selected ? parent.model.theme.tint : parent.column.bandsRows == false
+          ? parent.model.theme.libraryRowBackground(0) : parent.model.theme.libraryRowBackground(start))
       if marked || selected {
         cell.accessibilityTraits.insert(.selected)
       } else {
@@ -396,7 +505,9 @@ struct ColumnList: UIViewRepresentable {
         cell.contentConfiguration = UIHostingConfiguration {
           MusicRowView(
             row: row,
-            selected: selected
+            selected: selected,
+            showsArtwork: parent.column.albumPage == nil,
+            thumbnailSize: parent.column.thumbnailSize
           )
           .environment(parent.model)
         }.margins(.horizontal, 18).margins(.vertical, 7)
@@ -410,7 +521,7 @@ struct ColumnList: UIViewRepresentable {
     func tableView(_ tableView: UITableView, heightForRowAt path: IndexPath) -> CGFloat {
       if path.section == sections.count { return UITableView.automaticDimension }
       if gridRange(path.section).contains(position(path)) {
-        return max(1, tableView.bounds.width / CGFloat(gridColumns)) + UIFontMetrics.default.scaledValue(for: 82)
+        return (parent.column.showsRowArtwork == false ? 0 : parent.tableWidth / CGFloat(gridColumns)) + UIFontMetrics.default.scaledValue(for: 82)
       }
       return rowHeight
     }
@@ -515,44 +626,11 @@ struct ColumnList: UIViewRepresentable {
           })
       }
     }
-    func sectionIndexTitles(for tableView: UITableView) -> [String]? {
-      indexedSections.isEmpty ? nil : indexedSections.map { sections[$0].label }
-    }
-    func tableView(
-      _ tableView: UITableView, sectionForSectionIndexTitle title: String, at index: Int
-    ) -> Int {
-      showIndexPreview(title, in: tableView)
-      return indexedSections[index]
-    }
-    private func showIndexPreview(_ title: String, in table: UITableView) {
-      guard let container = table.superview else { return }
-      if indexPreview.superview !== container {
-        indexPreview.removeFromSuperview()
-        container.addSubview(indexPreview)
-      }
-      if indexPreview.isHidden || indexPreview.text != title {
-        UISelectionFeedbackGenerator().selectionChanged()
-      }
-      indexPreview.text = title
-      indexPreview.font = .systemFont(ofSize: 48, weight: .semibold)
-      indexPreview.textAlignment = .center
-      indexPreview.textColor = UIColor(parent.model.theme.tint)
-      indexPreview.backgroundColor = UIColor(parent.model.theme.card)
-      indexPreview.layer.cornerRadius = 18
-      indexPreview.layer.borderWidth = 1
-      indexPreview.layer.borderColor = UIColor(parent.model.theme.muted.opacity(0.25)).cgColor
-      indexPreview.clipsToBounds = true
-      indexPreview.isUserInteractionEnabled = false
-      indexPreview.accessibilityIdentifier = "alphabet-preview"
-      indexPreview.frame = CGRect(
-        x: table.frame.maxX - 112, y: table.frame.midY - 40, width: 80, height: 80)
-      indexPreview.isHidden = false
-      container.bringSubviewToFront(indexPreview)
-      hideIndexPreview?.cancel()
-      hideIndexPreview = Task { @MainActor [weak self] in
-        do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
-        self?.indexPreview.isHidden = true
-      }
+    func jumpToAlphabetSection(_ index: Int, in table: UITableView) {
+      guard indexedSections.indices.contains(index) else { return }
+      let section = indexedSections[index]
+      guard table.numberOfRows(inSection: section) > 0 else { return }
+      table.scrollToRow(at: IndexPath(row: 0, section: section), at: .top, animated: false)
     }
     func tableView(
       _ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt path: IndexPath
@@ -571,6 +649,7 @@ struct ColumnList: UIViewRepresentable {
       }
     }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+      if gridAnimator != nil, let table = scrollView as? UITableView { finishGridTransition(table) }
       if scrollView.panGestureRecognizer.velocity(in: scrollView).y > 0 {
         // The filter field belongs to the toolbar, outside the table's responder subtree.
         parent.dismissFilterKeyboard()
@@ -608,42 +687,159 @@ struct ColumnList: UIViewRepresentable {
       if !keys.isEmpty {
         parent.model.send("artwork", ["owner": parent.column.id, "keys": keys])
       }
-      if parent.column.more == true && last >= parent.column.count - 5 {
-        parent.model.send("more_rows", ["owner": parent.column.id])
-      }
     }
   }
 }
 
-/// A separate scrubber keeps the table's alphabet index and proportional scrolling independently hittable.
+private func albumTileWidth(_ available: CGFloat, columns: Int) -> CGFloat {
+  max(1, (available - CGFloat(columns - 1) * 10) / CGFloat(columns))
+}
+
+/// Only visible controls reserve space along the trailing edge.
 final class ColumnListContainer: UIView {
-  static let scrubberWidth: CGFloat = 28
+  private static let scrubberWidth: CGFloat = 28
+  private static let alphabetWidth: CGFloat = 24
+  static func gutterWidth(hasAlphabet: Bool, hasScrubber: Bool) -> CGFloat {
+    (hasScrubber ? scrubberWidth : 0) + (hasAlphabet ? alphabetWidth : 0)
+  }
   let table: UITableView
+  var onScrubberVisibilityChange: ((Bool) -> Void)?
   private let scrubber = ListScrubber()
+  private let alphabet = AlphabetStrip()
+  var onAlphabetJump: ((Int) -> Void)? {
+    get { alphabet.onJump }
+    set { alphabet.onJump = newValue }
+  }
+
+  func setAlphabetTitles(_ titles: [String]) {
+    alphabet.setTitles(titles)
+    setNeedsLayout()
+  }
   init(table: UITableView) {
     self.table = table
     super.init(frame: .zero)
     addSubview(table)
+    addSubview(alphabet)
     addSubview(scrubber)
+    scrubber.isHidden = true
     scrubber.table = table
   }
   required init?(coder: NSCoder) { nil }
   override func layoutSubviews() {
     super.layoutSubviews()
     let show = table.contentSize.height > bounds.height * 1.5 && bounds.height > 0
-    let railWidth = show ? Self.scrubberWidth : 0
     let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft
+    let gutter = Self.gutterWidth(hasAlphabet: !alphabet.isHidden, hasScrubber: show)
     table.frame = CGRect(
-      x: leading ? railWidth : 0, y: 0, width: max(0, bounds.width - railWidth),
-      height: bounds.height)
+      x: leading ? gutter : 0, y: 0,
+      width: max(0, bounds.width - gutter), height: bounds.height)
+    alphabet.frame = CGRect(
+      x: leading ? (show ? Self.scrubberWidth : 0) : table.frame.maxX, y: 0,
+      width: alphabet.isHidden ? 0 : Self.alphabetWidth, height: bounds.height)
+    alphabet.tintColor = table.tintColor
     scrubber.frame = CGRect(
-      x: leading ? 0 : table.frame.maxX, y: 0, width: railWidth, height: bounds.height)
+      x: leading ? 0 : alphabet.frame.maxX, y: 0,
+      width: Self.scrubberWidth, height: bounds.height)
+    if scrubber.isHidden == show { onScrubberVisibilityChange?(show) }
     scrubber.isHidden = !show
     table.showsVerticalScrollIndicator = !show
     backgroundColor = table.backgroundColor
     updateThumb()
   }
   func updateThumb() { scrubber.setNeedsLayout() }
+}
+
+private final class AlphabetStrip: UIControl {
+  private let stack = UIStackView()
+  private let selectionFeedback = UISelectionFeedbackGenerator()
+  private var labels: [UILabel] = []
+  private var titles: [String] = []
+  private var selectedLetter: Int?
+  var onJump: ((Int) -> Void)?
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    isAccessibilityElement = true
+    accessibilityTraits = .adjustable
+    accessibilityIdentifier = "alphabet-jump"
+    accessibilityLabel = "Alphabet jump"
+    stack.axis = .vertical
+    stack.distribution = .fillEqually
+    stack.isUserInteractionEnabled = false
+    addSubview(stack)
+    isHidden = true
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func setTitles(_ titles: [String]) {
+    guard titles != self.titles else { return }
+    self.titles = titles
+    labels.forEach { $0.removeFromSuperview() }
+    labels = titles.map { title in
+      let label = UILabel()
+      label.text = title
+      label.textAlignment = .center
+      label.font = .systemFont(ofSize: 11, weight: .semibold)
+      label.adjustsFontSizeToFitWidth = true
+      label.minimumScaleFactor = 0.7
+      label.isAccessibilityElement = false
+      stack.addArrangedSubview(label)
+      return label
+    }
+    selectedLetter = nil
+    accessibilityValue = nil
+    isHidden = titles.isEmpty
+    setNeedsLayout()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let height = min(bounds.height, CGFloat(titles.count) * 22)
+    stack.frame = CGRect(x: 0, y: (bounds.height - height) / 2, width: bounds.width, height: height)
+    updateColors()
+  }
+
+  private func updateColors() {
+    for (index, label) in labels.enumerated() {
+      label.textColor = tintColor
+      label.backgroundColor = index == selectedLetter ? tintColor.withAlphaComponent(0.16) : .clear
+    }
+  }
+
+  override func tintColorDidChange() {
+    super.tintColorDidChange()
+    updateColors()
+  }
+
+  private func jump(_ index: Int) {
+    guard titles.indices.contains(index), selectedLetter != index else { return }
+    selectedLetter = index
+    selectionFeedback.selectionChanged()
+    selectionFeedback.prepare()
+    accessibilityValue = titles[index]
+    updateColors()
+    onJump?(index)
+  }
+
+  private func jump(to touch: UITouch) {
+    guard stack.bounds.height > 0 else { return }
+    let position = touch.location(in: stack).y / stack.bounds.height
+    jump(min(titles.count - 1, max(0, Int(position * CGFloat(titles.count)))))
+  }
+
+  override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+    selectedLetter = nil
+    jump(to: touch)
+    return true
+  }
+
+  override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+    jump(to: touch)
+    return true
+  }
+
+  override func accessibilityIncrement() { jump(min(titles.count - 1, (selectedLetter ?? -1) + 1)) }
+  override func accessibilityDecrement() { jump(max(0, (selectedLetter ?? titles.count) - 1)) }
 }
 
 private final class ListScrubber: UIControl {

@@ -6,20 +6,59 @@ import XCTest
 
 @MainActor
 final class AppearanceTests: XCTestCase {
-  func testDismissingPlayerKeepsSurfaceCloseToMovingArtwork() {
-    let screen = CGRect(x: 0, y: 0, width: 400, height: 760)
-    let bar = CGRect(x: 12, y: 692, width: 376, height: 60)
-    let thumbnailTop = bar.minY + 10
-    let coverTop: CGFloat = 134
-    for progress: CGFloat in [0, 0.25, 0.5, 0.75, 1] {
-      let surface = TransportSurface(expansion: progress, bar: bar,
-        compactContentTop: thumbnailTop, expandedContentTop: coverTop).path(in: screen).boundingRect
-      if progress == 1 { XCTAssertEqual(surface, screen); continue }
-      if progress == 0 { XCTAssertEqual(surface, bar) }
-      let artworkTop = thumbnailTop + progress * (coverTop - thumbnailTop)
-      XCTAssertGreaterThanOrEqual(artworkTop - surface.minY, 9.9)
-      XCTAssertLessThan(artworkTop - surface.minY, 18)
+  func testColumnGutterTracksAlphabetAvailability() throws {
+    let table = UITableView()
+    let column = ColumnListContainer(table: table)
+    column.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+    column.layoutIfNeeded()
+    let initial = table.frame
+    XCTAssertEqual(initial.width, 400)
+    column.setAlphabetTitles(["A", "B", "C"])
+    column.setNeedsLayout()
+    column.layoutIfNeeded()
+    let rail = try XCTUnwrap(column.subviews.first { $0.accessibilityIdentifier == "alphabet-jump" })
+    XCTAssertFalse(rail.isHidden)
+    XCTAssertEqual(table.frame.width, 400 - ColumnListContainer.gutterWidth(hasAlphabet: true, hasScrubber: false))
+    XCTAssertEqual(initial.width - table.frame.width, rail.frame.width)
+    XCTAssertEqual(rail.frame.minX, table.frame.maxX)
+    var jumps = [Int]()
+    column.onAlphabetJump = { jumps.append($0) }
+    rail.accessibilityIncrement()
+    rail.accessibilityDecrement()
+    rail.accessibilityIncrement()
+    rail.accessibilityIncrement()
+    rail.accessibilityIncrement()
+    XCTAssertEqual(jumps, [0, 1, 2])
+    column.setAlphabetTitles([])
+    column.layoutIfNeeded()
+    XCTAssertTrue(rail.isHidden)
+    XCTAssertEqual(table.frame, initial)
+  }
+
+  func testCharacterArtworkRendersBothRustEncodings() throws {
+    let data = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).pngData { context in
+      UIColor.black.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+      UIColor.white.setFill()
+      context.cgContext.fillEllipse(in: CGRect(x: 3, y: 3, width: 26, height: 26))
     }
+    let blocks = try XCTUnwrap(CharacterArtwork.render(data, mode: "halfblocks"))
+    let dots = try XCTUnwrap(CharacterArtwork.render(data, mode: "braille"))
+    XCTAssertGreaterThan(blocks.size.width, 0)
+    XCTAssertGreaterThan(dots.size.height, 0)
+    XCTAssertNotEqual(blocks.pngData(), dots.pngData())
+  }
+
+  func testProjectedArtistGridAndArtworkSize() throws {
+    let payload = #"{"id":"artists","title":"Artists","rows":[],"count":5,"detail":false,"filter":"","options":[],"gridRanges":[{"start":1,"end":3},{"start":4,"end":5}],"artworkSize":0}"#
+    var column = try JSONDecoder().decode(Column.self, from: Data(payload.utf8))
+    XCTAssertEqual(column.gridRanges, [GridRange(start: 1, end: 3), GridRange(start: 4, end: 5)])
+    XCTAssertEqual(column.gridColumns(in: 390), 3)
+    let small = column.thumbnailSize
+    column.artworkSize = 8
+    XCTAssertEqual(column.gridColumns(in: 390), 1)
+    XCTAssertGreaterThan(column.thumbnailSize, small)
+    XCTAssertEqual(column.gridColumns(in: 1_024), 3)
   }
 
   func testNamedHeadingUsesCompactFontBeforeTruncating() throws {
@@ -82,42 +121,31 @@ final class AppearanceTests: XCTestCase {
     XCTAssertEqual(try pixels(in: second), short)
   }
 
-  func testAppleMusicSearchUsesOnlyAppHandoffs() async throws {
-    let query = "Qzxv, live? C++ #2 & Δ"
-    var components = URLComponents()
-    components.host = "music.apple.com"
-    components.path = "/search"
-    components.queryItems = [URLQueryItem(name: "term", value: query)]
-    components.scheme = "https"
-    let universal = try XCTUnwrap(components.url)
-    components.path = "/us/search"
-    let storefront = try XCTUnwrap(components.url)
-    let request = ExternalSearchRequest(label: "Apple Music", url: storefront, webURL: storefront, requiresApp: true)
+  func testAppleMusicHandsOffOnlyToTheInstalledApp() async throws {
+    let search = try XCTUnwrap(URL(string: "https://music.apple.com/us/search?term=FEAR%20-%20The%20Record"))
+    let localSearch = try XCTUnwrap(URL(string: "music://music.apple.com/search?term=FEAR%20-%20The%20Record"))
+    let album = try XCTUnwrap(URL(string: "https://music.apple.com/us/album/the-record/1886918793"))
+    let exact = ExternalSearchRequest(label: "Apple Music", url: album, webURL: search, requiresApp: true)
     var attempts: [URL] = []
-    let opened = await request.open { url, appOnly in
-      attempts.append(url)
+    let opened = await exact.open { url, appOnly in
       XCTAssertTrue(appOnly)
-      return false
-    }
-    XCTAssertFalse(opened)
-    XCTAssertEqual(attempts, [storefront, universal])
-    attempts.removeAll()
-    let accepted = await request.open { url, _ in
       attempts.append(url)
       return true
     }
-    XCTAssertTrue(accepted)
-    XCTAssertEqual(attempts, [storefront])
-    let song = try XCTUnwrap(URL(string: "https://music.apple.com/us/album/doughnut-for-a-snowman/480002450?i=480002454"))
-    let exact = ExternalSearchRequest(label: "Apple Music", url: song, webURL: storefront, requiresApp: true)
-    attempts.removeAll()
-    let fallback = await exact.open { url, appOnly in
-      XCTAssertTrue(appOnly)
-      attempts.append(url)
-      return url == storefront
+    XCTAssertTrue(opened)
+    XCTAssertEqual(attempts, [album])
+
+    for (url, expected) in [(album, [album, localSearch, search]), (search, [localSearch, search])] {
+      let request = ExternalSearchRequest(label: "Apple Music", url: url, webURL: search, requiresApp: true)
+      attempts.removeAll()
+      let opened = await request.open { url, appOnly in
+        XCTAssertEqual(appOnly, url.scheme == "https")
+        attempts.append(url)
+        return false
+      }
+      XCTAssertFalse(opened)
+      XCTAssertEqual(attempts, expected)
     }
-    XCTAssertTrue(fallback)
-    XCTAssertEqual(attempts, [song, storefront])
   }
 
   func testHomeShortcutAcceptsOnlyRegisteredAction() {

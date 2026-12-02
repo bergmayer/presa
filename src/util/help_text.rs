@@ -8,12 +8,16 @@ ESSENTIAL
   :q Enter       Quit (q or Q selects Quit first)
   /              Filter the focused column; title click or Up to header, Enter also opens it
   Ctrl+F         Search (current-folder files for Local/WebDAV)
-  Audio Player: Review Sync shows pending changes. On this player searches synced libraries. / filters either list.
+  Audio Player: choose storage, then check playlists with Space or Enter. / filters long playlist lists. Review Sync shows pending changes. On this player searches synced libraries. / filters either list.
   WebDAV Audio Player: / filters descendants, Enter or row click opens, Space or checkbox click selects, Left goes up.
   Open an empty search to reuse a query whose result you previously chose in this library.
   Search boxes: AND, OR, NOT; parentheses; quotes for exact phrases. Adjacent terms imply AND.
   F1   Ctrl+H    Toggle this help
   Tab / Shift+Tab Next / previous pane; arrows select rows and controls
+  Library         Up from the first sidebar row selects Show / Hide Library. Enter toggles.
+  Journey         Up/Down moves between fields. Right from results reaches the buttons.
+  Lyrics          Left/Right selects an action. Enter runs it. Up/Down scrolls.
+  Queue rail      Arrows select Next or History. Enter opens or closes that list.
   Click           Focus the clicked pane; wheel scrolls under the pointer
   Alt+A          Select visible artist names; arrows choose, Enter opens the artist’s albums
   Dialogs         Tab/Shift+Tab traverses fields and buttons; Enter activates
@@ -35,7 +39,11 @@ NAVIGATE
   Enter          Open selection in the library; never starts playback
   Double-click   Play a track, album or playlist
   Artist Bio     Open the artist biography beside Play on an album
+  Reset View in the palette restores artwork, layout and sidebar defaults across libraries.
+  Play Album Shuffled in the palette starts the album in random order.
+  In title-ordered lists of 128 or more items, move Right past the column header controls to the alphabet strip to scroll by title without changing the selection.
   Album View Options: Grid (default) or List, including playlists and downloads grouped by album.
+  Recently Played albums can sort by Last Played. Reverse order shows the oldest plays first.
   Artist View Options: Show compilation-only artists; hidden name jumps appear dimmed.
   Backspace / Alt+Left   Back through the last six library locations
   Ctrl+Z         Undo the latest library jump or queue edit
@@ -57,7 +65,7 @@ COLUMN HEADERS
   Shift+wheel    Scroll columns horizontally (scrollbar also supports click/drag)
 
 
-The lower-right shortcut labels are clickable; Tab/arrows never focus them.
+Tab to the shortcut rail. Arrows select a button and Enter activates it.
 
 VIEWS  (Ctrl+key)
   L  Library     G  Genres        O  Folders
@@ -152,7 +160,8 @@ TOOLS
   Saving a new library starts its metadata scan without switching playback.
   Enter checks/saves; Esc cancels. Blank password keeps the existing sign-in.
   Removing a server account removes its libraries/sign-ins from Textamp, not music.
-  Settings categories: Libraries, Appearance, Audio, Sidebar, Search, About.
+  Settings categories: Libraries, Appearance, Behavior, Sidebar, Caches, About.
+  In Appearance, R resets the view. In Caches, Enter manages the selected library.
   Library Cache clears that library's metadata or downloaded artwork separately.
   Folder libraries: filename order, / filter, F5 reload, F4 artist biography.
   Saved catalogs/folder trees open first; weekly refresh plus F5. Album listings load on demand.
@@ -184,7 +193,7 @@ TOOLS
   History keeps 30 searches per library across restarts. Arrows browse; Enter opens track details.
   AudioMuse background failures keep cached results; F5 in an analysis category retries.
   Results show title, then artist and album, like playlists.
-  Describe Music: Tab to its search field; Enter searches, arrows browse history and results.
+  Describe Music: use the Library header arrows to reach its search field; Enter searches, arrows browse history and results.
   Search and Similar Tracks: Enter opens the actual details in the library; Alt+Left returns.
   Details: ▷ Play · ▹ Play Next · + Add to Queue. Shift+Enter includes following tracks. These actions are also in the command palette.
   Page Up/Down or the mouse wheel scrolls details. Enter on a queue track opens its details.
@@ -238,7 +247,7 @@ RADIO & QUEUE EDITS  (Queue / Now Playing → Radio / Queue Edits)
   Sonic Mix follows each new song outward; Stay Close Mix retains its seed.
   Both seed-based stations use one track chooser, then explicit Start Radio.
   The artist column header’s ◉ starts a mix for that artist.
-  The Artist Mix station opens a chooser: choose up to 12 artists, then start with Tab.
+  The Artist Mix station opens a chooser: choose up to 12 artists, then press Right and Enter to start.
   Queue Edits rewrite the queue once; repeat an edit to apply it again.
     Twins, Twofer, Stretch, Doppelganger, Opposite Day, Enemies, Shuffle; Ctrl+Z undoes the last edit.
     Opposite Day and Enemies require the AudioMuse Distant Rank plugin.

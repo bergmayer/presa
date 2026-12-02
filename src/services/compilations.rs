@@ -6,6 +6,12 @@ use super::artist_alias_service::{build_artist_lookup, compute_aliases, normaliz
 use crate::library::models::{Album, Artist, Track};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TrackCredit {
+    pub rating_key: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CompilationIndex {
     pub albums: Vec<Album>,
     /// Album excerpts mapped to the complete release after matching song identities.
@@ -17,11 +23,19 @@ pub struct CompilationIndex {
     /// Artists with compilation appearances but no ordinary albums.
     pub artist_keys: HashSet<String>,
     pub artist_map: HashMap<String, Vec<String>>,
+    /// Ordinary albums on which the artist has a track credit but is not the album owner.
+    #[serde(default)]
+    pub guest_albums: HashMap<String, HashSet<String>>,
+    /// Additional recording credits, keyed by track and independent of album ownership.
+    #[serde(default)]
+    pub track_credits: HashMap<String, Vec<TrackCredit>>,
     pub single_artist: HashMap<String, Vec<Album>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ArtistIndex {
+    #[serde(default)]
+    pub joint_artist_names: HashSet<String>,
     pub compilations: CompilationIndex,
     pub track_artists: Vec<Artist>,
     pub aliases: HashMap<String, HashSet<String>>,
@@ -30,6 +44,17 @@ pub struct ArtistIndex {
 
 pub(crate) fn performer_key(name: &str) -> String {
     format!("track_artist:{}", name.to_lowercase())
+}
+
+fn has_multiple_artists(track: &Track) -> bool {
+    !track.joint_artists.is_empty()
+        || track
+            .track_artist()
+            .split(';')
+            .filter(|name| !name.trim().is_empty())
+            .take(2)
+            .count()
+            == 2
 }
 
 fn performer_name(track: &Track) -> Option<&str> {
@@ -45,6 +70,18 @@ fn performer_name(track: &Track) -> Option<&str> {
         })
 }
 
+pub(crate) fn credited_to_album_artist(performer: &str, album_artist: &str) -> bool {
+    let performer = performer.to_lowercase();
+    normalize_artist_name(&performer) == album_artist
+        || [" with ", " featuring ", " feat. ", " ft. "]
+            .into_iter()
+            .any(|marker| {
+                performer.split_once(marker).is_some_and(|(lead, guests)| {
+                    !guests.trim().is_empty() && normalize_artist_name(lead) == album_artist
+                })
+            })
+}
+
 fn song_identity(track: &Track) -> Option<(String, String)> {
     let performer = performer_name(track)?.to_lowercase();
     let title = track.title.trim().to_lowercase();
@@ -56,6 +93,199 @@ fn song_identity(track: &Track) -> Option<(String, String)> {
     ))
 }
 
+/// Put a release assembled from multiple server records in browsing order.
+pub(crate) fn order_release_tracks(tracks: &mut Vec<Track>) {
+    tracks.sort_by(|a, b| {
+        fn order(track: &Track) -> (u32, u32, &str, &str) {
+            (
+                track.parent_index.unwrap_or(1),
+                track.index.unwrap_or(u32::MAX),
+                &track.title,
+                &track.rating_key,
+            )
+        }
+        order(a).cmp(&order(b))
+    });
+    let mut seen = HashSet::new();
+    tracks.retain(|track| seen.insert(track.rating_key.clone()));
+}
+
+impl CompilationIndex {
+    pub(crate) fn canonical_album<'a>(&'a self, key: &'a str) -> &'a str {
+        self.complete_releases.get(key).map_or(key, String::as_str)
+    }
+
+    /// An excerpt can point to a larger release without contributing files
+    /// to it. Previously downloaded excerpt files keep their own group.
+    pub(crate) fn stored_album_group<'a>(&'a self, key: &'a str) -> &'a str {
+        let canonical = self.canonical_album(key);
+        if canonical != key
+            && self
+                .release_members
+                .get(canonical)
+                .is_some_and(|members| members.iter().any(|member| member == key))
+        {
+            canonical
+        } else {
+            key
+        }
+    }
+
+    /// Provider records whose tracks make up the browsable release.
+    pub(crate) fn album_keys<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + Clone {
+        let canonical = self.canonical_album(key);
+        let members = self.release_members.get(canonical);
+        members
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(members.is_none().then_some(canonical))
+    }
+
+    /// A Downloads view may contain just the saved subset of a member album.
+    /// In that view positive catalog counts are needed to establish completion.
+    pub(crate) fn release_listing_complete(
+        &self,
+        key: &str,
+        tracks: &[Track],
+        albums: &[Album],
+        require_counts: bool,
+    ) -> bool {
+        let Some(members) = self.release_members.get(key) else {
+            let count = albums
+                .iter()
+                .find(|album| album.rating_key == key)
+                .and_then(|album| album.leaf_count)
+                .filter(|&n| n > 0);
+            return !tracks.is_empty()
+                && count.map_or(!require_counts, |n| tracks.len() >= n as usize);
+        };
+        let mut counts: HashMap<&str, (usize, Option<u32>)> = members
+            .iter()
+            .map(|key| (key.as_str(), (0, None)))
+            .collect();
+        for track in tracks {
+            let Some((listed, _)) = track
+                .parent_rating_key
+                .as_deref()
+                .and_then(|k| counts.get_mut(k))
+            else {
+                return false;
+            };
+            *listed += 1;
+        }
+        for album in albums {
+            if let Some((_, expected)) = counts.get_mut(album.rating_key.as_str()) {
+                *expected = album.leaf_count;
+            }
+        }
+        !tracks.is_empty()
+            && counts.values().all(|(listed, expected)| {
+                expected.map_or(!require_counts && *listed > 0, |n| *listed >= n as usize)
+            })
+    }
+
+    pub fn artist_label<'a>(&self, track: &'a Track) -> std::borrow::Cow<'a, str> {
+        let primary = track.track_artist();
+        let Some(credits) = self.track_credits.get(&track.rating_key) else {
+            return primary.into();
+        };
+        let mut label = primary.to_owned();
+        for artist in credits {
+            if !track
+                .joint_artists
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&artist.title))
+                && !primary
+                    .split(';')
+                    .any(|name| name.trim().eq_ignore_ascii_case(&artist.title))
+                && !explicit_recording_names(primary)
+                    .any(|name| recording_name(&artist.title) == Some(name))
+            {
+                label.push_str(", ");
+                label.push_str(&artist.title);
+            }
+        }
+        label.into()
+    }
+}
+
+// Solo recording names documented at musicbrainz.org/artist/79a09151-f6cc-48f9-9907-3fdd0b68373f.
+// The catalog's inferred aliases can also include artists whose songs James remixed.
+const JAMES: &str = "Richard D. James";
+const RECORDING_NAMES: &[&str] = &[
+    JAMES,
+    "AFX",
+    "Aphex Twin",
+    "Blue Calx",
+    "Bradley Strider",
+    "Caustic Window",
+    "GAK",
+    "Phonic Boy on Dope",
+    "Polygon Window",
+    "Power-Pill",
+    "Q-Chastic",
+    "Smojphace",
+    "Soit-P.P.",
+    "The Dice Man",
+    "The Tuss",
+    "user18081971",
+    "user48736353001",
+];
+
+fn recording_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("The Aphex Twin") {
+        return Some("Aphex Twin");
+    }
+    RECORDING_NAMES
+        .iter()
+        .copied()
+        .find(|alias| name.eq_ignore_ascii_case(alias))
+}
+
+// Some older catalogs expose featured performers only in the single display credit.
+fn explicit_recording_names(credit: &str) -> impl Iterator<Item = &'static str> + '_ {
+    // Split only on explicit artist-credit separators, leaving ordinary band names intact.
+    credit
+        .split(';')
+        .flat_map(|part| {
+            let separator = part.match_indices(' ').find_map(|(i, _)| {
+                [" feat. ", " ft. ", " featuring ", " with "]
+                    .iter()
+                    .find_map(|sep| {
+                        part.get(i..i + sep.len())
+                            .filter(|s| s.eq_ignore_ascii_case(sep))
+                            .map(|_| (i, sep.len()))
+                    })
+            });
+            let (lead, guest) = separator.map_or((part, None), |(i, len)| {
+                (&part[..i], Some(&part[i + len..]))
+            });
+            std::iter::once(lead).chain(guest)
+        })
+        .filter_map(recording_name)
+}
+
+fn remix_credit(version: &str) -> Option<&'static str> {
+    let version = version.trim().to_ascii_lowercase();
+    if let Some(name) = version
+        .strip_prefix("remix by ")
+        .or_else(|| version.strip_prefix("mix by "))
+    {
+        return recording_name(name);
+    }
+    let (name, role) = version.rsplit_once(' ')?;
+    if !matches!(role, "mix" | "remix") {
+        return None;
+    }
+    recording_name(name).or_else(|| {
+        name.strip_suffix(" fast")
+            .or_else(|| name.strip_suffix(" slow"))
+            .and_then(recording_name)
+    })
+}
+
 impl ArtistIndex {
     pub fn build(artists: &[Artist], albums: &[Album], tracks: &[Track]) -> Self {
         let (aliases, album_display) = compute_aliases(tracks, albums);
@@ -64,40 +294,132 @@ impl ArtistIndex {
             album_display,
             ..Self::default()
         };
-        let mut lookup = build_artist_lookup(artists, &result.aliases);
         let by_key: HashMap<_, _> = artists.iter().map(|a| (a.rating_key.as_str(), a)).collect();
         let mut performers = HashMap::new();
-        let mut album_tracks: HashMap<&str, Vec<&Track>> = HashMap::new();
+        let mut album_tracks: HashMap<&str, Vec<&Track>> = albums
+            .iter()
+            .filter(|album| album.is_compilation_candidate())
+            .map(|album| (album.rating_key.as_str(), Vec::new()))
+            .collect();
+        let ordinary_albums: HashMap<_, _> = albums
+            .iter()
+            .filter(|album| !album.is_compilation_candidate())
+            .map(|album| (album.rating_key.as_str(), album))
+            .collect();
+        result.joint_artist_names = tracks
+            .iter()
+            .filter(|t| has_multiple_artists(t))
+            .map(|t| normalize_artist_name(t.track_artist()))
+            .collect();
+        // A structured display credit on one song cannot redefine a literal artist elsewhere.
+        for name in albums
+            .iter()
+            .map(Album::artist_name)
+            .chain(
+                tracks
+                    .iter()
+                    .filter(|t| !has_multiple_artists(t))
+                    .map(Track::track_artist),
+            )
+            .chain(tracks.iter().flat_map(|t| {
+                t.joint_artists
+                    .iter()
+                    .chain(&t.credited_artists)
+                    .map(String::as_str)
+            }))
+        {
+            result
+                .joint_artist_names
+                .remove(&normalize_artist_name(name));
+        }
+        result.aliases.retain(|_, names| {
+            names.retain(|n| {
+                !result
+                    .joint_artist_names
+                    .contains(&normalize_artist_name(n))
+            });
+            !names.is_empty()
+        });
+        let mut lookup = build_artist_lookup(artists, &result.aliases);
         for track in tracks {
-            if let Some(key) = track.parent_rating_key.as_deref() {
-                album_tracks.entry(key).or_default().push(track);
+            if let Some(tracks) = track
+                .parent_rating_key
+                .as_deref()
+                .and_then(|key| album_tracks.get_mut(key))
+            {
+                tracks.push(track);
             }
             let name = track.track_artist().trim();
-            if name.is_empty() || name == "Unknown Artist" {
+            if name.is_empty()
+                || ["Unknown Artist", "Various Artists", "Various"]
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p))
+            {
                 continue;
             }
-            let normalized = normalize_artist_name(name);
-            let key = lookup.entry(normalized).or_insert_with(|| {
-                // A track's provider ID can refer to an album artist or the first
-                // credited performer. Never reuse it for a different name.
-                performer_key(name)
-            });
-            performers.entry(key.clone()).or_insert_with(|| {
-                by_key
-                    .get(key.as_str())
-                    .map(|a| (*a).clone())
-                    .unwrap_or_else(|| Artist {
-                        rating_key: key.clone(),
-                        title: name.to_owned(),
-                        ..Artist::default()
-                    })
-            });
+            let split = has_multiple_artists(track);
+            let primary = track.joint_artists.is_empty().then_some(name);
+            let mut seen = HashSet::new();
+            for name in primary
+                .into_iter()
+                .flat_map(|name| name.splitn(if split { usize::MAX } else { 1 }, ';'))
+                .chain(track.joint_artists.iter().map(String::as_str))
+                .chain(
+                    track
+                        .credited_artists
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|credit| !split || !credit.eq_ignore_ascii_case(name)),
+                )
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && seen.insert(normalize_artist_name(n)))
+            {
+                let normalized = normalize_artist_name(name);
+                let key = lookup.entry(normalized).or_insert_with(|| {
+                    // A track's provider ID can refer to an album artist or the first
+                    // credited performer. Never reuse it for a different name.
+                    performer_key(name)
+                });
+                if let Some(album) = track
+                    .parent_rating_key
+                    .as_deref()
+                    .and_then(|id| ordinary_albums.get(id))
+                    && (performer_name(track).is_some()
+                        || split
+                        || !track.credited_artists.is_empty())
+                    && album.parent_rating_key.as_ref() != Some(key)
+                    && !credited_to_album_artist(name, &normalize_artist_name(album.artist_name()))
+                {
+                    result
+                        .compilations
+                        .guest_albums
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(album.rating_key.clone());
+                }
+                if split || !name.eq_ignore_ascii_case(track.track_artist().trim()) {
+                    result
+                        .compilations
+                        .track_credits
+                        .entry(track.rating_key.clone())
+                        .or_default()
+                        .push(TrackCredit {
+                            rating_key: key.clone(),
+                            title: name.into(),
+                        });
+                }
+                performers.entry(key.clone()).or_insert_with(|| {
+                    by_key
+                        .get(key.as_str())
+                        .map(|a| (*a).clone())
+                        .unwrap_or_else(|| Artist {
+                            rating_key: key.clone(),
+                            title: name.to_owned(),
+                            ..Artist::default()
+                        })
+                });
+            }
         }
-        result.track_artists = performers.into_values().collect();
-        result
-            .track_artists
-            .sort_by_cached_key(|a| normalize_artist_name(&a.title));
-
         // A split release is recognized by both its title and contained songs;
         // unrelated collections with a common title remain independent albums.
         let mut compilation_songs: HashMap<String, HashSet<(String, String)>> = HashMap::new();
@@ -105,13 +427,20 @@ impl ArtistIndex {
             .iter()
             .filter(|album| album.is_compilation_candidate())
         {
+            let album_artist = normalize_artist_name(album.artist_name());
             if let Some(tracks) = album_tracks
                 .get(album.rating_key.as_str())
                 .filter(|tracks| {
                     tracks
                         .iter()
                         .filter_map(|track| performer_name(track))
-                        .map(normalize_artist_name)
+                        .map(|name| {
+                            if credited_to_album_artist(name, &album_artist) {
+                                album_artist.clone()
+                            } else {
+                                normalize_artist_name(name)
+                            }
+                        })
                         .collect::<HashSet<_>>()
                         .len()
                         > 1
@@ -214,12 +543,24 @@ impl ArtistIndex {
                 continue;
             }
             let tracks = album_tracks.get(album.rating_key.as_str());
-            let names: HashSet<_> = tracks
+            let mut names: HashSet<_> = tracks
                 .into_iter()
                 .flatten()
+                .filter(|t| !has_multiple_artists(t))
                 .filter_map(|t| performer_name(t))
                 .map(normalize_artist_name)
                 .collect();
+            for track in tracks.into_iter().flatten() {
+                names.extend(
+                    result
+                        .compilations
+                        .track_credits
+                        .get(&track.rating_key)
+                        .into_iter()
+                        .flatten()
+                        .map(|c| normalize_artist_name(&c.title)),
+                );
+            }
             let complete = tracks.is_some_and(|tracks| {
                 !tracks.is_empty()
                     && album
@@ -230,15 +571,18 @@ impl ArtistIndex {
             // A single cached performer does not establish a solo release:
             // Various Artists albums can contain only one song from that artist.
             // Reassign a collection only when its album credit agrees as well.
-            let sole_artist = if !album.has_compilation_title() && complete && names.len() == 1 {
-                names
-                    .iter()
-                    .next()
-                    .filter(|name| **name == normalize_artist_name(album.artist_name()))
-                    .and_then(|name| lookup.get(name))
-            } else {
-                None
-            };
+            let album_artist = normalize_artist_name(album.artist_name());
+            let sole_artist = (!album.has_compilation_title()
+                && complete
+                && tracks.is_some_and(|tracks| {
+                    tracks.iter().all(|track| {
+                        performer_name(track).is_some_and(|performer| {
+                            credited_to_album_artist(performer, &album_artist)
+                        })
+                    })
+                }))
+            .then(|| lookup.get(&album_artist))
+            .flatten();
             if sole_artist.is_none()
                 || compilation_songs
                     .get(&album.title.trim().to_lowercase())
@@ -269,12 +613,16 @@ impl ArtistIndex {
                 }
             } else if let Some(key) = sole_artist {
                 let key = key.clone();
-                if let Some(track) = tracks.and_then(|tracks| tracks.first()) {
-                    result.album_display.insert(
-                        album.rating_key.clone(),
-                        track.track_artist().trim().to_owned(),
-                    );
-                }
+                result.album_display.insert(
+                    album.rating_key.clone(),
+                    tracks
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|track| performer_name(track))
+                        .find(|name| normalize_artist_name(name) == album_artist)
+                        .unwrap_or_else(|| album.artist_name().trim())
+                        .to_owned(),
+                );
                 ordinary_owners.insert(key.clone());
                 result
                     .compilations
@@ -287,10 +635,99 @@ impl ArtistIndex {
                 }
             }
         }
-        result
+        let excluded: HashSet<_> = result
             .compilations
-            .artist_keys
-            .retain(|key| !ordinary_owners.contains(key));
+            .albums
+            .iter()
+            .map(|a| &a.rating_key)
+            .collect();
+        let eligible: HashSet<_> = albums
+            .iter()
+            .filter(|a| {
+                !excluded.contains(&a.rating_key) && recording_name(a.artist_name()).is_none()
+            })
+            .map(|a| a.rating_key.as_str())
+            .collect();
+        let named: HashMap<_, _> = artists
+            .iter()
+            .map(|a| (normalize_artist_name(&a.title), a))
+            .collect();
+        for track in tracks {
+            let Some(album) = track
+                .parent_rating_key
+                .as_ref()
+                .filter(|id| eligible.contains(id.as_str()))
+            else {
+                continue;
+            };
+            let names = track
+                .original_title
+                .as_deref()
+                .into_iter()
+                .chain(
+                    track
+                        .joint_artists
+                        .iter()
+                        .chain(&track.credited_artists)
+                        .map(String::as_str),
+                )
+                .flat_map(explicit_recording_names)
+                .chain(
+                    track
+                        .title
+                        .rsplit_once(" - ")
+                        .and_then(|(_, version)| remix_credit(version)),
+                )
+                .chain(
+                    track
+                        .title
+                        .match_indices(['(', '['])
+                        .filter_map(|(i, open)| {
+                            track.title[i + 1..]
+                                .split_once(if open == "(" { ')' } else { ']' })
+                                .and_then(|(version, _)| remix_credit(version))
+                        }),
+                );
+            for name in names.flat_map(|name| [name, JAMES]) {
+                let artist = named
+                    .get(&normalize_artist_name(name))
+                    .copied()
+                    .cloned()
+                    .unwrap_or_else(|| Artist {
+                        rating_key: performer_key(name),
+                        title: name.into(),
+                        ..Default::default()
+                    });
+                result
+                    .compilations
+                    .guest_albums
+                    .entry(artist.rating_key.clone())
+                    .or_default()
+                    .insert(album.clone());
+                performers
+                    .entry(artist.rating_key.clone())
+                    .or_insert_with(|| artist.clone());
+                let credits = result
+                    .compilations
+                    .track_credits
+                    .entry(track.rating_key.clone())
+                    .or_default();
+                if !credits.iter().any(|a| a.rating_key == artist.rating_key) {
+                    credits.push(TrackCredit {
+                        rating_key: artist.rating_key,
+                        title: artist.title,
+                    });
+                }
+            }
+        }
+        result.track_artists = performers.into_values().collect();
+        result
+            .track_artists
+            .sort_by_cached_key(|a| normalize_artist_name(&a.title));
+
+        result.compilations.artist_keys.retain(|key| {
+            !ordinary_owners.contains(key) && !result.compilations.guest_albums.contains_key(key)
+        });
         result
     }
 }
@@ -324,6 +761,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn joint_track_credit_indexes_both_artists_and_preserves_band_names() {
+        let albums = [
+            album("blue", "!!!", false, 2),
+            album("band", "Belle & Sebastian", false, 1),
+        ];
+        let mut joint = track("blue", "!!! & Meah Pace");
+        joint.rating_key = "panama".into();
+        joint.joint_artists = vec!["!!!".into(), "Meah Pace".into()];
+        let mut solo = track("blue", "Meah Pace");
+        solo.rating_key = "solo".into();
+        let artists = [
+            artist("!!!"),
+            artist("!!! & Meah Pace"),
+            artist("Belle & Sebastian"),
+        ];
+        let result = ArtistIndex::build(
+            &artists,
+            &albums,
+            &[joint.clone(), solo, track("band", "Belle & Sebastian")],
+        );
+        assert_eq!(
+            result.joint_artist_names,
+            HashSet::from(["!!! & meah pace".into()])
+        );
+        assert_eq!(
+            result.compilations.guest_albums[&performer_key("Meah Pace")],
+            HashSet::from(["blue".into()])
+        );
+        assert_eq!(
+            result.compilations.track_credits["panama"]
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            ["!!!", "Meah Pace"]
+        );
+        assert_eq!(result.compilations.artist_label(&joint), "!!! & Meah Pace");
+        assert!(
+            result
+                .track_artists
+                .iter()
+                .all(|a| a.title != "!!! & Meah Pace")
+        );
+    }
+    #[test]
+    fn semicolon_track_credit_lists_the_album_under_each_artist() {
+        let mut joint = track("release", "Neil Young; Crazy Horse");
+        joint.rating_key = "song".into();
+        let index = ArtistIndex::build(
+            &[
+                artist("Neil Young"),
+                artist("Crazy Horse"),
+                artist("Neil Young & Crazy Horse"),
+            ],
+            &[album("release", "Neil Young & Crazy Horse", false, 1)],
+            &[joint],
+        );
+        for key in ["Neil Young", "Crazy Horse"] {
+            assert!(index.compilations.guest_albums[key].contains("release"));
+        }
+        assert!(
+            !index
+                .joint_artist_names
+                .contains("neil young & crazy horse")
+        );
+    }
+
+    #[test]
+    fn literal_ampersand_credit_survives_a_matching_structured_display_credit() {
+        let mut literal = track("first", "AFX & Guest");
+        literal.rating_key = "one".into();
+        let mut structured = track("second", "AFX & Guest");
+        structured.rating_key = "two".into();
+        structured.joint_artists = vec!["AFX".into(), "Guest".into()];
+        let index = ArtistIndex::build(
+            &[artist("AFX"), artist("Guest"), artist("AFX & Guest")],
+            &[
+                album("first", "Guest", false, 1),
+                album("second", "Guest", false, 1),
+            ],
+            &[literal, structured],
+        );
+        assert!(!index.joint_artist_names.contains("afx & guest"));
+        assert!(!index.compilations.track_credits.contains_key("one"));
+        assert!(index.compilations.guest_albums["AFX"].contains("second"));
+        assert!(!index.compilations.guest_albums["AFX"].contains("first"));
+    }
+    #[test]
+    fn joint_album_credit_and_structured_band_credit_preserve_performer_boundaries() {
+        let albums = [
+            album("duet", "A & B", false, 2),
+            album("guest", "A", false, 1),
+        ];
+        let mut joint = track("guest", "A feat. Belle & Sebastian");
+        joint.rating_key = "feat".into();
+        joint.joint_artists = vec!["A".into(), "Belle & Sebastian".into()];
+        let index = ArtistIndex::build(
+            &[artist("A"), artist("B"), artist("A & B")],
+            &albums,
+            &[track("duet", "A"), track("duet", "B"), joint.clone()],
+        );
+        for key in ["A", "B"] {
+            assert!(index.compilations.guest_albums[key].contains("duet"));
+        }
+        assert!(!index.joint_artist_names.contains("a & b"));
+        assert_eq!(
+            index.compilations.artist_label(&joint),
+            joint.track_artist()
+        );
+        assert!(
+            index.compilations.guest_albums[&performer_key("Belle & Sebastian")].contains("guest")
+        );
+    }
     #[test]
     fn tagged_and_various_artist_compilations_group_appearances_without_hiding_solo_artists() {
         let artists = [artist("A"), artist("B"), artist("Various Artists")];
@@ -460,6 +1010,22 @@ mod tests {
             assert_eq!(result.compilations.albums.len(), 1);
             assert!(result.compilations.artist_keys.contains("The A"));
         }
+    }
+
+    #[test]
+    fn tagged_singles_collection_with_guest_credits_stays_under_its_lead_artist() {
+        let albums = [album("mgm", "Micky Dolenz", true, 2)];
+        let artist = [artist("Micky Dolenz")];
+        let tagged = track("mgm", "Micky Dolenz with Christian Nesmith & Circe Link");
+        let solo = track("mgm", "Micky Dolenz");
+        let result = ArtistIndex::build(&artist, &albums, &[tagged, solo.clone()]);
+        assert!(result.compilations.albums.is_empty());
+        assert_eq!(
+            result.compilations.single_artist["Micky Dolenz"][0].rating_key,
+            "mgm"
+        );
+        let result = ArtistIndex::build(&artist, &albums, &[solo, track("mgm", "Another Artist")]);
+        assert_eq!(result.compilations.albums.len(), 1);
     }
 
     #[test]

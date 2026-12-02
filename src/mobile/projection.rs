@@ -7,7 +7,94 @@ use std::{
     sync::Arc,
 };
 
-const ALPHABET_INDEX_THRESHOLD: usize = 270;
+use crate::app::alphabet::THRESHOLD as ALPHABET_INDEX_THRESHOLD;
+
+/// Queue and history keep independent identity through mailbox coalescing.
+pub(super) struct Model {
+    pub(super) body: Value,
+    pub(super) queue: Arc<Value>,
+    pub(super) history: Arc<Value>,
+}
+
+#[derive(Default)]
+struct QueueProjection {
+    generation: u64,
+    playing: Option<usize>,
+    rows: Arc<Value>,
+    artwork_keys: Vec<String>,
+    tokens: Vec<u64>,
+}
+
+impl QueueProjection {
+    fn project(
+        &mut self,
+        state: &AppState,
+        adapter: &mut Adapter,
+        assets: &mut Assets,
+        reuse: bool,
+    ) {
+        let playing = match state.playback_mode {
+            PlaybackMode::Radio => state.radio.track_index,
+            _ => state.queue.index,
+        };
+        if reuse && self.generation == state.library_generation && self.rows.is_array() {
+            adapter.retain_tokens(&self.tokens);
+            for (index, key) in self.artwork_keys.iter().enumerate() {
+                let id = assets.artwork(state, key, "album");
+                if self.rows[index]["artwork"].as_str() != Some(&id) {
+                    Arc::make_mut(&mut self.rows)[index]["artwork"] = json!(id);
+                }
+            }
+            if self.playing != playing {
+                for (index, selected) in [(self.playing, false), (playing, true)] {
+                    if let Some(index) = index
+                        && index < self.artwork_keys.len()
+                    {
+                        Arc::make_mut(&mut self.rows)[index]["selected"] = json!(selected);
+                    }
+                }
+            }
+        } else {
+            self.generation = state.library_generation;
+            self.artwork_keys.clear();
+            self.tokens.clear();
+            let mut occurrences = HashMap::<&str, usize>::new();
+            let rows = state
+                .playback_tracks()
+                .iter()
+                .enumerate()
+                .map(|(index, track)| {
+                    let occurrence = occurrences.entry(&track.rating_key).or_default();
+                    let id = format!("{}:{}", track.rating_key, *occurrence);
+                    *occurrence += 1;
+                    let key = track
+                        .parent_rating_key
+                        .as_ref()
+                        .unwrap_or(&track.rating_key);
+                    self.artwork_keys.push(key.clone());
+                    let details = button(
+                        state,
+                        adapter,
+                        &format!("queue:{id}:details"),
+                        "Track Details",
+                        jump(track.clone(), app::library_details::Destination::Track),
+                    );
+                    self.tokens
+                        .push(details["token"].as_u64().expect("button has a token"));
+                    json!({"id":id,"key":track.rating_key,"index":index,"title":track.title,
+                    "subtitle":format!("{} · {}",track.artist_name(),track.album_name()),
+                    "kind":"track","year":null,"artwork":assets.artwork(state,key,"album"),
+                    "selected":playing==Some(index),"details":details})
+                })
+                .collect();
+            let rows = Value::Array(rows);
+            if *self.rows != rows {
+                self.rows = Arc::new(rows);
+            }
+        }
+        self.playing = playing;
+    }
+}
 
 /// Bounded immutable image handoff. The persistent source cache remains authoritative.
 #[derive(Default)]
@@ -15,12 +102,23 @@ pub(super) struct Assets {
     pub(super) bytes: Arc<HashMap<String, Arc<Vec<u8>>>>,
     order: std::collections::VecDeque<String>,
     total_bytes: usize,
+    queue: QueueProjection,
+    history: Arc<Value>,
     artwork_revision: Option<(u64, u64)>,
-    artwork_ids: HashMap<String, String>,
+    artwork_ids: HashMap<String, (Option<u64>, String)>,
+    column_indices: HashMap<String, (Vec<Value>, Vec<std::ops::Range<usize>>)>,
+    #[cfg(test)]
+    index_rows: usize,
+    #[cfg(test)]
+    hashed_images: usize,
 }
 impl Assets {
     fn insert(&mut self, bytes: &[u8]) -> String {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
+        #[cfg(test)]
+        {
+            self.hashed_images += 1;
+        }
         bytes.hash(&mut hash);
         let id = format!("{:x}", hash.finish());
         if !self.bytes.contains_key(&id) {
@@ -41,17 +139,25 @@ impl Assets {
     fn artwork(&mut self, state: &AppState, key: &str, kind: &str) -> String {
         let revision = (state.library_generation, state.artwork.grid_revision);
         if self.artwork_revision != Some(revision) {
+            if self.artwork_revision.map(|revision| revision.0) == Some(state.library_generation) {
+                self.artwork_ids
+                    .retain(|key, _| state.artwork.grid_cache.contains_key(key));
+            } else {
+                self.artwork_ids.clear();
+            }
             self.artwork_revision = Some(revision);
-            self.artwork_ids.clear();
         }
         if let Some(bytes) = state.artwork.grid_cache.get(key) {
-            if let Some(id) = self.artwork_ids.get(key)
+            let version = state.artwork.grid_item_revision(key);
+            if let Some((cached_version, id)) = self.artwork_ids.get(key)
+                && version.is_some()
+                && *cached_version == version
                 && self.bytes.contains_key(id)
             {
                 return id.clone();
             }
             let id = self.insert(bytes);
-            self.artwork_ids.insert(key.into(), id.clone());
+            self.artwork_ids.insert(key.into(), (version, id.clone()));
             return id;
         }
         self.placeholder(kind)
@@ -331,6 +437,7 @@ fn detail_json(
         command
     });
     let mut links = vec![];
+    let mut rows = doc.rows;
     let mut album_artist = None;
     if let Some(track) = doc.track.as_ref() {
         if doc.kind == app::details::Kind::Album {
@@ -344,6 +451,38 @@ fn detail_json(
                 ));
             }
         } else {
+            if let Some(index) = rows.iter().position(|(label, _)| label == "Genres") {
+                rows.splice(
+                    index..=index,
+                    track
+                        .genres
+                        .iter()
+                        .map(|name| ("Genres".into(), name.clone())),
+                );
+                for name in &track.genres {
+                    if let Some(genre) = state
+                        .library
+                        .album_genres
+                        .iter()
+                        .find(|genre| genre.title.eq_ignore_ascii_case(name))
+                    {
+                        let result = app::library_details::RecentResult {
+                            label: genre.title.clone(),
+                            key: genre.key.clone(),
+                            target: app::library_details::RecentTarget::Genre,
+                        };
+                        let mut link = button(
+                            state,
+                            adapter,
+                            &format!("{identity}:genre:{}", genre.key),
+                            name,
+                            Binding::Actions(vec![result.open()]),
+                        );
+                        link["section"] = json!("Genres");
+                        links.push(link);
+                    }
+                }
+            }
             for (label, destination) in [
                 (
                     track.artist_name(),
@@ -418,18 +557,48 @@ fn detail_json(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    json!({"id":identity,"title":doc.title,"kind":kind,"subtitle":doc.subtitle,"rows":doc.rows,"text":doc.text,
+    json!({"id":identity,"title":doc.title,"kind":kind,"subtitle":doc.subtitle,"rows":rows,"text":doc.text,
         "review":doc.album_info.as_ref().map(|info| &info.review),"albumURL":doc.album_info.as_ref().and_then(|info|info.display_link().map(|url|url.as_str())),
         "artistBio":bio,"lyrics":doc.lyrics,"loading":doc.loading,"artwork":if kind == "track" { doc.track.as_ref().filter(|_|doc.track_artwork).map(|t|assets.artwork(state,&t.rating_key,kind)) } else {Some(assets.artwork(state,key,kind))},"actions":actions(state,adapter,&identity,doc.controls),
         "albumArtist":album_artist,"links":links,"related":related,"similar":similar,"relatedTitle":doc.kind.related_label(),
         "message":doc.similar.map(|value|value.message).unwrap_or_default()})
 }
 
+fn grid_ranges<'a>(items: impl Iterator<Item = &'a BrowseItem>) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (position, item) in items.enumerate() {
+        if app::view_options::grid_item(item) {
+            if let Some(range) = ranges.last_mut().filter(|range| range.end == position) {
+                range.end += 1;
+            } else {
+                ranges.push(position..position + 1);
+            }
+        }
+    }
+    ranges
+}
+
 fn view_options(state: &AppState, adapter: &mut Adapter, popup: &SortPopupState) -> Vec<Value> {
     let owner = super::commands::owner(state, popup.column_idx);
-    app::view_options::choices(state, popup).into_iter().map(|choice| {
-        json!({"menuGroup":if matches!(choice.id, SortPopupOption::SortMode(_) | SortPopupOption::Direction) {"Sort"} else {"Display"},"token":adapter.bind(state,&format!("{owner}:option:{:?}",choice.id),Binding::ViewOption{column:popup.column_idx,option:choice.id}),"label":choice.label,"checked":choice.checked})
-    }).collect()
+    let mut controls: Vec<Value> = app::view_options::choices(state, popup).into_iter().map(|choice| {
+        json!({"menuGroup":app::view_options::group(choice.id).label(),"token":adapter.bind(state,&format!("{owner}:option:{:?}",choice.id),Binding::ViewOption{column:popup.column_idx,option:choice.id}),"label":choice.label,"checked":choice.checked})
+    }).collect();
+    for (label, action) in app::view_options::artwork_size_choices(state, popup.column_idx) {
+        let enabled = action.is_some();
+        let mut command = button(
+            state,
+            adapter,
+            &format!("{owner}:{label}"),
+            label,
+            Binding::Actions(action.into_iter().collect()),
+        );
+        command["menuGroup"] = json!(app::view_options::Group::View.label());
+        if !enabled {
+            command["disabled"] = json!("Artwork size limit reached");
+        }
+        controls.push(command);
+    }
+    controls
 }
 
 fn artist_web_search(state: &AppState, adapter: &mut Adapter, owner: &str, name: &str) -> Value {
@@ -562,7 +731,34 @@ pub(super) fn library_loading(state: &AppState) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets) -> Value {
+    project_columns(state, adapter, assets, false)
+}
+
+#[cfg(test)]
+fn project_columns(
+    state: &AppState,
+    adapter: &mut Adapter,
+    assets: &mut Assets,
+    unchanged_items: bool,
+) -> Value {
+    let model = project(state, adapter, assets, unchanged_items);
+    let mut body = model.body;
+    body["queue"] = (*model.queue).clone();
+    body["history"] = (*model.history).clone();
+    body
+}
+
+pub(super) fn project(
+    state: &AppState,
+    adapter: &mut Adapter,
+    assets: &mut Assets,
+    unchanged_items: bool,
+) -> Model {
+    if !unchanged_items {
+        assets.column_indices.clear();
+    }
     adapter.begin_projection();
     let opening = library_loading(state);
     let library_stations = state
@@ -585,11 +781,7 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             item
         })
         .collect::<Vec<_>>();
-    let sidebar = if opening {
-        Vec::new()
-    } else {
-        app::sidebar::sidebar(state)
-    };
+    let sidebar = app::sidebar::mobile_sidebar(state);
     let mut groups = Vec::new();
     for group in sidebar.iter().filter_map(|row| row.parent) {
         if !groups.contains(&group) {
@@ -610,35 +802,57 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             command
         })
         .collect::<Vec<_>>();
-    let roots=sidebar.into_iter().filter(|row|!row.header).map(|row| {
+    let mut roots=sidebar.into_iter().filter(|row|!row.header).map(|row| {
         let label=row.label.clone(); let section=row.parent.map(|parent|parent.label()).unwrap_or("Library");
         let context = playlist_context(state, adapter, row.playlist_key.as_deref());
         let active = state.library_navigation.has_columns() && row.active;
         let identity = row.playlist_key.as_deref().unwrap_or(&label);
         json!({"active":active,"token":adapter.bind(state,&format!("sidebar:{section}:{identity}"),Binding::Sidebar(row)),"label":label,"section":section,"context":context})
     }).collect::<Vec<_>>();
+    let playlists = app::sidebar::SidebarGroup::Playlists;
+    if !sidebar_groups
+        .iter()
+        .any(|group| group["label"] == playlists.label())
+    {
+        let position = roots
+            .iter()
+            .rposition(|row| row["section"] == "Albums" || row["label"] == "Artists")
+            .map_or(0, |index| index + 1);
+        roots.insert(position, json!({
+            "label": playlists.label(),
+            "section": "Library",
+            "token": adapter.bind(state, "sidebar-group:Playlists", Binding::SidebarGroup(playlists)),
+        }));
+    }
     let radio = state.browse_category == BrowseCategory::Library
         && state.desktop_library_root == LibraryRoot::Radio;
     let mut columns=state.browse_nav().filter(|_| state.library_navigation.has_columns() && !radio).map(|nav|nav.columns.iter().enumerate().skip(super::commands::hidden_root_columns(state)).map(|(index,column)| {
-        let filtering=state.list_filter.active && state.list_filter.category==state.browse_category && state.list_filter.column==index;
-        let matched = state.list_filter.results.as_ref().filter(|_| filtering).map(|r| r.matched_indices.as_slice());
-        let count = matched.map_or(column.items.len(), <[usize]>::len);
-        let row_index = |position: usize| matched.map_or(position, |rows| rows[position]);
+        let displayed = app::filtering::DisplayedRows::new(state, index, column.items.len());
+        let filtering = displayed.filtering;
+        let count = displayed.count;
         let owner = super::commands::owner(state,index);
-        let selected = matched.map_or(column.selected_index, |rows| rows.iter().position(|&i| i == column.selected_index).unwrap_or(0));
+        let selected = displayed.display_position(column.selected_index).unwrap_or(0);
         let range = adapter.window(&owner,count,selected);
         let album_key = match &column.play_all_row { Some(PlayAllRow::Album { rating_key, .. }) => Some(rating_key.as_str()), _ => None };
-        let more = column.lazy.as_ref().is_some_and(|lazy|lazy.total.is_none_or(|total|column.tracks.len() < total as usize));
-        let sections = if count > ALPHABET_INDEX_THRESHOLD { alphabet_sections((0..count).map(|p| &column.items[row_index(p)])) } else { vec![] };
-        let grid = app::view_options::album_grid(state,index);
-        let grid_start = grid.then(||(0..count).position(|p| matches!(column.items.get(row_index(p)),Some(BrowseItem::Album{..})))).flatten();
+        let (sections, grid_ranges) = assets.column_indices.entry(owner.clone()).or_insert_with(|| {
+            let sections = alphabet_sections(state, index);
+            let grid = app::view_options::library_grid(state,index);
+            let ranges = if grid { grid_ranges((0..count).filter_map(|p| column.items.get(displayed.source_index(p)))) } else { vec![] };
+            #[cfg(test)]
+            { assets.index_rows += if grid { count } else { 0 }; }
+            (sections,ranges)
+        }).clone();
+        let hide_artist = column.has_uniform_album_credit();
         let rows=range.clone().enumerate().filter_map(|(offset,p)| {
-            let i = row_index(p);
+            let i = displayed.source_index(p);
             let item=column.items.get(i)?;
             let (kind,subtitle,year)=match item {
                 BrowseItem::Album{artist,year,..}=>("album",artist.clone(),*year),
                 BrowseItem::Artist{..}=>("artist",String::new(),None),
-                BrowseItem::Track{artist_name,duration_ms,..}=>("track",format!("{} · {}",artist_name.as_deref().unwrap_or(""),crate::util::format_duration(*duration_ms)),None),
+                BrowseItem::Track { artist_name, duration_ms, .. } => {
+                    let subtitle = app::presentation::track_subtitle(artist_name.as_deref().filter(|_| !hide_artist), *duration_ms);
+                    ("track", subtitle, None)
+                }
                 _=>("folder",String::new(),None)
             };
             let pending = item.pending_download().and_then(|id|app::downloads::pending_status(state,id));
@@ -651,8 +865,8 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
                 app::view_options::caption_lines(&caption).map(|(a,b)| format!("{a}\n{b}"))
             } else { None };
             Some(json!({"balancedCaption":balanced_caption,"pending":pending,"cancel":cancel,"id":format!("{i}:{}",item.key()),"key":item.key(),"index":i,"position":range.start+offset,"title":item.title(),"subtitle":subtitle,"kind":kind,"year":year,"context":context,
-                "artwork": if (grid || column.artwork_visible) && (kind=="album" || kind=="artist") {Some(assets.artwork(state,item.key(),kind))} else if column.artwork_visible && kind == "track" && album_key.is_none() {
-                    column.tracks.get(i).and_then(|track| track.parent_rating_key.as_deref()).map(|key| assets.artwork(state,key,"album"))
+                "artwork": if column.artwork_visible && (kind=="album" || kind=="artist") {Some(assets.artwork(state,item.key(),kind))} else if column.artwork_visible && kind == "track" && album_key.is_none() {
+                    Some(assets.artwork(state,item.key(),"album"))
                 } else {None},"batchSelected":column.selected_set.contains(&i),"selected":if column.selected_set.is_empty(){i==column.selected_index}else{column.selected_set.contains(&i)}}))
         }).collect::<Vec<_>>();
         let options=app::view_options::for_column(state,index).map(|popup|view_options(state,adapter,&popup)).unwrap_or_default();
@@ -660,7 +874,7 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
         let editable = !edit_controls.is_empty();
         let editing = editable && column.playlist_editing;
         let edit_buttons = actions(state,adapter,&owner,edit_controls);
-        let mut playback = if !column.tracks.is_empty() { column.play_all_row.as_ref().map(|row|actions(state,adapter,&format!("{owner}:playback"),app::playback_controls::collection_controls(row,&column.ready_tracks()))).unwrap_or_default() } else { vec![] };
+        let mut playback = if !column.tracks.is_empty() { column.play_all_row.as_ref().map(|row|actions(state,adapter,&format!("{owner}:playback"),app::playback_controls::for_column(row, column))).unwrap_or_default() } else { vec![] };
         if index == 1 && app::sources::audiomuse::description_results(state).is_some() {
             let mut save = button(state, adapter, &format!("{owner}:save-playlist"), "Save as Playlist", Binding::Actions(vec![app::sources::audiomuse::Command::PromptSavePlaylist.into()]));
             save["symbol"] = json!("square.and.arrow.down");
@@ -677,6 +891,23 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
         let title = column.artist_header.as_ref().map_or(title, |info|info.artist_name.as_str());
         let album_page = album_key.and_then(|key| app::details::album_page(state, column)
             .map(|doc| detail_json(state, adapter, assets, doc, key)));
+        let album_favorite = album_key.map(|key| {
+            use app::sources::navidrome::{NavAction, commands::{Command, FavoriteItem, favorite_status}};
+            let favorite = favorite_status(state, &FavoriteItem::Album(key.into()));
+            let starred = favorite == Some(true);
+            let label = if starred { "Unfavorite Album" } else { "Favorite Album" };
+            let mut item = button(state, adapter, &format!("{owner}:album-favorite"), label,
+                Binding::Actions(vec![NavAction::Command(Command::StarAlbum { key: key.into(), starred: !starred }).into()]));
+            item["symbol"] = json!(if starred { "heart.fill" } else { "heart" });
+            if favorite.is_none() || state.downloads.is_offline() || state.sources.nav_tasks.contains_key("metadata-write") {
+                item["disabled"] = json!("Favorite unavailable");
+            }
+            item
+        });
+        let remove_album_download = album_key.filter(|key| app::downloads::album_download_complete(state, key, column.compilation_tracks.as_deref().unwrap_or(&column.tracks))).map(|key| {
+            button(state, adapter, &format!("{owner}:remove-album-download"), "Remove Download",
+                Binding::Actions(vec![app::downloads::Command::RemoveAlbum(key.into()).into()]))
+        });
         let artist_header = column.artist_header.as_ref().map(|info| {
             let action = SearchAction::ShowArtistBio { artist_key: info.artist_key.clone(), artist_name: info.artist_name.clone() };
             let reader = button(state,adapter,&format!("{owner}:artist-bio"),"Artist Biography",Binding::Actions(vec![action.into()]));
@@ -685,7 +916,7 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             });
             json!({"mix":mix,"artwork":assets.artwork(state,&info.artist_key,"artist"),"text":info.excerpt(),"reader":reader,"loading":info.task.is_some(),"search":info.needs_web_search().then(||artist_web_search(state,adapter,&format!("{owner}:artist-search"),&info.artist_name))})
         });
-        json!({"id":owner,"gridEnd":grid.then(||(0..count).rfind(|p|matches!(column.items.get(row_index(*p)),Some(BrowseItem::Album{..}))).map(|p|p+1)).flatten(),"gridStart":grid_start,"artistRelated":column.artist_header.as_ref().map(|info| related_artist_buttons(state,adapter,assets,&info.document.related_artists)), "artistHeader":artist_header,"albumPage":album_page,"namedDestination":named_destination,"playlistEditControls":edit_buttons,"playlistEditing":editing,"title":title,"compactTitle":if title == column.title && column.play_all_row.is_none() {crate::util::column_heading::destination(title)} else {title},"rows":rows,"more":more,"count":count,"summary":if state.desktop_library_root == LibraryRoot::Downloads && index == 0 {Some(app::downloads::summary(state,count))}else{None},"sections":sections,"selectedPosition":selected,"detail":column.details.is_some(),
+        json!({"id":owner,"showsRowArtwork":column.artwork_visible,"gridRanges":grid_ranges,"artworkSize":app::view_options::artwork_size(state,index),"artistRelated":column.artist_header.as_ref().map(|info| related_artist_buttons(state,adapter,assets,&info.document.related_artists)), "artistHeader":artist_header,"albumPage":album_page,"albumFavorite":album_favorite,"removeAlbumDownload":remove_album_download,"namedDestination":named_destination,"playlistEditControls":edit_buttons,"playlistEditing":editing,"title":title,"compactTitle":if title == column.title && column.play_all_row.is_none() {crate::util::column_heading::destination(title)} else {title},"rows":rows,"count":count,"summary":if state.desktop_library_root == LibraryRoot::Downloads && index == 0 {Some(app::downloads::summary(state,count))}else{None},"sections":sections,"selectedPosition":selected,"detail":column.details.is_some(),
             "filter":if filtering {state.list_filter.query.as_str()}else{""},"filterActive":filtering,"options":options,"playback":playback,
              "albumDetailsArtwork":album_key.map(|key| assets.artwork(state,key,"album")),"albumArtworkKey":album_key,
             "descriptionPrompt":index == 0 && state.desktop_library_root == LibraryRoot::DescribeMusic})
@@ -693,18 +924,17 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
     }).collect::<Vec<_>>()).unwrap_or_default();
     if state.library_navigation.has_columns() && state.browse_category == BrowseCategory::Folders {
         columns = state.folder_state.as_ref().map(|nav| nav.columns.iter().enumerate().map(|(index, column)| {
-            let filtering = state.list_filter.active && state.list_filter.category == BrowseCategory::Folders && state.list_filter.column == index;
-            let matched = state.list_filter.results.as_ref().filter(|_| filtering).map(|r| r.matched_indices.as_slice());
-            let count = matched.map_or(column.items.len(), <[usize]>::len);
-            let row_index = |position: usize| matched.map_or(position, |rows| rows[position]);
+            let displayed = app::filtering::DisplayedRows::new(state, index, column.items.len());
+            let filtering = displayed.filtering;
+            let count = displayed.count;
             let owner = super::commands::owner(state,index);
-            let selected = matched.map_or(column.selected_index, |rows| rows.iter().position(|&i| i == column.selected_index).unwrap_or(0));
+            let selected = displayed.display_position(column.selected_index).unwrap_or(0);
             let range = adapter.window(&owner,count,selected);
-            let sections = if count > ALPHABET_INDEX_THRESHOLD { title_sections((0..count).map(|position| (position,column.items[row_index(position)].title.as_str()))) } else { vec![] };
-            let rows = range.clone().enumerate().map(|(offset,position)| {
-                let index = row_index(position);
-                let item = &column.items[index];
-                json!({"id":item.key,"key":item.key,"index":index,"position":range.start+offset,"title":item.title,"subtitle":"","kind":if item.is_track(){"track"}else{"folder"},"year":null,"artwork":state.sources.active.folder().and_then(|source| {let dir=if item.is_track(){item.key.rsplit_once('/').map_or("",|(dir,_)|dir)}else{&item.key};let key=crate::library::track::Track::folder_cover_key(source,dir);state.artwork.grid_cache.contains_key(&key).then(||assets.artwork(state,&key,"album"))}),"batchSelected":column.selected_set.contains(&index),"selected":index==column.selected_index})
+            let sections = assets.column_indices.entry(owner.clone()).or_insert_with(|| (alphabet_sections(state, index), Vec::new())).0.clone();
+            let rows = range.clone().enumerate().filter_map(|(offset,position)| {
+                let index = displayed.source_index(position);
+                let item = column.items.get(index)?;
+                Some(json!({"id":item.key,"key":item.key,"index":index,"position":range.start+offset,"title":item.title,"subtitle":"","kind":if item.is_track(){"track"}else{"folder"},"year":null,"artwork":state.sources.active.folder().and_then(|source| {let dir=if item.is_track(){item.key.rsplit_once('/').map_or("",|(dir,_)|dir)}else{&item.key};let key=crate::library::track::Track::folder_cover_key(source,dir);state.artwork.grid_cache.contains_key(&key).then(||assets.artwork(state,&key,"album"))}),"batchSelected":column.selected_set.contains(&index),"selected":index==column.selected_index}))
             }).collect::<Vec<_>>();
             json!({"id":owner,"namedDestination":index > 0,"title":column.title,"rows":rows,"count":count,"sections":sections,"selectedPosition":selected,"detail":false,"filter":if filtering{state.list_filter.query.as_str()}else{""},"filterActive":filtering,"options":[]})
         }).collect()).unwrap_or_default();
@@ -745,7 +975,7 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             .unwrap_or_default();
         let items = app::sidebar::filtered_group_rows(state, group.label(), &query);
         let matched = 0..items.len();
-        let sections = if matched.len() > ALPHABET_INDEX_THRESHOLD {
+        let sections = if matched.len() >= ALPHABET_INDEX_THRESHOLD {
             title_sections(
                 items
                     .iter()
@@ -764,7 +994,7 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             let token = adapter.bind(state, &format!("sidebar:{}:{identity}", group.label()), Binding::Sidebar(row));
             json!({"id":format!("sidebar:{identity}"),"key":identity,"index":index,"title":label,"subtitle":"","kind":"category","selected":selected,"activation":token,"context":context})
         }).collect::<Vec<_>>();
-        columns.insert(0, json!({"id":owner,"title":group.label(),"count":rows.len(),"rows":rows,"sections":sections,"detail":false,"sidebar":true,"filter":query,"filterActive":!query.is_empty(),"options":[]}));
+        columns.insert(0, json!({"id":owner,"title":group.label(),"count":rows.len(),"rows":rows,"sections":sections,"detail":false,"sidebar":true,"bandsRows":group == app::sidebar::SidebarGroup::Playlists,"filter":query,"filterActive":!query.is_empty(),"options":[]}));
     }
     let owners = columns
         .iter()
@@ -776,14 +1006,21 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
     adapter
         .group_filters
         .retain(|owner, _| owners.contains(owner.as_str()));
-    let playing_index = match state.playback_mode {
-        PlaybackMode::Radio => state.radio.track_index,
-        _ => state.queue.index,
-    };
-    let mut occurrences = HashMap::<String, usize>::new();
-    let queue=state.playback_tracks().iter().enumerate().map(|(index,track)| { let occurrence = occurrences.entry(track.rating_key.clone()).or_default(); let id = format!("{}:{}", track.rating_key, *occurrence); *occurrence += 1; json!({"id":id,"key":track.rating_key,"index":index,"title":track.title,"subtitle":format!("{} · {}",track.artist_name(),track.album_name()),"kind":"track","year":null,
-        "artwork":assets.artwork(state,track.parent_rating_key.as_deref().unwrap_or(&track.rating_key),"album"),"selected":playing_index==Some(index),
-        "details":button(state,adapter,&format!("queue:{id}:details"),"Track Details",jump(track.clone(),app::library_details::Destination::Track))})}).collect::<Vec<_>>();
+    let reuse_history = unchanged_items
+        && assets.queue.generation == state.library_generation
+        && assets.history.is_array();
+    let mut queue = std::mem::take(&mut assets.queue);
+    queue.project(state, adapter, assets, unchanged_items);
+    assets.queue = queue;
+    if !reuse_history {
+        let history = Value::Array(state.listening_history.iter().map(|p|
+            json!({"id":p.id,"artist":p.artist,"album":p.album,"title":p.title,"time":p.time,
+                "available":p.resolved_track(state).is_some()})
+        ).collect());
+        if *assets.history != history {
+            assets.history = Arc::new(history);
+        }
+    }
     let queue_modes = app::queue_modes::choices(state)
         .into_iter()
         .map(|choice| {
@@ -807,10 +1044,10 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             json!({"controlId":identity,"token":adapter.bind(state,&identity,Binding::Tool(tool.tool)),"label":tool.label,"description":tool.description,"menuGroup":tool.group,"active":tool.active,"disabled":tool.disabled_reason})
         })
         .collect::<Vec<_>>();
-    let settings=SettingsPage::ALL.into_iter().flat_map(|page|app::preferences::page(state,page).into_iter().filter_map(move |preference| {
+    let mut settings=SettingsPage::ALL.into_iter().flat_map(|page|app::preferences::page(state,page).into_iter().filter_map(move |preference| {
         if matches!(preference.id,TextampSetting::Presentation(_)) {return None;}
         Some((page,preference))
-    })).map(|(page,preference)| { let (kind, bounds) = match &preference.value { app::preferences::Value::Toggle{..} => ("toggle", None), app::preferences::Value::Choice{..} => ("choice", None), app::preferences::Value::Count{current,min,max,..} => ("count", Some([*current,*min,*max])), app::preferences::Value::Text{..} => ("text", None) }; json!({"kind":kind,"bounds":bounds,"token":adapter.bind(state,&format!("preference:{:?}",preference.id),Binding::Actions(vec![SettingsAction::ActivatePreference(preference.id).into()])),"label":preference.label,"section":if page == SettingsPage::Sidebar {"Library"} else {page.name()},"group":preference.group,"description":preference.description,"checked":preference.value.checked(),"value":preference.value.display(),"choices":if preference.id == TextampSetting::Transcode {
+    })).map(|(page,preference)| { let (kind, bounds) = match &preference.value { app::preferences::Value::Toggle{..} => ("toggle", None), app::preferences::Value::Choice{..} => ("choice", None), app::preferences::Value::Count{current,min,max,..} => ("count", Some([*current,*min,*max])), app::preferences::Value::Text{..} => ("text", None) }; json!({"kind":kind,"bounds":bounds,"token":adapter.bind(state,&format!("preference:{:?}",preference.id),Binding::Actions(vec![SettingsAction::ActivatePreference(preference.id).into()])),"label":preference.label,"section":match page { SettingsPage::Sidebar => "Library", SettingsPage::Behavior if matches!(preference.id, TextampSetting::ExternalSearch(_) | TextampSetting::WebSearch(_)) => "Search", SettingsPage::Behavior => "Audio", _ => page.name() },"group":preference.group,"description":preference.description,"checked":preference.value.checked(),"value":preference.value.display(),"choices":if preference.id == TextampSetting::Transcode {
             Some(app::preferences::TRANSCODE_BITRATES.into_iter().map(|bitrate| {
                 let label = if bitrate == 0 { "Original audio".into() } else { format!("Up to {bitrate} kbps") };
                 let mut choice = button(state, adapter, &format!("transcode:{bitrate}"), &label,
@@ -819,6 +1056,16 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
                 choice
             }).collect::<Vec<_>>())
         } else { None }}) }).collect::<Vec<_>>();
+    let mut reset = button(
+        state,
+        adapter,
+        "settings:reset-view",
+        "Reset View",
+        Binding::Actions(vec![SettingsAction::ResetViewPreferences.into()]),
+    );
+    reset["section"] = json!("Appearance");
+    reset["group"] = json!("View");
+    settings.push(reset);
     let discovery = [
         (PaletteCommandKind::OpenRadioBrowser, "Radio", "r"),
         (PaletteCommandKind::LibraryMix, "Library Mix", "l"),
@@ -1025,14 +1272,22 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
         json!({"start":launcher.start_track.as_ref().map(|track|track.title.as_str()).unwrap_or(""),"end":launcher.end_track.as_ref().map(|track|track.title.as_str()).unwrap_or(""),"count":launcher.track_count_input,"query":launcher.query,
             "drilled":!matches!(launcher.drill,AdventureDrillLevel::Search),"ready":matches!(launcher.stage,JourneyStage::Ready(_)),"radio":launcher.purpose != TrackPickerPurpose::Journey,"loading":launcher.loading || matches!(launcher.stage,JourneyStage::Generating { .. }),"choices":choices,"actions":controls,"error":if let JourneyStage::Failed(error)=&launcher.stage {Some(error)}else{None}})
     });
-    let file_asset = "playlist-document";
-    let mut exporting = false;
+    let file_prefix = "playlist-document:";
+    let input_instance = state.popups.input_instance();
+    let file_asset = format!("{file_prefix}{}", input_instance.unwrap_or_default());
+    if assets
+        .bytes
+        .keys()
+        .any(|key| key.starts_with(file_prefix) && key != &file_asset)
+    {
+        Arc::make_mut(&mut assets.bytes)
+            .retain(|key, _| !key.starts_with(file_prefix) || key == &file_asset);
+    }
     let input = state.popups.input_dialog().map(|input| {
         let (file_mode, generation) = match &input.action_type {
             InputDialogAction::ExportPlaylist {generation, contents, ..} => {
-                exporting = true;
-                if !assets.bytes.get(file_asset).is_some_and(|old| Arc::ptr_eq(old, contents)) {
-                    Arc::make_mut(&mut assets.bytes).insert(file_asset.into(), contents.clone());
+                if !assets.bytes.get(&file_asset).is_some_and(|old| Arc::ptr_eq(old, contents)) {
+                    Arc::make_mut(&mut assets.bytes).insert(file_asset.clone(), contents.clone());
                 }
                 (Some("export"), Some(*generation))
             }
@@ -1040,27 +1295,36 @@ pub(super) fn model(state: &AppState, adapter: &mut Adapter, assets: &mut Assets
             _ => (None,None),
         };
         json!({"title":input.title,"text":input.input.to_string(),"submit":input.action_type.submit_label(),
-            "fileMode":file_mode,"generation":generation,"asset":exporting.then_some(file_asset)})
+            "instance":input_instance,"fileMode":file_mode,"generation":generation,"asset":(file_mode == Some("export")).then_some(file_asset)})
     });
-    if !exporting && assets.bytes.contains_key(file_asset) {
-        Arc::make_mut(&mut assets.bytes).remove(file_asset);
-    }
     let confirmation = state
         .popups
         .confirm_dialog()
-        .map(|dialog| json!({"title":dialog.title,"text":dialog.message}));
+        .map(|dialog| json!({"instance":state.popups.confirmation_instance(),"title":dialog.title,"text":dialog.message}));
     let mut model = json!({"libraryNavigationId":format!("{}:{:?}:{:?}",state.library_generation,state.desktop_library_root,state.jump_history.head()),"tab":adapter.tab,"sheet":adapter.sheet,"settingsOpen":state.view == View::Settings,"libraryLoading":opening,"roots":roots,"sidebarGroups":sidebar_groups,"columns":columns,"detail":details(state,adapter,assets),"trackDetail":state.track_pane_open,"canReturn":state.jump_history.head().is_some(),
-        "queueMode":app::queue_modes::label(state),"queueModes":queue_modes,"externalSearches":external_searches,"queue":queue,"history":state.listening_history.iter().map(|p|json!({"id":p.id,"artist":p.artist,"album":p.album,"title":p.title,"time":p.time})).collect::<Vec<_>>(),"tools":tools,"settings":settings,"libraries":libraries,"caches":caches,"search":search,"searchQuery":state.search.query,"searchPending":app::handlers::dispatch_search::search_pending(state),"palette":palette,"palettePath":state.palette.path,"paletteBack":palette_back,"connection":connection,
+        "queueMode":app::queue_modes::label(state),"queueModes":queue_modes,"externalSearches":external_searches,"tools":tools,"settings":settings,"libraries":libraries,"caches":caches,"search":search,"searchQuery":state.search.query,"searchPending":app::handlers::dispatch_search::search_pending(state),"palette":palette,"palettePath":state.palette.path,"paletteBack":palette_back,"connection":connection,
         "theme":theme(state.theme),"artworkMode":state.artwork.mode.name(),"loading":app::activity::message(state),
         "notice":notice,"activityAction":app::activity::target(state).map(|_|adapter.bind(state,"download-activity",Binding::Actions(vec![app::downloads::Command::Open.into()]))),"offline":state.downloads.is_offline(),
-        "lyricsView":app::lyrics::view(state),"lyrics":state.popups.text().map(|popup|popup.text.clone()),"downloads":downloads,"singlesLimit":state.singles_track_limit,"journey":journey,"input":input,"confirmation":confirmation,"dialog":dialog(state,adapter)});
+        "lyricsView":app::lyrics::view(state),"lyrics":state.popups.text().map(|popup|popup.text.clone()),"downloads":downloads,"journey":journey,"input":input,"confirmation":confirmation,"dialog":dialog(state,adapter)});
+    model["libraryGeneration"] = json!(state.library_generation);
+    model["navigationOwner"] = json!(super::commands::navigation_owner(state));
+    model["viewResetGeneration"] = json!(state.view_reset_generation);
+    model["dockedQueue"] = json!(match state.docked_queue {
+        DockedQueue::Closed => "closed",
+        DockedQueue::Next => "next",
+        DockedQueue::History => "history",
+    });
     model["libraryStations"] = Value::Array(library_stations);
     model["discovery"] = Value::Array(discovery);
     if let Some(doc) = app::details::now_playing_details(state) {
         model["playingDetail"] = detail_json(state, adapter, assets, doc, "");
     }
     adapter.finish_projection();
-    model
+    Model {
+        body: model,
+        queue: assets.queue.rows.clone(),
+        history: assets.history.clone(),
+    }
 }
 
 fn playlist_context(state: &AppState, adapter: &mut Adapter, key: Option<&str>) -> Vec<Value> {
@@ -1257,33 +1521,26 @@ fn row_context(
     }
 }
 
-fn alphabet_sections<'a>(items: impl Iterator<Item = &'a BrowseItem>) -> Vec<Value> {
-    title_sections(items.enumerate().filter_map(|(position, item)| {
-        (!matches!(
-            item,
-            BrowseItem::AllArtists
-                | BrowseItem::AllTracks { .. }
-                | BrowseItem::ArtistInfo { .. }
-                | BrowseItem::Compilations
-                | BrowseItem::CompilationTracks { .. }
-        ))
-        .then_some((position, item.title()))
-    }))
+fn alphabet_sections(state: &AppState, column: usize) -> Vec<Value> {
+    let targets = app::alphabet::sections(state, column);
+    let mut sections = Vec::with_capacity(targets.len() + 1);
+    if targets.first().is_some_and(|section| section.position > 0) {
+        sections.push(json!({"label":"","position":0}));
+    }
+    sections.extend(
+        targets
+            .into_iter()
+            .map(|section| json!({"label":section.letter,"position":section.position})),
+    );
+    sections
 }
 
 fn title_sections<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Vec<Value> {
-    use app::handlers::helpers::{ALPHABET_STRIP_LETTERS, sort_letter};
     let mut sections = vec![];
     let mut seen = std::collections::HashSet::new();
     for (position, title) in titles {
-        let first = sort_letter(title, 0).unwrap_or('%');
-        let letter = match first {
-            c if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
-            c if c.is_ascii_digit() => '0',
-            c if c.is_ascii() => '%',
-            _ => '文',
-        };
-        if !ALPHABET_STRIP_LETTERS.contains(&letter.to_ascii_lowercase()) || !seen.insert(letter) {
+        let letter = app::alphabet::bucket(title, 0);
+        if !seen.insert(letter) {
             continue;
         }
         if sections.is_empty() && position > 0 {
@@ -1342,14 +1599,94 @@ fn theme(name: app::theme::ThemeName) -> Value {
     let p = palette.map(color);
     json!({"name":name.config_name(),"background":p.bg_primary,"surface":p.bg_secondary,"foreground":p.fg_primary,"secondary":p.fg_secondary,"accent":p.fg_accent,"border":p.border,"errorForeground":p.error})
 }
+pub(super) fn visualization(state: &AppState) -> Value {
+    let tab = state.visualizer_tab;
+    let mut frame =
+        json!({"mode": tab.name(), "choices": VisualizerTab::ALL.map(|tab| tab.name())});
+    frame["unavailable"] = json!(
+        VisualizerTab::ALL
+            .into_iter()
+            .filter(|tab| !app::visualization::available(state, *tab))
+            .map(|tab| tab.name())
+            .collect::<Vec<_>>()
+    );
+    if state.current_track().is_none() {
+        frame["message"] = json!("Nothing playing");
+        return frame;
+    }
+    match tab {
+        VisualizerTab::Waveform => {
+            if let Some(data) = state.waveform.data() {
+                frame["waveform"] = json!(data.resample(300));
+            } else {
+                frame["message"] = json!(
+                    state
+                        .waveform
+                        .error()
+                        .map(String::as_str)
+                        .unwrap_or("Preparing waveform…")
+                );
+            }
+        }
+        VisualizerTab::Spectrum | VisualizerTab::Spectrogram | VisualizerTab::Landscape => {
+            if let Some(data) = state.spectrogram.data().filter(|data| data.frame_count > 0) {
+                frame["spectra"] = json!(app::visualization::spectral_frames(
+                    data,
+                    tab,
+                    state.playback.position_ms
+                ));
+            } else {
+                frame["message"] = json!(
+                    state
+                        .spectrogram
+                        .error()
+                        .or(state.waveform.error())
+                        .map(String::as_str)
+                        .unwrap_or("Preparing spectral data…")
+                );
+            }
+        }
+        VisualizerTab::Vectorscope => {
+            let points: Vec<_> = state
+                .vectorscope_buffer
+                .iter()
+                .step_by(4)
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            if points.is_empty() {
+                frame["message"] = json!("Live stereo samples unavailable");
+            } else {
+                frame["points"] = json!(points);
+            }
+        }
+        VisualizerTab::Meters => {
+            if state.studio_meters.available {
+                frame["rms"] = json!(state.studio_meters.rms);
+                frame["peak"] = json!(state.studio_meters.held);
+            } else {
+                frame["message"] = json!("Live audio levels unavailable");
+            }
+        }
+    }
+    frame
+}
+
 pub(super) fn player(state: &AppState, assets: &mut Assets) -> Value {
     let track = state.current_track();
     let artwork = match state.current_artwork_bytes() {
         Some(bytes) => assets.insert(bytes),
         None => assets.placeholder("track"),
     };
-    json!({"key":track.map(|t|t.rating_key.as_str()),"title":track.map(|t|t.title.as_str()).unwrap_or("Nothing playing"),"artist":track.map(|t|t.track_artist()).unwrap_or(""),"albumArtist":track.and_then(|t|t.distinct_album_artist()),"album":track.map(|t|t.album_name()).unwrap_or(""),
-        "autoMix":state.playback.auto_mix,"waveform":state.waveform.data().map(|data| data.resample(300)),"waveformMessage":if track.is_none(){Some("Nothing playing")}else if state.waveform.error().is_some(){Some("Waveform unavailable")}else if state.waveform.data().is_none(){Some("Preparing waveform…")}else{None},"playing":state.playback.status==PlayStatus::Playing,"position":state.playback.position_ms,"duration":state.playback.duration_ms,"volume":state.playback.volume,"artwork":artwork,"rows":track.map(app::details::now_playing_rows).unwrap_or_default()})
+    let favorite = track.and_then(|track| {
+        app::sources::navidrome::commands::favorite_status(
+            state,
+            &app::sources::navidrome::commands::FavoriteItem::Track(track.rating_key.clone()),
+        )
+    });
+    json!({"mediaId":state.playback.preparation_id,"buffering":state.playback.status==PlayStatus::Buffering,
+        "playWhenReady":state.playback.status==PlayStatus::Playing || (state.playback.status==PlayStatus::Buffering && state.playback.paused_buffering_attempt!=Some(state.playback.request_id)),
+        "key":track.map(|t|t.rating_key.as_str()),"title":track.map(|t|t.title.as_str()).unwrap_or("Nothing playing"),"artist":track.map(|t|state.library.compilations.artist_label(t)).unwrap_or_default(),"albumArtist":track.and_then(|t|t.distinct_album_artist()),"album":track.map(|t|t.album_name()).unwrap_or(""),
+        "favorite":favorite,"favoriteBusy":state.sources.nav_tasks.contains_key("metadata-write") || state.downloads.is_offline(),"lyricsAvailable":app::lyrics::available(state),"autoMix":state.playback.auto_mix,"waveform":state.waveform.data().map(|data| data.resample(300)),"waveformMessage":if track.is_none(){Some("Nothing playing")}else if state.waveform.error().is_some(){Some("Waveform unavailable")}else if state.waveform.data().is_none(){Some("Preparing waveform…")}else{None},"playing":state.playback.status==PlayStatus::Playing,"position":state.playback.position_ms,"duration":state.playback.duration_ms,"volume":state.playback.volume,"artwork":artwork,"rows":track.map(|t| app::details::now_playing_rows(t, &state.library.compilations.artist_label(t))).unwrap_or_default()})
 }
 
 #[cfg(test)]
@@ -1378,7 +1715,6 @@ mod tests {
                 token: remove["token"].as_u64().unwrap(),
             },
             &mut state,
-            &Default::default(),
         );
         assert!(
             matches!(actions.as_slice(), [Action::Source(app::sources::SourceAction::AudioMuse(action))]
@@ -1460,13 +1796,11 @@ mod tests {
             .iter()
             .find(|c| c["label"] == "Add Album to Playlist…")
             .unwrap();
-        let config = crate::config::Config::default();
         let commands = adapter.handle(
             Command::Invoke {
                 token: add["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         assert!(
             matches!(&commands[..],[Action::Source(app::sources::SourceAction::Navidrome(c))] if matches!(c.as_ref(),NavAction::Command(Server::ChoosePlaylist(Addition::Album(k))) if k==&session.key("album")))
@@ -1499,7 +1833,6 @@ mod tests {
                 token: select["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         adapter.handle(
             Command::Select {
@@ -1508,7 +1841,6 @@ mod tests {
                 key: song_key.clone(),
             },
             &mut state,
-            &config,
         );
         assert_eq!(state.artist_nav.columns[0].selected_set.len(), 2);
         let controls = row_menu(&state, &mut adapter, 0);
@@ -1521,7 +1853,6 @@ mod tests {
                 token: add["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         let Action::Source(app::sources::SourceAction::Navidrome(command)) = actions.pop().unwrap()
         else {
@@ -1537,7 +1868,6 @@ mod tests {
                 query: "Train".into(),
             },
             &mut state,
-            &config,
         );
         let document = model(&state, &mut adapter, &mut Assets::default());
         let choices = document["palette"].as_array().unwrap();
@@ -1548,7 +1878,6 @@ mod tests {
                 token: choices[0]["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         assert!(actions.iter().any(|a|matches!(a,Action::Source(app::sources::SourceAction::Navidrome(c)) if matches!(c.as_ref(),NavAction::Command(Server::Append{playlist,addition:Addition::Tracks(keys)}) if keys.as_ref()==[song_key.clone(),song_key.clone()] && playlist==&session.key("Training")))));
     }
@@ -1597,7 +1926,6 @@ mod tests {
                 token: choices[4]["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         assert!(matches!(
             actions.as_slice(),
@@ -1646,7 +1974,6 @@ mod tests {
         let actions = adapter.handle(
             super::super::commands::Command::Invoke { token },
             &mut state,
-            &crate::config::Config::default(),
         );
         assert!(matches!(
             actions.as_slice(),
@@ -1659,8 +1986,7 @@ mod tests {
             adapter
                 .handle(
                     super::super::commands::Command::Invoke { token },
-                    &mut state,
-                    &crate::config::Config::default(),
+                    &mut state
                 )
                 .is_empty()
         );
@@ -1726,7 +2052,7 @@ mod tests {
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
         let document = model(&state, &mut adapter, &mut Assets::default());
         let token = document["notice"]["action"].as_u64().unwrap();
-        for action in adapter.handle(Command::Invoke { token }, &mut state, &config) {
+        for action in adapter.handle(Command::Invoke { token }, &mut state) {
             app::dispatch::dispatch_action(action, &mut state, &mut audio, &mut config, &tx)
                 .await
                 .unwrap();
@@ -1742,7 +2068,7 @@ mod tests {
                 .is_none_or(|a| a.is_empty())
         );
         let token = row["cancel"]["token"].as_u64().unwrap();
-        for action in adapter.handle(Command::Invoke { token }, &mut state, &config) {
+        for action in adapter.handle(Command::Invoke { token }, &mut state) {
             app::dispatch::dispatch_action(action, &mut state, &mut audio, &mut config, &tx)
                 .await
                 .unwrap();
@@ -1755,7 +2081,7 @@ mod tests {
     async fn downloads_palette_navigation_exposes_committed_size_in_its_column() {
         let mut state = AppState::new();
         let track = crate::library::models::Track::from_folder("fixture", "song.wav");
-        state.downloads.store.entries.insert(
+        state.downloads.store.insert_entry(
             crate::services::downloads::Store::id("fixture", &track),
             crate::services::downloads::Entry {
                 library: "fixture".into(),
@@ -1774,7 +2100,7 @@ mod tests {
             Binding::Palette(PaletteCommandKind::Downloads(app::downloads::Menu::Open)),
         );
         let mut config = crate::config::Config::default();
-        let actions = adapter.handle(Command::Invoke { token }, &mut state, &config);
+        let actions = adapter.handle(Command::Invoke { token }, &mut state);
         assert!(!actions.is_empty());
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
         let (tx, _rx) = tokio::sync::mpsc::channel(32);
@@ -1793,7 +2119,7 @@ mod tests {
         let entry = &document["columns"][0]["rows"][0]["context"][0];
         assert_eq!(entry["label"], "Remove Download");
         let token = entry["token"].as_u64().unwrap();
-        let actions = adapter.handle(Command::Invoke { token }, &mut state, &config);
+        let actions = adapter.handle(Command::Invoke { token }, &mut state);
         assert!(matches!(
             actions.as_slice(),
             [Action::System(SystemAction::Downloads(
@@ -1830,18 +2156,78 @@ mod tests {
         let mut assets = Assets::default();
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"][0]["namedDestination"], true);
+        let play = &snapshot["columns"][0]["playback"][0];
+        let alternate = &play["context"][0];
+        assert_eq!(alternate["label"], "Play Shuffled");
+        assert!(
+            matches!(adapter.handle(Command::Invoke { token: alternate["token"].as_u64().unwrap() }, &mut state).as_slice(),
+            [Action::Queue(QueueAction::PlayAlbumShuffled { rating_key })] if rating_key == "album")
+        );
         assert!(snapshot["columns"][0]["albumDetailsArtwork"].is_string());
         assert!(snapshot["columns"][0]["rows"][0]["artwork"].is_null());
-        state.artist_nav.columns[0].play_all_row = Some(PlayAllRow::Playlist {
+        state.browse_category = BrowseCategory::Playlists;
+        let mut playlist = BrowseColumn::new_with_tracks(
+            "Playlist",
+            state.artist_nav.columns[0].items.to_vec(),
+            state.artist_nav.columns[0].tracks.clone(),
+        );
+        playlist.play_all_row = Some(PlayAllRow::Playlist {
             rating_key: "playlist".into(),
             title: "Playlist".into(),
         });
+        state.initialize_column_artwork(&mut playlist);
+        state.playlist_nav.columns = vec![playlist];
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"][0]["namedDestination"], true);
-        assert!(snapshot["columns"][0]["rows"][0]["artwork"].is_string());
-        state.artist_nav.columns[0].artwork_visible = false;
-        let snapshot = model(&state, &mut adapter, &mut assets);
         assert!(snapshot["columns"][0]["rows"][0]["artwork"].is_null());
+        app::view_options::toggle_artwork(&mut state, 0);
+        let snapshot = model(&state, &mut adapter, &mut assets);
+        assert!(snapshot["columns"][0]["rows"][0]["artwork"].is_string());
+    }
+
+    #[test]
+    fn album_subtitles_keep_guest_credits_and_omit_repeated_credits() {
+        let mut state = AppState::new();
+        state.view = View::Browse;
+        state.library_navigation.open_columns();
+        let mut tracks = vec![
+            crate::library::models::Track {
+                rating_key: "first".into(),
+                title: "First".into(),
+                original_title: Some("Main Artist".into()),
+                duration: Some(60000),
+                ..Default::default()
+            },
+            crate::library::models::Track {
+                rating_key: "second".into(),
+                title: "Second".into(),
+                original_title: Some("Main Artist".into()),
+                duration: Some(90000),
+                ..Default::default()
+            },
+        ];
+        let mut adapter = Adapter::default();
+        let mut assets = Assets::default();
+        for (guest, expected) in [
+            ("Main Artist", ["1:00", "1:30"]),
+            (
+                "Guest Artist",
+                ["Main Artist · 1:00", "Guest Artist · 1:30"],
+            ),
+        ] {
+            tracks[1].original_title = Some(guest.into());
+            let mut column =
+                BrowseColumn::new_with_tracks("Album", state.track_items(&tracks), tracks.clone());
+            column.play_all_row = Some(PlayAllRow::Album {
+                rating_key: "album".into(),
+                title: "Album".into(),
+            });
+            state.artist_nav.columns = vec![column];
+            let snapshot = model(&state, &mut adapter, &mut assets);
+            for (index, subtitle) in expected.into_iter().enumerate() {
+                assert_eq!(snapshot["columns"][0]["rows"][index]["subtitle"], subtitle);
+            }
+        }
     }
 
     #[test]
@@ -1861,8 +2247,7 @@ mod tests {
                     Command::Invoke {
                         token: search["token"].as_u64().unwrap()
                     },
-                    &mut state,
-                    &Default::default()
+                    &mut state
                 )
                 .is_empty()
         );
@@ -1878,7 +2263,6 @@ mod tests {
                 token: search["token"].as_u64().unwrap(),
             },
             &mut state,
-            &Default::default(),
         );
         assert!(
             matches!(actions.as_slice(), [Action::System(SystemAction::OpenExternalSearch { query: Some(query), .. })] if query.text() == "Momus")
@@ -1894,7 +2278,7 @@ mod tests {
         let mut assets = Assets::default();
         state.artist_nav.columns = vec![BrowseColumn::new(
             "Artists",
-            (0..270).map(|i| artist(&format!("Artist {i}"))).collect(),
+            (0..127).map(|i| artist(&format!("Artist {i}"))).collect(),
         )];
         assert!(
             model(&state, &mut adapter, &mut assets)["columns"][0]["sections"]
@@ -1905,7 +2289,14 @@ mod tests {
         state.artist_nav.columns[0].items.push(artist("Z Artist"));
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"][0]["sections"][1]["label"], "Z");
-        assert_eq!(snapshot["columns"][0]["sections"][1]["position"], 270);
+        assert_eq!(snapshot["columns"][0]["sections"][1]["position"], 127);
+        state.artist_nav.columns[0].items.pop();
+        assert!(
+            model(&state, &mut adapter, &mut assets)["columns"][0]["sections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1923,7 +2314,6 @@ mod tests {
                 query: "Singles".into(),
             },
             &mut state,
-            &Default::default(),
         );
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"][0]["count"], 1);
@@ -1936,7 +2326,6 @@ mod tests {
                 query: "All".into(),
             },
             &mut state,
-            &Default::default(),
         );
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"][0]["filter"], "");
@@ -1961,7 +2350,7 @@ mod tests {
         let token = albums["token"].as_u64().unwrap();
         assert!(
             adapter
-                .handle(Command::Invoke { token }, &mut state, &Default::default())
+                .handle(Command::Invoke { token }, &mut state)
                 .is_empty()
         );
         let snapshot = model(&state, &mut adapter, &mut assets);
@@ -1979,17 +2368,24 @@ mod tests {
                 token: all["activation"].as_u64().unwrap(),
             },
             &mut state,
-            &Default::default(),
         );
         assert!(matches!(
             actions.as_slice(),
-            [Action::Miller(MillerAction::LoadAllAlbumsForMiller { .. })]
+            [Action::Navigation(NavigationAction::OpenLibraryRoot(
+                LibraryRoot::Albums
+            ))]
         ));
         assert_eq!(
             state.library_navigation,
             LibraryNavigation::Columns(Some(SidebarGroup::Albums))
         );
-        adapter.handle(Command::Pop { depth: 1 }, &mut state, &Default::default());
+        adapter.handle(
+            Command::Pop {
+                depth: 1,
+                owner: None,
+            },
+            &mut state,
+        );
         assert_eq!(
             model(&state, &mut adapter, &mut assets)["columns"]
                 .as_array()
@@ -1997,7 +2393,13 @@ mod tests {
                 .len(),
             1
         );
-        adapter.handle(Command::Pop { depth: 0 }, &mut state, &Default::default());
+        adapter.handle(
+            Command::Pop {
+                depth: 0,
+                owner: None,
+            },
+            &mut state,
+        );
         assert!(
             model(&state, &mut adapter, &mut assets)["columns"]
                 .as_array()
@@ -2005,7 +2407,7 @@ mod tests {
                 .is_empty()
         );
         state.library_generation += 1;
-        adapter.handle(Command::Invoke { token }, &mut state, &Default::default());
+        adapter.handle(Command::Invoke { token }, &mut state);
         assert_eq!(state.library_navigation, LibraryNavigation::Home);
     }
 
@@ -2036,22 +2438,14 @@ mod tests {
             Binding::Palette(group),
         );
         assert_ne!(open, expand);
-        let actions = adapter.handle(
-            Command::Invoke { token: open },
-            &mut state,
-            &Default::default(),
-        );
+        let actions = adapter.handle(Command::Invoke { token: open }, &mut state);
         assert!(!state.palette.open);
         assert!(actions.iter().any(|action| matches!(
             action,
             Action::Navigation(NavigationAction::SetView(View::Queue))
         )));
         app::command_palette::open(&mut state);
-        adapter.handle(
-            Command::Invoke { token: expand },
-            &mut state,
-            &Default::default(),
-        );
+        adapter.handle(Command::Invoke { token: expand }, &mut state);
         assert!(state.palette.open);
     }
 
@@ -2073,7 +2467,7 @@ mod tests {
                 .unwrap();
             assert!(
                 adapter
-                    .handle(Command::Invoke { token }, &mut state, &Default::default())
+                    .handle(Command::Invoke { token }, &mut state)
                     .is_empty()
             );
             snapshot = model(&state, &mut adapter, &mut assets);
@@ -2087,7 +2481,7 @@ mod tests {
                 .any(|control| control["label"] == "Play Queue")
         );
         let token = snapshot["paletteBack"]["token"].as_u64().unwrap();
-        adapter.handle(Command::Invoke { token }, &mut state, &Default::default());
+        adapter.handle(Command::Invoke { token }, &mut state);
         assert_eq!(state.palette.path, ["View"]);
         assert!(state.palette.open);
     }
@@ -2099,6 +2493,10 @@ mod tests {
         let mut assets = Assets::default();
         let first = model(&state, &mut adapter, &mut assets);
         let settings = first["settings"].as_array().unwrap();
+        for (label, section) in [("Allow same artist", "Audio"), ("Spotify", "Search")] {
+            let item = settings.iter().find(|item| item["label"] == label).unwrap();
+            assert_eq!(item["section"], section);
+        }
         let singles = settings
             .iter()
             .find(|setting| setting["label"] == "Singles: maximum tracks")
@@ -2116,7 +2514,6 @@ mod tests {
                 token: folders["token"].as_u64().unwrap(),
             },
             &mut state,
-            &Default::default(),
         );
         assert!(matches!(
             actions.as_slice(),
@@ -2143,22 +2540,325 @@ mod tests {
             artist("Z Artist"),
             artist("文"),
         ];
-        let index = alphabet_sections(items.iter());
+        let mut state = AppState::new();
+        let mut rows = items[..4].to_vec();
+        rows.resize_with(128, || artist("B again"));
+        rows.extend_from_slice(&items[4..]);
+        state.artist_nav.columns = vec![BrowseColumn::new("Artists", rows)];
+        let sections = alphabet_sections(&state, 0);
         assert_eq!(
-            index
+            sections
                 .iter()
                 .map(|entry| entry["label"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             ["", "0", "A", "B", "Z", "文"]
         );
-        assert_eq!(index[3]["position"], 3);
-        let filtered = alphabet_sections([&items[2], &items[4]].into_iter());
-        assert_eq!(filtered[1]["position"], 1);
-        let mixed =
-            alphabet_sections([artist("B"), artist("A"), artist("Z"), artist("B again")].iter());
-        assert_eq!(mixed.len(), 3);
-        assert_eq!(mixed[1]["label"], "A");
-        assert_eq!(mixed[1]["position"], 1);
+        assert_eq!(sections[3]["position"], 3);
+        assert_eq!(grid_ranges(items.iter()), [1..6]);
+        assert_eq!(
+            grid_ranges([&items[2], &items[0], &items[5], &items[0]].into_iter()),
+            [0..1, 2..3]
+        );
+    }
+
+    #[test]
+    fn artist_grid_projects_only_tiles_and_reaches_both_artwork_size_limits() {
+        let mut state = AppState::new();
+        state.library_navigation = super::super::commands::LibraryNavigation::Columns(None);
+        state.artist_grid = true;
+        let mut artists = BrowseColumn::new(
+            "Artists",
+            vec![
+                BrowseItem::AllArtists,
+                artist("A"),
+                artist("B"),
+                BrowseItem::Compilations,
+                artist("Z"),
+            ],
+        );
+        artists.artwork_visible = true;
+        state.artist_nav.columns = vec![artists];
+        let mut adapter = Adapter::default();
+        let mut assets = Assets::default();
+        for size in [0, app::view_options::MAX_GRID_ARTWORK_SIZE] {
+            state
+                .column_artwork_sizes
+                .insert(SortColumnType::Artist.preference_key().into(), size);
+            let snapshot = model(&state, &mut adapter, &mut assets);
+            let column = &snapshot["columns"][0];
+            assert_eq!(
+                column["gridRanges"],
+                json!([{"start":1,"end":3},{"start":4,"end":5}])
+            );
+            assert_eq!(column["artworkSize"], size);
+            let options = column["options"].as_array().unwrap();
+            let larger = options
+                .iter()
+                .find(|option| option["label"] == "Increase Artwork Size")
+                .unwrap();
+            let smaller = options
+                .iter()
+                .find(|option| option["label"] == "Decrease Artwork Size")
+                .unwrap();
+            let (enabled, disabled, target) = if size == 0 {
+                (larger, smaller, 1)
+            } else {
+                (smaller, larger, size - 1)
+            };
+            assert!(disabled["disabled"].is_string());
+            let actions = adapter.handle(
+                Command::Invoke {
+                    token: enabled["token"].as_u64().unwrap(),
+                },
+                &mut state,
+            );
+            assert!(
+                matches!(actions.as_slice(), [Action::Settings(SettingsAction::SetColumnArtworkSize { size, kind: SortColumnType::Artist })] if *size == target)
+            );
+        }
+        state.artist_nav.columns[0].artwork_visible = false;
+        let snapshot = model(&state, &mut adapter, &mut assets);
+        assert_eq!(snapshot["columns"][0]["gridRanges"][0]["start"], 1);
+        assert!(snapshot["columns"][0]["rows"][1]["artwork"].is_null());
+        assert!(
+            !snapshot["columns"][0]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "Increase Artwork Size")
+        );
+    }
+
+    #[test]
+    fn selecting_visualizers_uses_shared_analysis_without_changing_playback() {
+        let mut state = AppState::new();
+        state
+            .queue
+            .tracks
+            .push(crate::library::models::Track::from_folder(
+                "fixture", "song.wav",
+            ));
+        state.queue.index = Some(0);
+        state.playback.status = PlayStatus::Playing;
+        state.playback.position_ms = 500;
+        state.spectrogram.phase = AnalysisPhase::Ready(Arc::new(crate::media::SpectrogramData {
+            track_key: "song.wav".into(),
+            duration_ms: 1000,
+            bins_per_frame: 2,
+            frame_count: 2,
+            frames_per_second: 2.,
+            sample_rate: 44_100,
+            frames: vec![5, 15, 200, 255],
+            version: 1,
+            created_at: 0,
+        }));
+        let mut adapter = Adapter::default();
+        let mut select = |mode: Option<&str>, state: &mut AppState| {
+            adapter.handle(
+                Command::Visualizer {
+                    mode: mode.map(str::to_owned),
+                },
+                state,
+            );
+            visualization(state)
+        };
+        let spectrum = select(Some("Spectrum"), &mut state);
+        assert_eq!(
+            spectrum["spectra"][0].as_array().unwrap().last().unwrap(),
+            255
+        );
+        assert!(state.visualizers_available);
+        assert_eq!(
+            select(Some("Spectrogram"), &mut state)["spectra"]
+                .as_array()
+                .unwrap()
+                .len(),
+            192
+        );
+        select(None, &mut state);
+        assert!(!state.visualizers_available);
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.position_ms, 500);
+        assert_eq!(state.queue.index, Some(0));
+    }
+
+    #[test]
+    #[ignore = "profiling fixture for large mobile projections"]
+    fn profile_mobile_album_projection() {
+        let mut state = AppState::new();
+        state.library_navigation = super::super::commands::LibraryNavigation::Columns(None);
+        let mut column = BrowseColumn::new(
+            "Albums",
+            (0..50_000)
+                .map(|i| BrowseItem::Album {
+                    title: format!("Album {i:05}"),
+                    key: format!("album-{i}"),
+                    artist: "Artist".into(),
+                    thumb: None,
+                    year: None,
+                    is_placeholder: false,
+                })
+                .collect(),
+        );
+        column.artwork_visible = true;
+        state.artist_nav.columns = vec![column];
+        for i in 0..256 {
+            state
+                .artwork
+                .insert_grid_art(format!("album-{i}"), vec![i as u8; 32_768]);
+        }
+        state.queue.tracks = (0..3000)
+            .map(|index| crate::library::models::Track {
+                title: format!("Queued track {index}"),
+                rating_key: format!("queue-{index}"),
+                parent_rating_key: Some("queue-album".into()),
+                ..Default::default()
+            })
+            .collect();
+        state.queue.index = Some(0);
+        state.listening_history = Arc::new(
+            state
+                .queue
+                .tracks
+                .iter()
+                .take(512)
+                .map(app::listening_history::Play::from_track)
+                .collect(),
+        );
+        let mut adapter = Adapter::default();
+        let mut assets = Assets::default();
+        let owner = super::super::commands::owner(&state, 0);
+        let mut previous: Option<Model> = None;
+        for operation in ["initial", "scroll", "cover", "filter", "switch"] {
+            match operation {
+                "scroll" => {
+                    adapter.windows.insert(owner.clone(), 10..310);
+                }
+                "cover" => state
+                    .artwork
+                    .insert_grid_art("album-308".into(), vec![7; 32_768]),
+                "filter" => {
+                    state.list_filter.active = true;
+                    state.list_filter.category = state.browse_category;
+                    state.list_filter.results = Some(crate::services::ListFilterResults {
+                        matched_indices: (0..50_000).step_by(5).collect(),
+                        total_matches: 10_000,
+                        has_more: false,
+                    });
+                }
+                "switch" => state.advance_library_generation(),
+                _ => {}
+            }
+            let started = std::time::Instant::now();
+            let visits = assets.index_rows + app::alphabet::INDEX_VISITS.with(|v| v.get());
+            let hashes = assets.hashed_images;
+            let snapshot = project(
+                &state,
+                &mut adapter,
+                &mut assets,
+                matches!(operation, "scroll" | "cover"),
+            );
+            let elapsed = started.elapsed();
+            let bytes = serde_json::to_vec(&snapshot.body).unwrap().len();
+            eprintln!(
+                "{operation}: {elapsed:?}, {bytes} snapshot bytes, {} index row visits, {} images hashed",
+                assets.index_rows + app::alphabet::INDEX_VISITS.with(|v| v.get()) - visits,
+                assets.hashed_images - hashes
+            );
+            if matches!(operation, "scroll" | "cover") {
+                assert_eq!(
+                    assets.index_rows + app::alphabet::INDEX_VISITS.with(|v| v.get()),
+                    visits
+                );
+            }
+            if operation == "cover" {
+                let delta =
+                    super::super::column_changes(&previous.as_ref().unwrap().body, &snapshot.body)
+                        .expect("cover row update");
+                let delta_bytes = serde_json::to_vec(&delta).unwrap().len();
+                eprintln!("cover update: {delta_bytes} encoded bytes");
+                assert!(delta_bytes < bytes / 10);
+                assert_eq!(assets.hashed_images - hashes, 1);
+            }
+            assert!(
+                snapshot.body["columns"][0]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    <= 300
+            );
+            if matches!(operation, "scroll" | "cover") {
+                let before = previous.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&before.queue, &snapshot.queue));
+                assert!(Arc::ptr_eq(&before.history, &snapshot.history));
+            }
+            previous = Some(snapshot);
+        }
+        let mut reused = Vec::new();
+        let mut rebuilt = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            let cached = project(&state, &mut adapter, &mut assets, true);
+            reused.push(start.elapsed());
+            assets.queue.rows = Arc::default();
+            assets.history = Arc::default();
+            let start = std::time::Instant::now();
+            let fresh = project(&state, &mut adapter, &mut assets, true);
+            rebuilt.push(start.elapsed());
+            assert_eq!(cached.body, fresh.body);
+            assert_eq!(cached.queue, fresh.queue);
+            assert_eq!(cached.history, fresh.history);
+        }
+        reused.sort_unstable();
+        rebuilt.sort_unstable();
+        eprintln!(
+            "Same column state, 15 samples: reused sections {:?}, rebuilt sections {:?}",
+            reused[7], rebuilt[7]
+        );
+    }
+
+    #[test]
+    fn passive_projection_reuses_sections_and_preserves_queue_commands() {
+        let mut state = AppState::new();
+        let track = crate::library::models::Track {
+            rating_key: "track".into(),
+            title: "Track".into(),
+            parent_rating_key: Some("album".into()),
+            ..Default::default()
+        };
+        state.queue.tracks = vec![track.clone(), track.clone()];
+        state.queue.index = Some(0);
+        state.listening_history = Arc::new(vec![app::listening_history::Play::from_track(&track)]);
+        let mut adapter = Adapter::default();
+        let mut assets = Assets::default();
+        let initial = project(&state, &mut adapter, &mut assets, false);
+        state.artwork.insert_grid_art("other".into(), vec![1, 2, 3]);
+        let passive = project(&state, &mut adapter, &mut assets, true);
+        assert!(Arc::ptr_eq(&initial.queue, &passive.queue));
+        assert!(Arc::ptr_eq(&initial.history, &passive.history));
+        let token = passive.queue[1]["details"]["token"].as_u64().unwrap();
+        assert!(
+            !adapter
+                .handle(Command::Invoke { token }, &mut state)
+                .is_empty()
+        );
+
+        state.artwork.insert_grid_art("album".into(), vec![4, 5, 6]);
+        state.queue.index = Some(1);
+        let updated = project(&state, &mut adapter, &mut assets, true);
+        assert_ne!(initial.queue[0]["artwork"], updated.queue[0]["artwork"]);
+        assert_eq!(updated.queue[0]["selected"], false);
+        assert_eq!(updated.queue[1]["selected"], true);
+        assert_eq!(updated.queue[1]["details"]["token"], token);
+        assert!(Arc::ptr_eq(&initial.history, &updated.history));
+        state.queue.tracks.clear();
+        let changed = project(&state, &mut adapter, &mut assets, false);
+        assert_eq!(*changed.queue, json!([]));
+        assert!(
+            adapter
+                .handle(Command::Invoke { token }, &mut state)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2172,7 +2872,6 @@ mod tests {
         )];
         let mut adapter = Adapter::default();
         state.library_navigation = super::super::commands::LibraryNavigation::Columns(None);
-        let config = crate::config::Config::default();
         let mut assets = Assets::default();
         let owner = super::super::commands::owner(&state, 0);
         adapter.handle(
@@ -2182,7 +2881,6 @@ mod tests {
                 end: 21_910,
             },
             &mut state,
-            &config,
         );
         let first = model(&state, &mut adapter, &mut assets);
         let column = &first["columns"][0];
@@ -2200,8 +2898,7 @@ mod tests {
                         start: 100,
                         end: 120
                     },
-                    &mut state,
-                    &config
+                    &mut state
                 )
                 .is_empty()
         );
@@ -2210,6 +2907,79 @@ mod tests {
                 .windows
                 .contains_key(&super::super::commands::owner(&state, 0))
         );
+    }
+
+    #[tokio::test]
+    async fn folder_refresh_invalidates_filter_results_and_back_revokes_child_listing() {
+        use crate::app::sources::{ActiveSource, FileAction};
+        use crate::library::folder::{FolderColumn, FolderItem, FolderNavigationState};
+        let mut session = app::runtime::Session::with_audio(
+            Default::default(),
+            crate::audio::AudioPlayer::new_without_audio(),
+        );
+        let state = &mut session.state;
+        state.sources.active = ActiveSource::Folder("fixture".into());
+        state.browse_category = BrowseCategory::Folders;
+        state.library_navigation.open_columns();
+        state.category_column_focused = false;
+        state.folder_state = Some(FolderNavigationState::with_root(
+            "fixture".into(),
+            FolderColumn::new(
+                None,
+                "Folders".into(),
+                vec![FolderItem::folder("child".into(), "child".into())],
+            ),
+        ));
+        state
+            .folder_state
+            .as_mut()
+            .unwrap()
+            .columns
+            .push(FolderColumn::new(
+                Some("child".into()),
+                "Child".into(),
+                vec![],
+            ));
+        state.sources.folder_listing_column = Some(1);
+        let late = FileAction::Listed {
+            generation: state.library_generation,
+            id: state.sources.list_id,
+            path: "child".into(),
+            column: 1,
+            refreshing: false,
+            result: Ok(vec![]),
+        };
+        let mut adapter = Adapter::default();
+        adapter.handle(
+            Command::Pop {
+                depth: 1,
+                owner: None,
+            },
+            state,
+        );
+        session.dispatch(late.into()).await.unwrap();
+        let state = &mut session.state;
+        assert_eq!(state.folder_state.as_ref().unwrap().columns.len(), 1);
+        state.list_filter.active = true;
+        state.list_filter.category = BrowseCategory::Folders;
+        state.list_filter.query = "child".into();
+        state.list_filter.results = Some(crate::services::ListFilterResults {
+            matched_indices: vec![0],
+            total_matches: 1,
+            has_more: false,
+        });
+        let refresh = FileAction::Listed {
+            generation: state.library_generation,
+            id: state.sources.list_id,
+            path: String::new(),
+            column: 0,
+            refreshing: false,
+            result: Ok(vec![]),
+        };
+        session.dispatch(refresh.into()).await.unwrap();
+        let snapshot = model(&session.state, &mut adapter, &mut Assets::default());
+        assert_eq!(snapshot["columns"][0]["count"], 0);
+        assert_eq!(snapshot["columns"][0]["filter"], "child");
     }
 
     #[test]
@@ -2223,7 +2993,7 @@ mod tests {
                 None,
                 "Folders".into(),
                 (0..10)
-                    .map(|index| FolderItem::folder(index.to_string(), format!("Folder {index}")))
+                    .map(|index| FolderItem::folder(index.to_string(), "Folder".into()))
                     .collect(),
             ),
         ));
@@ -2242,7 +3012,6 @@ mod tests {
                 sheet: Some(super::super::commands::Sheet::Search),
             },
             &mut state,
-            &crate::config::Config::default(),
         );
         let document = model(&state, &mut adapter, &mut Assets::default());
         let column = &document["columns"][0];
@@ -2252,11 +3021,19 @@ mod tests {
         assert_eq!(column["rows"][0]["index"], 3);
         assert_eq!(column["rows"][1]["position"], 1);
         assert_eq!(column["rows"][1]["index"], 8);
-        let closing = adapter.handle(
-            Command::Sheet { sheet: None },
+        assert_eq!(column["rows"][0]["title"], column["rows"][1]["title"]);
+        let actions = adapter.handle(
+            Command::Select {
+                owner: column["id"].as_str().unwrap().into(),
+                index: 8,
+                key: column["rows"][1]["key"].as_str().unwrap().into(),
+            },
             &mut state,
-            &crate::config::Config::default(),
         );
+        assert!(
+            matches!(actions.as_slice(), [Action::Folders(FolderAction::NavigateIntoFolder { folder_key, .. })] if folder_key == "8")
+        );
+        let closing = adapter.handle(Command::Sheet { sheet: None }, &mut state);
         assert!(
             !closing
                 .iter()
@@ -2303,7 +3080,6 @@ mod tests {
                 token: choice["token"].as_u64().unwrap(),
             },
             &mut state,
-            &crate::config::Config::default(),
         );
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
         let mut config = crate::config::Config::default();
@@ -2351,7 +3127,6 @@ mod tests {
                 token: group["token"].as_u64().unwrap(),
             },
             &mut state,
-            &crate::config::Config::default(),
         );
         let document = model(&state, &mut adapter, &mut assets);
         assert_eq!(document["columns"].as_array().unwrap().len(), 1);
@@ -2371,21 +3146,13 @@ mod tests {
             .unwrap();
         let play = row["activation"].as_u64().unwrap();
         let open = row["disclosure"].as_u64().unwrap();
-        let actions = adapter.handle(
-            Command::Invoke { token: play },
-            &mut state,
-            &crate::config::Config::default(),
-        );
+        let actions = adapter.handle(Command::Invoke { token: play }, &mut state);
         assert!(
             matches!(actions.as_slice(),[Action::Radio(RadioAction::PlayStation(key))] if key=="nav-radio/randomAlbum")
         );
         assert!(
             adapter
-                .handle(
-                    Command::Invoke { token: open },
-                    &mut state,
-                    &crate::config::Config::default()
-                )
+                .handle(Command::Invoke { token: open }, &mut state)
                 .is_empty()
         );
         let document = model(&state, &mut adapter, &mut assets);
@@ -2406,7 +3173,6 @@ mod tests {
                 token: row["activation"].as_u64().unwrap(),
             },
             &mut state,
-            &crate::config::Config::default(),
         );
         assert!(
             matches!(actions.as_slice(),[Action::Radio(RadioAction::DrillIntoStation(key,_))] if key=="nav-radio/decade")
@@ -2465,9 +3231,11 @@ mod album_parent_tests {
             .collect();
         assert_eq!(titles, ["Albums", "Compilations"]);
         adapter.handle(
-            super::super::commands::Command::Pop { depth: 1 },
+            super::super::commands::Command::Pop {
+                depth: 1,
+                owner: None,
+            },
             &mut state,
-            &Default::default(),
         );
         let snapshot = model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"].as_array().unwrap().len(), 1);
@@ -2500,7 +3268,7 @@ mod startup_tests {
         );
     }
     #[tokio::test]
-    async fn navidrome_root_waits_for_browse_catalog_but_not_full_track_refresh() {
+    async fn navidrome_root_is_visible_before_browse_catalog() {
         let mut state = AppState::new();
         let source = crate::navidrome::Source {
             id: "fixture".into(),
@@ -2524,13 +3292,36 @@ mod startup_tests {
         let mut assets = Assets::default();
         let opening = model(&state, &mut adapter, &mut assets);
         assert_eq!(opening["libraryLoading"], true);
-        assert_eq!(opening["roots"], json!([]));
-        assert_eq!(opening["sidebarGroups"], json!([]));
+        let roots = opening["roots"].as_array().unwrap();
+        for label in ["Artists", "Tracks", "Playlists", "Downloads", "Radio"] {
+            assert!(roots.iter().any(|row| row["label"] == label), "{label}");
+        }
+        assert!(
+            opening["sidebarGroups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["label"] == "Albums")
+        );
+        let token = roots
+            .iter()
+            .find(|row| row["label"] == "Playlists")
+            .unwrap()["token"]
+            .as_u64()
+            .unwrap();
+        adapter.handle(
+            super::super::commands::Command::Invoke { token },
+            &mut state,
+        );
+        let empty = model(&state, &mut adapter, &mut assets);
+        assert_eq!(empty["columns"][0]["title"], "Playlists");
+        assert_eq!(empty["columns"][0]["count"], 0);
 
         state.replace_playlists(vec![playlist]);
         state.library.artists_loading = false;
         let browsing = model(&state, &mut adapter, &mut assets);
         assert_eq!(browsing["libraryLoading"], false);
+        assert_eq!(browsing["columns"][0]["rows"][0]["title"], "Favorites");
         assert!(
             browsing["sidebarGroups"]
                 .as_array()

@@ -2,6 +2,7 @@
 use super::*;
 use crate::app::action::SettingsAction;
 use crate::app::state::{ConfirmAction, ConfirmDialog};
+#[cfg(feature = "terminal-ui")]
 use crossterm::event::KeyCode;
 
 #[derive(Debug, Clone)]
@@ -191,11 +192,86 @@ pub fn apply(choice: LibraryChoice, action: OptionAction, state: &mut AppState) 
         state.popups.set_library_dialog(None);
     }
     match action {
-        Activate => vec![choice.action()],
-        Rename => shortcut(&choice, KeyCode::Char('r'), state),
-        Connection => shortcut(&choice, KeyCode::Char('c'), state),
-        AudioMuse => shortcut(&choice, KeyCode::Char('m'), state),
-        Remove => shortcut(&choice, KeyCode::Delete, state),
+        Activate => return vec![choice.action()],
+        AudioMuse => {
+            if let LibraryChoice::Navidrome { .. } = &choice {
+                return vec![
+                    crate::app::sources::audiomuse::Command::Configure(choice.clone()).into(),
+                ];
+            }
+        }
+
+        Connection => {
+            if let LibraryChoice::Folder(source) = &choice
+                && matches!(
+                    source.location,
+                    crate::library::FolderLocation::Webdav { .. }
+                )
+            {
+                state.popups.set_library_dialog(Some(
+                    crate::app::sources::dialogs::Dialog::Webdav(
+                        crate::app::sources::dialogs::WebdavForm::new(Some(source)),
+                    ),
+                ));
+                return vec![];
+            }
+            if let LibraryChoice::Navidrome { source, .. } = &choice {
+                state.popups.set_library_dialog(Some(
+                    crate::app::sources::dialogs::Dialog::Navidrome(
+                        crate::app::sources::dialogs::ServerForm::new(Some(source))
+                            .with_analysis(&choice, state),
+                    ),
+                ));
+
+                return vec![];
+            }
+        }
+        Rename => {
+            if let LibraryChoice::Navidrome { source, .. } = &choice {
+                state
+                    .popups
+                    .set_input_dialog(Some(crate::app::state::InputDialog {
+                        title: "Account name".into(),
+                        input: source.name.clone().into(),
+                        action_type: crate::app::state::InputDialogAction::NavidromeName(
+                            source.id.clone(),
+                        ),
+                    }));
+                return vec![];
+            }
+            if let LibraryChoice::Folder(source) = &choice {
+                state
+                    .popups
+                    .set_input_dialog(Some(crate::app::state::InputDialog {
+                        title: "Library name".into(),
+                        input: source.name.clone().into(),
+                        action_type: crate::app::state::InputDialogAction::FolderName(
+                            source.id.clone(),
+                        ),
+                    }));
+            }
+        }
+        Remove => {
+            if let LibraryChoice::Navidrome { source, .. } = &choice {
+                state.popups.set_confirm_dialog(Some(crate::app::state::ConfirmDialog { title: "Remove Navidrome account?".into(), message: "Remove this account and its saved password from Textamp? Server files and playlists are not deleted.".into(), selected_yes: false, on_confirm: crate::app::state::ConfirmAction::RemoveNavidrome(source.id.clone()) }));
+                return vec![];
+            }
+            if let LibraryChoice::Folder(source) = &choice {
+                state
+                    .popups
+                    .set_confirm_dialog(Some(crate::app::state::ConfirmDialog {
+                        title: "Remove library?".into(),
+                        message: format!(
+                            "Remove {} from Textamp? Music files are not deleted.",
+                            source.name
+                        ),
+                        selected_yes: false,
+                        on_confirm: crate::app::state::ConfirmAction::RemoveFolder(
+                            source.id.clone(),
+                        ),
+                    }));
+            }
+        }
         Clear | ClearArtwork => {
             state.popups.set_confirm_dialog(Some(ConfirmDialog {
                 title: if action == Clear {
@@ -216,102 +292,22 @@ pub fn apply(choice: LibraryChoice, action: OptionAction, state: &mut AppState) 
                     ConfirmAction::ClearArtworkCache(choice)
                 },
             }));
-            vec![]
         }
-        _ => vec![],
+        _ => return vec![],
     }
+    vec![]
 }
 
 /// Kept as convenience keys, using the same operations as the visible buttons.
+#[cfg(feature = "terminal-ui")]
 pub fn shortcut(choice: &LibraryChoice, key: KeyCode, state: &mut AppState) -> Vec<Action> {
-    match key {
-        KeyCode::Char('i') => {
-            if let Some(choice) = Some(choice) {
-                return vec![Action::Source(
-                    crate::app::sources::SourceAction::ToggleSonic(choice.clone()),
-                )];
-            }
-        }
-        KeyCode::Char('m') => {
-            if let Some(choice @ LibraryChoice::Navidrome { .. }) = Some(choice) {
-                return vec![
-                    crate::app::sources::audiomuse::Command::Configure(choice.clone()).into(),
-                ];
-            }
-        }
-
-        KeyCode::Char('c') => {
-            if let Some(LibraryChoice::Folder(source)) = Some(choice)
-                && matches!(
-                    source.location,
-                    crate::library::FolderLocation::Webdav { .. }
-                )
-            {
-                state.popups.set_library_dialog(Some(
-                    crate::app::sources::dialogs::Dialog::Webdav(
-                        crate::app::sources::dialogs::WebdavForm::new(Some(source)),
-                    ),
-                ));
-                return vec![];
-            }
-            if let Some(LibraryChoice::Navidrome { source, .. }) = Some(choice) {
-                state.popups.set_library_dialog(Some(
-                    crate::app::sources::dialogs::Dialog::Navidrome(
-                        crate::app::sources::dialogs::ServerForm::new(Some(source))
-                            .with_analysis(choice, state),
-                    ),
-                ));
-
-                return vec![];
-            }
-        }
-        KeyCode::Char('r') => {
-            if let Some(LibraryChoice::Navidrome { source, .. }) = Some(choice) {
-                state
-                    .popups
-                    .set_input_dialog(Some(crate::app::state::InputDialog {
-                        title: "Account name".into(),
-                        input: source.name.clone().into(),
-                        action_type: crate::app::state::InputDialogAction::NavidromeName(
-                            source.id.clone(),
-                        ),
-                    }));
-                return vec![];
-            }
-            if let Some(LibraryChoice::Folder(source)) = Some(choice) {
-                state
-                    .popups
-                    .set_input_dialog(Some(crate::app::state::InputDialog {
-                        title: "Library name".into(),
-                        input: source.name.clone().into(),
-                        action_type: crate::app::state::InputDialogAction::FolderName(
-                            source.id.clone(),
-                        ),
-                    }));
-            }
-        }
-        KeyCode::Delete | KeyCode::Backspace => {
-            if let Some(LibraryChoice::Navidrome { source, .. }) = Some(choice) {
-                state.popups.set_confirm_dialog(Some(crate::app::state::ConfirmDialog { title: "Remove Navidrome account?".into(), message: "Remove this account and its saved password from Textamp? Server files and playlists are not deleted.".into(), selected_yes: false, on_confirm: crate::app::state::ConfirmAction::RemoveNavidrome(source.id.clone()) }));
-                return vec![];
-            }
-            if let Some(LibraryChoice::Folder(source)) = Some(choice) {
-                state
-                    .popups
-                    .set_confirm_dialog(Some(crate::app::state::ConfirmDialog {
-                        title: "Remove library?".into(),
-                        message: format!(
-                            "Remove {} from Textamp? Music files are not deleted.",
-                            source.name
-                        ),
-                        selected_yes: false,
-                        on_confirm: crate::app::state::ConfirmAction::RemoveFolder(
-                            source.id.clone(),
-                        ),
-                    }));
-            }
-        }
-        _ => {}
-    }
-    vec![]
+    let action = match key {
+        KeyCode::Char('i') => OptionAction::Sonic,
+        KeyCode::Char('m') => OptionAction::AudioMuse,
+        KeyCode::Char('c') => OptionAction::Connection,
+        KeyCode::Char('r') => OptionAction::Rename,
+        KeyCode::Delete | KeyCode::Backspace => OptionAction::Remove,
+        _ => return vec![],
+    };
+    apply(choice.clone(), action, state)
 }

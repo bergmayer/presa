@@ -15,7 +15,10 @@ pub(crate) fn reset_current_track(state: &mut AppState) {
     state.artwork.current_data = None;
     state.waveform = Default::default();
     state.spectrogram = Default::default();
-    state.seek_drag = None;
+    #[cfg(feature = "terminal-ui")]
+    {
+        state.seek_drag = None;
+    }
     state.playback.position_ms = 0;
     state.playback.duration_ms = state.current_track().map_or(0, Track::duration_ms);
     state.playback.playback_started_at = None;
@@ -103,6 +106,7 @@ pub fn play_track(
 
     // Scroll queue view to top
     state.list_state.queue_index = 0;
+    state.show_library_playback(None);
     play_current_track(event_tx, state, audio);
 }
 
@@ -141,7 +145,7 @@ pub fn queue_and_play(
     state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
     state.set_playback_mode(PlaybackMode::Queue);
     state.list_state.queue_index = play_idx;
-    state.set_view(View::Queue);
+    state.show_library_playback(Some(View::Queue));
     if current_changed {
         reset_current_track(state);
     } else {
@@ -157,6 +161,7 @@ pub fn insert_tracks_next(state: &mut AppState, tracks: Vec<Track>) -> usize {
     if tracks.is_empty() {
         return 0;
     }
+    state.docked_queue = crate::app::state::DockedQueue::Next;
     crate::app::queue_edit::record(state, "Insert tracks next");
     state.queue.original.clear();
     state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;

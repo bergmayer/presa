@@ -2,10 +2,10 @@
 //!
 //! Computes amplitude profiles from audio files for visualization.
 
+use super::analysis::AnalysisAudio;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -77,6 +77,8 @@ impl WaveformData {
 /// Errors that can occur during waveform generation.
 #[derive(Debug, Error)]
 pub enum WaveformError {
+    #[error("Could not open audio for analysis: {0}")]
+    Open(std::io::Error),
     #[error("Failed to probe audio format: {0}")]
     Probe(String),
     #[error("No audio track found")]
@@ -97,11 +99,16 @@ pub enum WaveformError {
 /// Recoverable packet errors become timed gaps. Reject more than 5% missing
 /// audio (allowing one second for short clips), and never accept padding alone.
 pub(super) fn decode_audio(
-    audio_data: Arc<[u8]>,
+    audio_data: AnalysisAudio,
     mut consume: impl FnMut(&[f32], u32),
 ) -> Result<(), WaveformError> {
-    let cursor = Cursor::new(audio_data);
-    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let source: Box<dyn symphonia::core::io::MediaSource> = match &audio_data {
+        AnalysisAudio::File(file) => {
+            Box::new(std::fs::File::open(&file.path).map_err(WaveformError::Open)?)
+        }
+        AnalysisAudio::Bytes(bytes) => Box::new(Cursor::new(bytes.clone())),
+    };
+    let mss = MediaSourceStream::new(source, Default::default());
 
     let hint = Hint::new();
     let format_opts = FormatOptions::default();
@@ -271,11 +278,11 @@ fn normalize_bins(mut bins: Vec<f32>) -> Vec<f32> {
     bins
 }
 
-/// Generate waveform data from audio bytes.
+/// Generate waveform data from a prepared file or audio bytes.
 pub fn generate_waveform(
     track_key: String,
     duration_ms: u64,
-    audio_data: Arc<[u8]>,
+    audio_data: impl Into<AnalysisAudio>,
 ) -> Result<WaveformData, WaveformError> {
     super::analysis::analyze_audio(track_key, duration_ms, audio_data, false).map(|(wave, _)| wave)
 }
@@ -422,110 +429,6 @@ impl WaveformCache {
             let _ = std::fs::remove_dir_all(&self.cache_dir);
         }
     }
-
-    /// Prune expired waveform cache entries.
-    pub fn prune_expired(&self, ttl_secs: u64) {
-        if !self.cache_dir.exists() {
-            return;
-        }
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let cutoff = now.saturating_sub(ttl_secs);
-
-        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
-                    continue;
-                }
-
-                // Try to read the file and check created_at
-                if let Ok(contents) = std::fs::read_to_string(&path)
-                    && let Ok(data) = serde_json::from_str::<WaveformData>(&contents)
-                    && data.created_at < cutoff
-                {
-                    tracing::debug!("Pruning expired waveform: {}", data.track_key);
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-
-    /// Prune waveform cache to fit within size limit.
-    /// Removes oldest entries first.
-    pub fn prune_to_size(&self, max_bytes: u64) {
-        if !self.cache_dir.exists() {
-            return;
-        }
-
-        // Collect all cache entries with their size and age
-        let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new(); // (path, size, created_at)
-        let mut total_size = 0u64;
-
-        if let Ok(dir_entries) = std::fs::read_dir(&self.cache_dir) {
-            for entry in dir_entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
-                    continue;
-                }
-
-                if let Ok(metadata) = entry.metadata() {
-                    let size = metadata.len();
-                    total_size += size;
-
-                    // Try to read created_at from the file
-                    let created_at = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|contents| serde_json::from_str::<WaveformData>(&contents).ok())
-                        .map(|data| data.created_at)
-                        .unwrap_or(0);
-
-                    entries.push((path, size, created_at));
-                }
-            }
-        }
-
-        if total_size <= max_bytes {
-            return;
-        }
-
-        // Sort by created_at ascending (oldest first)
-        entries.sort_by_key(|(_, _, created_at)| *created_at);
-
-        // Remove oldest until we're under the limit
-        for (path, size, _) in entries {
-            if total_size <= max_bytes {
-                break;
-            }
-            tracing::debug!("Pruning waveform to fit size limit: {:?}", path);
-            if std::fs::remove_file(&path).is_ok() {
-                total_size = total_size.saturating_sub(size);
-            }
-        }
-    }
-
-    /// Get total waveform cache size in bytes.
-    pub fn total_size(&self) -> u64 {
-        if !self.cache_dir.exists() {
-            return 0;
-        }
-
-        let mut total = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
-            for entry in entries.flatten() {
-                if let Ok(metadata) = entry.metadata()
-                    && metadata.is_file()
-                {
-                    total += metadata.len();
-                }
-            }
-        }
-        total
-    }
 }
 
 impl Default for WaveformCache {
@@ -655,7 +558,7 @@ mod tests {
             let audio: Vec<_> = (0..30)
                 .flat_map(|i| mp3_frame(damaged && i % 3 == 1))
                 .collect();
-            super::super::analysis::analyze_audio("test".into(), 784, audio.into(), true).unwrap()
+            super::super::analysis::analyze_audio("test".into(), 784, audio, true).unwrap()
         };
         let (clean_wave, clean_spectrum) = analyze(false);
         let (recovered_wave, recovered_spectrum) = analyze(true);

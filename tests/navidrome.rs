@@ -18,11 +18,13 @@ async fn first_import_allows_album_browsing_before_track_index_finishes() {
     let waiting = std::sync::Mutex::new(waiting);
     let (url, _, task) = server(move |method, params| {
         if method == "search3" && params.get("query").is_none_or(String::is_empty) {
-            waiting
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            tokio::task::block_in_place(|| {
+                waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            });
         }
         (200, envelope(fixture(method, params)))
     })
@@ -143,17 +145,19 @@ fn opensubsonic_artist_identity_survives_mapping_and_older_caches_remain_readabl
 async fn compilations_browse_from_server_and_offline_cache_and_reset_on_refresh() {
     let (url, requests, task) = server(|method, params| {
         let albums = json!([
-            {"id":"solo","name":"Solo","artist":"A","artistId":"a","songCount":1},
+            {"id":"solo","name":"Solo","artist":"A","artistId":"a","songCount":3},
             {"id":"comp","name":"Compilation","artist":"A","artistId":"a","songCount":3,"isCompilation":true},
             {"id":"hits","name":"Greatest Hits","artist":"C","artistId":"va","songCount":2,"isCompilation":true},
             {"id":"excerpt","name":"Mutant Pop: 78/79","artist":"Various Artists","artistId":"va","songCount":1}
         ]);
         let songs = json!([
             {"id":"solo1","title":"Solo","albumId":"solo","artist":"A","artistId":"a","albumArtist":"A","track":1},
+            {"id":"solo2","title":"Guest song","albumId":"solo","artist":"B","artistId":"b","albumArtist":"A","track":2},
+            {"id":"solo3","title":"Other guest","albumId":"solo","artist":"E","artistId":"e","albumArtist":"A","track":3},
             {"id":"comp1","title":"A song","albumId":"comp","artist":"A","artistId":"a","albumArtist":"A","track":1},
             {"id":"comp2","title":"B song","albumId":"comp","artist":"B","artistId":"b","albumArtist":"A","track":2},
             {"id":"comp3","title":"D song","albumId":"comp","artist":"D","artistId":"d","albumArtist":"A","track":3},
-            {"id":"hits1","title":"C one","albumId":"hits","artist":"C","artistId":"va","albumArtist":"C","track":1},
+            {"id":"hits1","title":"C one","contributors":[{"role":"remixer","artist":{"name":"AFX"}}],"albumId":"hits","artist":"C","artistId":"va","albumArtist":"C","track":1},
             {"id":"hits2","title":"C two","albumId":"hits","artist":"C","artistId":"va","albumArtist":"C","track":2},
             {"id":"excerpt1","title":"All Time Low","albumId":"excerpt","artist":"2.3","artistId":"two-three","albumArtist":"Various Artists","track":1}
         ]);
@@ -185,11 +189,9 @@ async fn compilations_browse_from_server_and_offline_cache_and_reset_on_refresh(
     );
     assert!(root.iter().any(|item| item.key() == session.key("a")));
     assert!(root.iter().any(|item| item.key() == "track_artist:c"));
-    assert!(
-        !root
-            .iter()
-            .any(|item| item.key() == session.key("b") || item.key() == session.key("va"))
-    );
+    assert!(root.iter().any(|item| item.key() == session.key("b")));
+    assert!(root.iter().any(|item| item.key() == "track_artist:e"));
+    assert!(!root.iter().any(|item| item.key() == session.key("va")));
     assert!(
         !root
             .iter()
@@ -226,7 +228,70 @@ async fn compilations_browse_from_server_and_offline_cache_and_reset_on_refresh(
         items.get(1),
         Some(BrowseItem::CompilationTracks { .. })
     ));
-    // A compilation-only artist, reached by search, needs no getArtist fallback.
+    for guest in ["track_artist:e".to_string(), session.key("b")] {
+        app.send(MillerAction::LoadArtistAlbumsForMiller {
+            artist_key: guest,
+            replace_child: true,
+        })
+        .await;
+        let items = &app.state.artist_nav.columns.last().unwrap().items;
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.key() == session.key("solo"))
+                .count(),
+            1
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, BrowseItem::Album {artist,..} if artist == "A"))
+        );
+        assert!(!app.state.sources.nav_tasks.contains_key("artist-browse"));
+    }
+    let album_key = session.key("solo");
+    let parent = app.state.artist_nav.columns.last_mut().unwrap();
+    parent.selected_index = parent
+        .items
+        .iter()
+        .position(|item| item.key() == album_key)
+        .unwrap();
+    app.send(MillerAction::LoadAlbumTracksForMiller {
+        album_key,
+        replace_child: false,
+    })
+    .await;
+    let page = app.state.artist_nav.columns.last().unwrap();
+    assert_eq!(
+        page.tracks
+            .iter()
+            .map(|track| track.track_artist())
+            .collect::<Vec<_>>(),
+        ["A", "B", "E"]
+    );
+    // The expanded credits survive offline restore even on a reclassified single-artist album.
+    for artist in ["track_artist:afx", "track_artist:richard d. james"] {
+        app.send(MillerAction::LoadArtistAlbumsForMiller {
+            artist_key: artist.into(),
+            replace_child: true,
+        })
+        .await;
+        let parent = app.state.artist_nav.columns.last_mut().unwrap();
+        parent.selected_index = parent
+            .items
+            .iter()
+            .position(|item| item.key() == session.key("hits"))
+            .unwrap();
+        app.send(MillerAction::LoadAlbumTracksForMiller {
+            album_key: session.key("hits"),
+            replace_child: false,
+        })
+        .await;
+        let page = app.state.artist_nav.columns.last().unwrap();
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.items.iter().any(|item| matches!(item, BrowseItem::Track { artist_name: Some(label), .. } if label == "C, AFX, Richard D. James")));
+    }
+    // The guest also has a separate compilation appearance.
     app.send(MillerAction::LoadArtistAlbumsForMiller {
         artist_key: session.key("b"),
         replace_child: true,
@@ -265,6 +330,17 @@ async fn compilations_browse_from_server_and_offline_cache_and_reset_on_refresh(
         replace_child: true,
     })
     .await;
+    let column = app.state.artist_nav.columns.len() - 1;
+    assert_eq!(app.state.artist_nav.columns[column].tracks.len(), 1);
+    assert_eq!(
+        app.state.artist_nav.columns[column].tracks[0].title,
+        "B song"
+    );
+    textamp::app::view_options::apply(
+        &mut app.state,
+        column,
+        textamp::app::state::SortPopupOption::ShowAllArtists,
+    );
     assert_eq!(
         app.state
             .artist_nav
@@ -1456,55 +1532,101 @@ async fn navidrome_sonic_station_and_track_action_share_continuation_and_scoped_
 }
 
 #[tokio::test]
-async fn random_artist_radio_uses_twenty_five_track_catalog_minimum() {
-    let mut app = App::new(session("http://127.0.0.1:1".into()));
-    for (artist, count) in [("small", 24), ("large", 25)] {
-        for i in 0..count {
-            std::sync::Arc::make_mut(&mut app.state.library.all_tracks).push(
-                textamp::library::models::Track {
-                    rating_key: format!("navidrome:account-one:{artist}-{i}"),
-                    grandparent_rating_key: Some(artist.into()),
-                    ..Default::default()
-                },
-            );
-        }
+async fn random_artist_station_appears_after_refresh_with_twenty_eligible_album_artists() {
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let full = Arc::new(AtomicBool::new(false));
+    let update = full.clone();
+    let (url, _, task) = server(move |method, params| {
+        let response = match method {
+            "getAlbumList2" => {
+                let albums: Vec<_> = (0..20)
+                    .flat_map(|artist| {
+                        (0..2).map(move |part| {
+                            json!({
+                                "id": format!("album-{artist}-{part}"),
+                                "name": format!("Album {artist}-{part}"),
+                                "artist": format!("Artist {artist}"),
+                                "artistId": format!("artist-{artist}"),
+                            })
+                        })
+                    })
+                    .collect();
+                json!({"albumList2": {"album": albums}})
+            }
+            "search3" if params.get("songOffset").is_some_and(|offset| offset == "0") => {
+                let last_count = if full.load(Ordering::Relaxed) { 25 } else { 24 };
+                let tracks: Vec<_> = (0..20)
+                    .flat_map(|artist| {
+                        let count = if artist == 19 { last_count } else { 25 };
+                        (0..count).map(move |track| {
+                            let part = track % 2;
+                            json!({
+                                "id": format!("track-{artist}-{track}"),
+                                "title": format!("Track {artist}-{track}"),
+                                "artistId": format!("artist-{artist}"),
+                                "artist": format!("Artist {artist}"),
+                                "albumId": format!("album-{artist}-{part}"),
+                                "album": format!("Album {artist}-{part}"),
+                                "track": track + 1,
+                                "duration": 60,
+                            })
+                        })
+                    })
+                    .collect();
+                json!({"searchResult3": {"song": tracks}})
+            }
+            "search3" => json!({"searchResult3": {"song": []}}),
+            _ => fixture(method, params),
+        };
+        (200, envelope(response))
+    })
+    .await;
+    let mut app = App::new(session(url));
+    let station = "nav-radio/randomArtist";
+    let offered = |app: &App| {
+        app.state.station_nav.columns[0]
+            .stations()
+            .iter()
+            .any(|item| item.key == station)
+    };
+
+    app.catalog().await;
+    assert!(!offered(&app));
+
+    update.store(true, Ordering::Relaxed);
+    app.catalog().await;
+    assert!(offered(&app));
+    app.send(RadioAction::PlayStation(station.into())).await;
+    while app.state.station_starting.is_some() {
+        app.receive().await;
     }
-    {
-        let station = "nav-radio/randomArtist";
-        app.send(RadioAction::PlayStation(station.into())).await;
-        while app.state.station_starting.is_some() {
-            app.receive().await;
-        }
-        assert_eq!(app.state.radio.tracks.len(), 25);
-        assert!(
-            app.state
-                .radio
-                .tracks
-                .iter()
-                .all(|t| t.grandparent_rating_key.as_deref() == Some("large"))
-        );
-        let catalog = app.state.library.all_tracks.clone();
-        std::sync::Arc::make_mut(&mut app.state.library.all_tracks)
-            .retain(|t| t.grandparent_rating_key.as_deref() == Some("small"));
-        app.send(RadioAction::PlayStation(station.into())).await;
-        while app.state.station_starting.is_some() {
-            app.receive().await;
-        }
-        assert!(
-            app.state
-                .notifications
-                .last_error
-                .as_ref()
-                .unwrap()
-                .contains("at least 25 tracks")
-        );
-        assert_eq!(
-            app.state.radio.tracks.len(),
-            25,
-            "failure preserves previous station"
-        );
-        app.state.library.all_tracks = catalog;
-    }
+    let tracks = &app.state.radio.tracks;
+    assert_eq!(tracks.len(), 40);
+    assert_eq!(
+        tracks
+            .iter()
+            .map(|t| t.parent_rating_key.as_ref().unwrap())
+            .collect::<HashSet<_>>()
+            .len(),
+        40
+    );
+    assert_eq!(
+        tracks[..20]
+            .iter()
+            .map(|t| t.grandparent_rating_key.as_ref().unwrap())
+            .collect::<HashSet<_>>()
+            .len(),
+        20
+    );
+
+    update.store(false, Ordering::Relaxed);
+    app.catalog().await;
+    assert!(!offered(&app));
+    task.abort();
 }
 
 fn source(url: String) -> Source {
@@ -1900,7 +2022,7 @@ async fn system_collections_use_scoped_native_endpoints_and_preserve_server_orde
 }
 
 #[tokio::test]
-async fn system_navigation_preserves_sidebar_focus_and_leaving_rejects_stale_results() {
+async fn system_navigation_opens_the_selected_album_and_leaving_rejects_stale_results() {
     use textamp::app::sources::navidrome::commands::{Collection, CollectionKind};
     let (url, _, task) = server(|method, params| (200, envelope(fixture(method, params)))).await;
     let mut app = App::new(session(url));
@@ -1913,17 +2035,16 @@ async fn system_navigation_preserves_sidebar_focus_and_leaving_rejects_stale_res
         app.receive().await;
     }
     assert!(!app.state.artist_nav.loading);
-    assert!(app.state.category_column_focused);
+    assert!(!app.state.category_column_focused);
     assert_eq!(app.state.artist_nav.columns.len(), 1);
     assert_eq!(
         app.state.artist_nav.columns[0].title,
         CollectionKind::RecentlyPlayed.label()
     );
     // Native history albums must drill through the normal keyboard path.
-    app.state.category_column_focused = false;
     for action in textamp::app::handlers::key_input::handle_key(
         crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Right,
+            crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         ),
         &mut app.state,
@@ -2198,14 +2319,13 @@ async fn folder_search_popup_searches_files_and_returns_to_the_matching_row() {
     app.send(SearchAction::OpenSearchPopup).await;
     app.send(SearchAction::SetSearchQuery("tomorrow".into()))
         .await;
+    app.send(SearchAction::SubmitSearch).await;
     let results = app.state.search.results.as_ref().unwrap();
     assert_eq!(results.tracks.len(), 1);
     assert!(
         matches!(&results.tracks[0].origin, TrackOrigin::Folder { source_id, path }
         if source_id == "local" && path == "02 Tomorrow.flac")
     );
-    app.send(QueueAction::EnqueueSearchResult).await;
-    assert_eq!(app.state.queue.tracks.len(), 1);
     app.send(SearchAction::SelectSearchResult).await;
     assert!(!app.state.popups.search_active());
     assert_eq!(app.state.browse_category, BrowseCategory::Folders);
@@ -2219,6 +2339,20 @@ async fn folder_search_popup_searches_files_and_returns_to_the_matching_row() {
             .selected_index,
         2
     );
+    assert_eq!(app.state.pane_track().unwrap().title, "02 Tomorrow.flac");
+    app.send(NavigationAction::Back).await;
+    assert!(app.state.popups.search_active());
+    assert_eq!(
+        app.state
+            .folder_state
+            .as_ref()
+            .unwrap()
+            .focused()
+            .unwrap()
+            .selected_index,
+        0
+    );
+    app.send(QueueAction::EnqueueSearchResult).await;
     assert_eq!(app.state.queue.tracks.len(), 1);
 }
 
@@ -2418,7 +2552,7 @@ fn configuration_and_ids_keep_accounts_and_libraries_separate() {
             .iter()
             .filter(|c| matches!(c, LibraryChoice::Navidrome { .. }))
             .count(),
-        4
+        2
     );
     assert!(Config::default().default_navidrome.is_none());
 }
@@ -2581,6 +2715,34 @@ async fn pagination_rejects_repeated_pages_instead_of_hanging_or_truncating() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("repeated"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn catalog_orders_tracks_across_song_page_boundaries() {
+    let (url, _, task) = server(|method, params| {
+        if method != "search3" {
+            return (200, envelope(fixture(method, params)));
+        }
+        let offset = params["songOffset"].parse::<usize>().unwrap();
+        let songs: Vec<_> = match offset {
+            0 => (1..=500)
+                .map(|index| song(&format!("disc-two-{index}"), index, 2))
+                .collect(),
+            500 => vec![song("disc-one", 1, 1)],
+            _ => vec![],
+        };
+        (200, envelope(json!({"searchResult3": {"song": songs}})))
+    })
+    .await;
+    let session = session(url);
+    let mut app = App::new(session.clone());
+    app.catalog().await;
+    let tracks = &app.state.library.all_tracks;
+    assert_eq!(tracks.len(), 501);
+    assert_eq!(tracks[0].rating_key, session.key("disc-one"));
+    assert_eq!(tracks[1].rating_key, session.key("disc-two-1"));
+    assert_eq!(tracks[500].rating_key, session.key("disc-two-500"));
     task.abort();
 }
 
@@ -2937,13 +3099,7 @@ async fn album_fetch_refresh_and_enqueue_work_without_a_catalog_entry() {
             .collect::<Vec<_>>(),
         ["Song first", "Song second", "Song disc2"]
     );
-    app.state
-        .artist_nav
-        .columns
-        .last_mut()
-        .unwrap()
-        .tracks
-        .clear();
+    app.state.artist_nav.columns.last_mut().unwrap().tracks = Default::default();
     app.send(MillerAction::RefreshAlbumTracks {
         album_key: key.clone(),
     })
@@ -2972,6 +3128,26 @@ async fn album_fetch_refresh_and_enqueue_work_without_a_catalog_entry() {
         app.receive().await;
     }
     assert_eq!(app.state.queue.tracks.len(), 6);
+    let rating_key = app.state.sources.active.navidrome().unwrap().key("album");
+    app.send(QueueAction::PlayAlbumShuffled { rating_key })
+        .await;
+    while app.state.sources.nav_tasks.contains_key("queue-play") {
+        app.receive().await;
+    }
+    assert_eq!(app.state.queue.index, Some(0));
+    let mut titles: Vec<_> = app
+        .state
+        .queue
+        .tracks
+        .iter()
+        .map(|track| track.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Song disc2", "Song first", "Song second"]);
+    assert_eq!(
+        app.state.queue.sort_mode,
+        textamp::app::state::QueueSortMode::QueueOrder
+    );
     task.abort();
 }
 
@@ -3366,15 +3542,12 @@ async fn inactive_library_rescan_populates_complete_catalog_without_playback_or_
     let (url, requests, server_task) =
         server(|method, params| (200, envelope(fixture(method, params)))).await;
     let mut session = session(url);
+    session.client.folder = None;
     session.source.id = uuid::Uuid::new_v4().to_string();
     let source = session.source.clone();
     textamp::library::credentials::save_source("navidrome", &source.id, "fixture-password".into())
         .unwrap();
-    let choice = LibraryChoice::Navidrome {
-        source,
-        folder: Some("1".into()),
-        name: "Music".into(),
-    };
+    let choice = LibraryChoice::Navidrome { source };
     let store = choice.cache_store().unwrap();
     let mut app = App::new(session.clone());
     app.state.sources.active = ActiveSource::Folder("other-playing-library".into());
@@ -3436,8 +3609,104 @@ async fn inactive_library_rescan_populates_complete_catalog_without_playback_or_
 }
 
 #[tokio::test]
-async fn sole_folder_startup_migrates_aggregate_cache_without_network() {
+async fn split_folder_caches_share_one_account_row_and_survive_an_offline_upgrade() {
+    use textamp::app::action::SettingsAction;
+    use textamp::app::sources::manager::navidrome_store;
     let mut session = session("http://127.0.0.1:1".into());
+    session.client.folder = None;
+    session.source.id = uuid::Uuid::new_v4().to_string();
+    let source = &mut session.source;
+    let mut bytes = 0;
+    for folder in ["a", "b"] {
+        source.libraries.push(textamp::navidrome::MusicFolder {
+            id: folder.into(),
+            name: folder.into(),
+        });
+        let old = navidrome_store(source, Some(folder.into())).unwrap();
+        old.ticket("catalog").write(&json!({
+            "artists": [], "albums": [], "playlists": [], "extensions": [], "libraries": [],
+            "tracks": [{"ratingKey":folder,"title":folder},{"ratingKey":"common","title":folder}]
+        })).unwrap();
+        if folder == "b" {
+            let track = json!({"ratingKey":"old-song","title":"Saved song"});
+            old.ticket(&format!("album-tracks:navidrome:{}:album", source.id))
+                .write(&[&track])
+                .unwrap();
+            old.ticket("playlist:list")
+                .write(&json!({"tracks":[&track,&track]}))
+                .unwrap();
+        }
+        bytes += old.bytes().unwrap();
+        assert!(
+            textamp::media::ArtworkCache::for_library(&format!("navidrome:{}:{folder}", source.id))
+                .save("cover", &[1, 2, 3])
+        );
+    }
+    let choice = LibraryChoice::Navidrome {
+        source: source.clone(),
+    };
+    let key = choice.artwork_key().unwrap();
+    let current = choice.cache_store().unwrap();
+    let mut app = App::new(session.clone());
+    app.state.sources.navidrome.push(session.source);
+    app.send(SettingsAction::RefreshCacheStats).await;
+    while app.state.settings_state.cache_task.is_some() {
+        app.receive().await;
+    }
+    let stats = &app.state.settings_state;
+    assert_eq!(stats.cache_entries.len(), 1);
+    assert_eq!(stats.cache_entries[0].1.as_ref().unwrap(), &bytes);
+    assert_eq!(stats.artwork_cache_entries[&key], (2, 6));
+    assert!(!stats.catalog_sync_times.contains_key(&key));
+    let session = app.state.sources.active.navidrome().unwrap();
+    assert_eq!(
+        session.album_tracks(&session.key("album")).await.unwrap()[0].title,
+        "Saved song"
+    );
+    let list = session.playlist_tracks(&session.key("list")).await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0], list[1]);
+    assert_eq!(session.artwork("cover", &key).await.unwrap(), [1, 2, 3]);
+    textamp::app::sources::navidrome::open(&mut app.state, &app.tx);
+    while app.state.sources.listing.is_some() {
+        app.receive().await;
+    }
+    assert_eq!(app.state.library.all_tracks.len(), 3);
+    let keys: std::collections::BTreeSet<_> = app
+        .state
+        .library
+        .all_tracks
+        .iter()
+        .map(|t| t.rating_key.as_str())
+        .collect();
+    assert_eq!(keys, ["a", "b", "common"].into());
+    assert!(
+        current
+            .ticket("catalog")
+            .read::<Value>(Duration::ZERO)
+            .unwrap()
+            .is_none()
+    );
+    app.send(SettingsAction::ClearSourceCache(choice.clone()))
+        .await;
+    while app.state.settings_state.cache_entries[0]
+        .1
+        .as_ref()
+        .unwrap()
+        != &0
+    {
+        app.receive().await;
+    }
+    app.send(SettingsAction::ClearArtworkCache(choice)).await;
+    while app.state.settings_state.artwork_cache_entries[&key] != (0, 0) {
+        app.receive().await;
+    }
+}
+
+#[tokio::test]
+async fn aggregate_startup_migrates_sole_folder_cache_without_network() {
+    let mut session = session("http://127.0.0.1:1".into());
+    session.client.folder = None;
     session.source.id = uuid::Uuid::new_v4().to_string();
     session.source.libraries = vec![textamp::navidrome::MusicFolder {
         id: "1".into(),
@@ -3448,7 +3717,7 @@ async fn sole_folder_startup_migrates_aggregate_cache_without_network() {
         &session.source.id,
         session.source.url.trim_end_matches('/'),
         &session.source.username,
-        None::<String>,
+        Some("1"),
     ))
     .unwrap();
     old.ticket("catalog").write(&json!({"artists":[], "albums":[], "tracks":[], "playlists":[], "libraries":[{"id":"1","name":"Music"}], "extensions":[]})).unwrap();
@@ -3539,7 +3808,18 @@ async fn description_playlist_save_uses_snapshot_order_and_does_not_touch_queue(
                 .apply_render_feedback(textamp::ui::render(f, &app.state))
         })
         .unwrap();
-    let button = app.state.hit_regions.description_save.unwrap();
+    let button = app
+        .state
+        .hit_regions
+        .miller_columns
+        .as_ref()
+        .unwrap()
+        .columns
+        .iter()
+        .flat_map(|column| &column.controls)
+        .find(|(_, control)| *control == textamp::app::column_controls::ColumnControl::SavePlaylist)
+        .unwrap()
+        .0;
     let actions = mouse_input::handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -3554,7 +3834,7 @@ async fn description_playlist_save_uses_snapshot_order_and_does_not_touch_queue(
     }
     assert!(app.state.popups.input_dialog().is_some());
     // The captured displayed list, not a later selection/list, is saved.
-    app.state.artist_nav.columns[1].tracks.reverse();
+    std::sync::Arc::make_mut(&mut app.state.artist_nav.columns[1].tracks).reverse();
     app.state.popups.input_dialog_mut().unwrap().input = " Saved description ".into();
     for action in key_input::handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -3610,7 +3890,7 @@ async fn description_playlist_save_uses_snapshot_order_and_does_not_touch_queue(
         .await
         .is_err()
     );
-    app.state.artist_nav.columns[1].tracks.clear();
+    app.state.artist_nav.columns[1].tracks = Default::default();
     assert!(
         !command_palette::materialize_entries(&app.state)
             .iter()
@@ -4032,8 +4312,9 @@ async fn catalog_scan_precaches_playlist_covers_and_ordered_tracks_and_rescan_re
     }).await;
     let mut session = session(url);
     session.source.id = format!("art-fixture-{}", uuid::Uuid::new_v4());
+    session.client.folder = None;
     let mut app = App::new(session.clone());
-    app.state.active_library = Some(format!("navidrome:{}:1", session.source.id));
+    app.state.active_library = Some(session.source.library_key());
     app.catalog().await;
     textamp::library::credentials::save_source(
         "navidrome",
@@ -4043,8 +4324,6 @@ async fn catalog_scan_precaches_playlist_covers_and_ordered_tracks_and_rescan_re
     .unwrap();
     let choice = LibraryChoice::Navidrome {
         source: session.source.clone(),
-        folder: session.client.folder.clone(),
-        name: "Fixture".into(),
     };
     assert!(textamp::app::sources::cache::running(&choice, &app.state));
     while textamp::app::sources::cache::running(&choice, &app.state) {
@@ -4970,6 +5249,139 @@ async fn composed_artwork_is_cached_independently_of_source_covers() {
     );
 }
 
+#[tokio::test]
+async fn observed_album_enters_the_library_search_and_survives_cached_startup() {
+    use textamp::app::sources::navidrome::commands::CollectionKind;
+    let (url, requests, server) = server(|method, params| {
+        let mut new = json!({"id":"new","name":"New arrival","artist":"New owner","artistId":"new-owner","songCount":1});
+        let response = match method {
+            "getAlbumList2" if params["type"] == "newest" => {
+                assert_eq!(params["musicFolderId"], "1");
+                json!({"albumList2":{"album":[new]}})
+            }
+            "getAlbum" if params["id"] == "new" => {
+                new["song"] = json!([{"id":"new-song","title":"New recording","track":1}]);
+                json!({"album":new})
+            }
+            _ => fixture(method, params),
+        };
+        (200, envelope(response))
+    }).await;
+    let session = session(url);
+    let key = session.key("new");
+    let mut app = App::new(session.clone());
+    app.catalog().await;
+    let timestamp = app.state.cache_mgmt.category_timestamps.clone();
+    app.send(CollectionKind::RecentlyAdded.action()).await;
+    while !app.state.library.albums.iter().any(|a| a.rating_key == key) {
+        app.receive().await;
+    }
+    assert_eq!(app.state.library.albums.len(), 2);
+    assert!(
+        app.state
+            .build_artist_root_items()
+            .iter()
+            .any(|a| a.key() == session.key("new-owner"))
+    );
+    app.state.search.query = "new arrival".into();
+    app.send(SearchAction::ExecuteLocalSearch).await;
+    assert_eq!(
+        app.state.search.results.as_ref().unwrap().albums[0].rating_key,
+        key
+    );
+    assert!(
+        !requests
+            .lock()
+            .await
+            .iter()
+            .any(|(method, params)| method == "getAlbum" && params["id"] == "new")
+    );
+    app.send(MillerAction::LoadAlbumTracksForMiller {
+        album_key: key.clone(),
+        replace_child: false,
+    })
+    .await;
+    while !app
+        .state
+        .library
+        .track_lookup
+        .by_key
+        .contains_key(&session.key("new-song"))
+    {
+        app.receive().await;
+    }
+    assert_eq!(app.state.cache_mgmt.category_timestamps, timestamp);
+    app.send(MillerAction::LoadAllAlbumsForMiller {
+        replace_child: false,
+    })
+    .await;
+    assert!(
+        app.state
+            .artist_nav
+            .columns
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .any(|a| a.key() == key)
+    );
+    drop(app);
+    let mut reopened = App::new(session.clone());
+    textamp::app::sources::navidrome::open(&mut reopened.state, &reopened.tx);
+    while reopened.state.library_loading
+        || !reopened
+            .state
+            .library
+            .track_lookup
+            .by_key
+            .contains_key(&session.key("new-song"))
+    {
+        reopened.receive().await;
+    }
+    reopened.state.search.query = "new recording".into();
+    reopened.send(SearchAction::ExecuteLocalSearch).await;
+    assert_eq!(
+        reopened.state.search.results.as_ref().unwrap().tracks[0].rating_key,
+        session.key("new-song")
+    );
+    assert_eq!(
+        reopened
+            .state
+            .library
+            .albums
+            .iter()
+            .filter(|a| a.rating_key == key)
+            .count(),
+        1
+    );
+    reopened.catalog().await;
+    while reopened
+        .state
+        .sources
+        .nav_tasks
+        .contains_key("catalog-observations")
+    {
+        reopened.receive().await;
+    }
+    assert!(
+        !reopened
+            .state
+            .library
+            .albums
+            .iter()
+            .any(|a| a.rating_key == key)
+    );
+    assert!(
+        !reopened
+            .state
+            .library
+            .track_lookup
+            .by_key
+            .contains_key(&session.key("new-song"))
+    );
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cached_album_destinations_open_without_waiting_for_the_server() {
     use textamp::app::sources::navidrome::commands::{Collection, CollectionKind};
@@ -5007,6 +5419,10 @@ async fn cached_album_destinations_open_without_waiting_for_the_server() {
     );
     assert!(app.state.artist_nav.columns[0].artwork_visible);
     assert!(app.state.sources.nav_tasks.contains_key("collection"));
+    assert!(
+        app.state.library.albums.is_empty(),
+        "a cached collection preview must not promote stale albums"
+    );
     release.send(()).unwrap();
     while app.state.sources.nav_tasks.contains_key("collection") {
         app.receive().await;

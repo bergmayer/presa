@@ -1,4 +1,4 @@
-//! Kit settings content hosted according to the application window mode.
+//! Settings dialog and connection editor.
 use super::connection::Draft;
 use super::*;
 use crate::app::settings_transfer::Progress;
@@ -8,7 +8,7 @@ use crate::app::sources::{
 };
 use crate::library::FolderLocation;
 use gpui_kit::component::{
-    Disableable, IndexPath, Sizable, TitleBar, WindowExt,
+    Disableable, IndexPath, Sizable, WindowExt,
     alert::Alert,
     button::ButtonVariants,
     form::{Field, Form},
@@ -33,12 +33,6 @@ enum RestoreReason {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsHost {
-    Dialog,
-    Window,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestOwnership {
     Editor,
     Transferred,
@@ -46,9 +40,8 @@ enum RequestOwnership {
 }
 
 pub(super) struct ConnectionSettings {
-    registration: std::rc::Weak<std::cell::RefCell<Option<super::SettingsWindow>>>,
+    registration: std::rc::Weak<std::cell::RefCell<Option<super::SettingsEditor>>>,
     request_ownership: RequestOwnership,
-    host: SettingsHost,
     owner: Uuid,
     draft_id: String,
     kind: Kind,
@@ -65,8 +58,9 @@ pub(super) struct ConnectionSettings {
     pane_focus: [FocusHandle; 2],
     category_index: usize,
     category_navigation: bool,
-    about_taps: u8,
+    detail_key: Option<String>,
     activity_open: bool,
+    artwork_clicks: u8,
     settings_revision: u64,
     restoring: Option<Task<()>>,
     theme_list: Entity<ListState<super::theme_preview::Choices>>,
@@ -74,15 +68,6 @@ pub(super) struct ConnectionSettings {
     _refresh: Task<()>,
 }
 impl Desktop {
-    pub(super) fn settings_host_needs_update(&self, snapshot: &Snapshot, cx: &App) -> bool {
-        self.windows
-            .settings_editor
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, editor)| {
-                matches!(editor.read(cx).host, SettingsHost::Window) != snapshot.separate_player
-            })
-    }
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         let registry = self.windows.clone();
@@ -90,128 +75,63 @@ impl Desktop {
     }
 }
 
-fn open_settings(engine: std::sync::Arc<Engine>, registry: super::WindowRegistry, cx: &mut App) {
+fn open_settings(engine: std::sync::Arc<Engine>, registry: super::MainWindow, cx: &mut App) {
     let commands = engine.commands.clone();
     let updates = engine.snapshot.clone();
-    let host = if updates.borrow().separate_player {
-        SettingsHost::Window
-    } else {
-        SettingsHost::Dialog
-    };
     let existing = registry.settings_editor.borrow().clone();
-    if let Some((handle, editor)) = existing {
+    let Some(handle) = *registry.main.borrow() else {
+        return;
+    };
+    if let Some(editor) = existing {
         let mut reuse = false;
         let _ = handle.update(cx, |_, window, cx| {
-            let old_host = editor.read(cx).host;
-            let available = editor.read(cx).request_ownership != RequestOwnership::Closed;
-            if available && old_host == host {
+            if editor.read(cx).request_ownership != RequestOwnership::Closed {
                 window.activate_window();
+                let focus = editor.read(cx).focus.clone();
+                focus.focus(window, cx);
                 reuse = true;
-            } else if available {
-                if let Err(error) = editor.update(cx, |editor, cx| editor.handoff(window, cx)) {
-                    tracing::warn!(%error, "Keep Settings open while its draft cannot be queued");
-                    reuse = true;
-                    return;
-                }
-                match old_host {
-                    SettingsHost::Dialog => window.close_dialog(cx),
-                    SettingsHost::Window => window.remove_window(),
-                }
             }
         });
         if reuse {
             return;
         }
         registry.settings_editor.borrow_mut().take();
-        registry.borrow_mut()[super::SETTINGS_WINDOW] = None;
     }
-    if !updates.borrow().separate_player {
-        let handle = registry.borrow()[super::WindowRole::Library.index()];
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |_, window, cx| {
-                let viewport = window.viewport_size();
-                window.resize(super::surface_view::fit_window_size(
-                    size(viewport.width.max(px(1000.)), viewport.height.max(px(850.))),
-                    cx,
-                ));
-                let entity = cx.new(|cx| {
-                    ConnectionSettings::new(
-                        SettingsHost::Dialog,
-                        std::rc::Rc::downgrade(&registry.settings_editor),
-                        commands.clone(),
-                        updates.clone(),
-                        window,
-                        cx,
-                    )
-                });
-                *registry.settings_editor.borrow_mut() = Some((handle, entity.clone()));
-                let first = std::cell::Cell::new(true);
-                window.open_dialog(cx, move |dialog, window, cx| {
-                    if first.replace(false) {
-                        let focus = entity.read(cx).focus.clone();
-                        focus.focus(window, cx);
-                    }
-                    let editor = entity.downgrade();
-                    dialog
-                        .title("Settings")
-                        .w((window.viewport_size().width - px(32.)).min(px(900.)))
-                        .margin_top(px(32.))
-                        .entrance(gpui_kit::component::dialog::DialogEntrance::None)
-                        .on_close(move |_, _, cx| {
-                            let _ = editor.update(cx, |editor, cx| editor.finish_close(cx));
-                        })
-                        .child(
-                            div()
-                                .h((window.viewport_size().height - px(150.))
-                                    .min(px(720.))
-                                    .max(px(180.)))
-                                .child(entity.clone()),
-                        )
-                });
-            });
-        }
-        return;
-    }
-    match open_window(
-        WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("Settings".into()),
-                ..TitleBar::title_bar_options()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(super::cascade_bounds(
-                super::surface_view::fit_window_size(size(px(920.), px(820.)), cx),
+    let _ = handle.update(cx, |_, window, cx| {
+        let entity = cx.new(|cx| {
+            ConnectionSettings::new(
+                std::rc::Rc::downgrade(&registry.settings_editor),
+                commands.clone(),
+                updates.clone(),
+                window,
                 cx,
-            ))),
-            window_min_size: Some(size(px(680.), px(420.))),
-            ..TitleBar::window_options()
-        },
-        cx,
-        |window, cx| {
-            let entity = cx.new(|cx| {
-                ConnectionSettings::new(
-                    SettingsHost::Window,
-                    std::rc::Rc::downgrade(&registry.settings_editor),
-                    commands,
-                    updates,
-                    window,
-                    cx,
-                )
-            });
+            )
+        });
+        *registry.settings_editor.borrow_mut() = Some(entity.clone());
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                let focus = entity.read(cx).focus.clone();
+                focus.focus(window, cx);
+            }
             let editor = entity.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                let _ = editor.update(cx, |editor, cx| editor.finish_close(cx));
-                true
-            });
-            entity
-        },
-    ) {
-        Ok((window, entity)) => {
-            registry.borrow_mut()[super::SETTINGS_WINDOW] = Some(window);
-            *registry.settings_editor.borrow_mut() = Some((window, entity));
-            let _ = window.update(cx, |_, window, _| window.activate_window());
-        }
-        Err(error) => tracing::error!(%error,"Open Settings"),
-    }
+            dialog
+                .title("Settings")
+                .w((window.viewport_size().width - px(32.)).min(px(900.)))
+                .margin_top(px(32.))
+                .entrance(gpui_kit::component::dialog::DialogEntrance::None)
+                .on_close(move |_, _, cx| {
+                    let _ = editor.update(cx, |editor, cx| editor.finish_close(cx));
+                })
+                .child(
+                    div()
+                        .h((window.viewport_size().height - px(150.))
+                            .min(px(720.))
+                            .max(px(180.)))
+                        .child(entity.clone()),
+                )
+        });
+    });
 }
 impl ConnectionSettings {
     pub(super) fn handoff(&mut self, window: &mut Window, cx: &App) -> anyhow::Result<()> {
@@ -223,17 +143,13 @@ impl ConnectionSettings {
         Ok(())
     }
     fn new(
-        host: SettingsHost,
-        registration: std::rc::Weak<std::cell::RefCell<Option<super::SettingsWindow>>>,
+        registration: std::rc::Weak<std::cell::RefCell<Option<super::SettingsEditor>>>,
         commands: super::engine::CommandPort,
         updates: watch::Receiver<Snapshot>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        if host == SettingsHost::Window {
-            focus.focus(window, cx);
-        }
         let fields = std::array::from_fn(|i| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -302,6 +218,9 @@ impl ConnectionSettings {
                                 this.phase = Some(status.phase.clone());
                                 if saved {
                                     this.saved = true;
+                                    this.editor_open = false;
+                                    this.settings_revision += 1;
+                                    this.focus.focus(window,cx);
                                     if this.kind == Kind::Local && this.selected.is_none() {
                                         let path = this.fields[0].read(cx).value();
                                         this.selected = this.snapshot.libraries.iter().find(|choice| {
@@ -335,7 +254,6 @@ impl ConnectionSettings {
         let mut editor = Self {
             registration,
             request_ownership: RequestOwnership::Editor,
-            host,
             owner: Uuid::new_v4(),
             draft_id: Uuid::new_v4().to_string(),
             kind: Kind::Server,
@@ -352,8 +270,9 @@ impl ConnectionSettings {
             pane_focus: [cx.focus_handle(), cx.focus_handle().tab_stop(true)],
             category_index: 0,
             category_navigation: true,
-            about_taps: 0,
+            detail_key: None,
             activity_open: false,
+            artwork_clicks: 0,
             settings_revision: 0,
             restoring: None,
             theme_list,
@@ -468,43 +387,25 @@ impl ConnectionSettings {
                 }
             });
         }
-        self.resize_editor(window, cx);
         self.fields[0].read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
-    }
-    fn resize_editor(&self, window: &mut Window, cx: &App) {
-        if self.host == SettingsHost::Dialog {
-            return;
-        }
-        let height = if !self.editor_open {
-            788.
-        } else if self.analysis {
-            600.
-        } else if self.kind == Kind::Local {
-            420.
-        } else {
-            440.
-        };
-        let width = window.viewport_size().width.max(px(760.));
-        window.resize(super::surface_view::fit_window_size(
-            size(width, px(height + 32.)),
-            cx,
-        ));
     }
     fn finish_close(&mut self, cx: &mut Context<Self>) {
         if self.request_ownership == RequestOwnership::Closed {
             return;
         }
-        let _ = self
-            .commands
-            .try_send(Command::CancelConnection(self.owner));
-        let _ = self.commands.try_send(Command::SettingsClosed);
+        if self.request_ownership == RequestOwnership::Editor {
+            let _ = self
+                .commands
+                .try_send(Command::CancelConnection(self.owner));
+            let _ = self.commands.try_send(Command::SettingsClosed);
+        }
         self.request_ownership = RequestOwnership::Closed;
         if let Some(registration) = self.registration.upgrade() {
             let belongs_to_editor = registration
                 .borrow()
                 .as_ref()
-                .is_some_and(|(_, editor)| editor.entity_id() == cx.entity().entity_id());
+                .is_some_and(|editor| editor.entity_id() == cx.entity().entity_id());
             if belongs_to_editor {
                 registration.borrow_mut().take();
             }
@@ -512,10 +413,7 @@ impl ConnectionSettings {
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_close(cx);
-        match self.host {
-            SettingsHost::Dialog => window.close_dialog(cx),
-            SettingsHost::Window => window.remove_window(),
-        }
+        window.close_dialog(cx);
     }
     fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self
@@ -529,7 +427,6 @@ impl ConnectionSettings {
         for index in [2, 6] {
             self.fields[index].update(cx, |field, cx| field.set_value("", window, cx));
         }
-        self.resize_editor(window, cx);
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -621,10 +518,9 @@ impl ConnectionSettings {
                 Dialog::Local(form)
             }
         });
-        let category = self.category_index;
         crate::app::settings_transfer::Draft {
             progress: self.phase.clone().unwrap_or_default(),
-            category,
+            category: self.category_index,
             item: if self.category_index == 1 && !self.category_navigation {
                 self.theme_list
                     .read(cx)
@@ -743,6 +639,64 @@ impl Drop for ConnectionSettings {
     }
 }
 impl ConnectionSettings {
+    fn cache_group(
+        &self,
+        cache: &crate::app::sources::cache::CacheLibrary,
+        key: &str,
+        title: String,
+    ) -> gpui_kit::component::setting::SettingGroup {
+        use gpui_kit::component::setting::{
+            RenderOptions, SettingField, SettingGroup, SettingItem,
+        };
+        let mut group = SettingGroup::new().item(section_heading(title));
+        let metrics = [
+            ("Metadata and analysis", Some(&cache.metadata)),
+            ("Downloaded artwork", Some(&cache.artwork)),
+            ("Last full sync", self.snapshot.catalog_sync_dates.get(key)),
+        ];
+        for (label, value) in metrics {
+            let Some(value) = value.cloned() else {
+                continue;
+            };
+            group = group.item(SettingItem::new(
+                label,
+                SettingField::<SharedString>::element(
+                    move |_: &RenderOptions, _: &mut Window, _: &mut App| {
+                        gpui_kit::component::label::Label::new(value.clone())
+                    },
+                ),
+            ));
+        }
+        let status = cache.status.clone();
+        group = group.item(SettingItem::render(move |_, _, _| {
+            gpui_kit::component::label::Label::new(status.clone())
+        }));
+        for (action, label) in cache.controls {
+            group = group.item(self.library_action(key, action, label));
+        }
+        group
+    }
+    fn library_action(
+        &self,
+        key: &str,
+        option: crate::app::sources::options::OptionAction,
+        label: &'static str,
+    ) -> gpui_kit::component::setting::SettingItem {
+        let sender = self.commands.clone();
+        let key = key.to_owned();
+        gpui_kit::component::setting::SettingItem::render(move |_, _, _| {
+            let sender = sender.clone();
+            let key = key.clone();
+            gpui_kit::component::h_flex().child(
+                Button::new(SharedString::from(format!("{key}-{option:?}")))
+                    .small()
+                    .label(label)
+                    .on_click(move |_, _, _| {
+                        let _ = sender.try_send(Command::LibraryOption(key.clone(), option));
+                    }),
+            )
+        })
+    }
     fn editor(&self, cx: &mut Context<Self>) -> Form {
         let busy = self.phase == Some(Progress::Checking);
         let mut form = Form::horizontal()
@@ -757,6 +711,52 @@ impl ConnectionSettings {
                 },
                 "",
             ));
+        if self.kind == Kind::Local && self.selected.is_none() {
+            form = form.child(
+                Field::new().label_indent(false).child(
+                    Button::new("choose-library-folder")
+                        .small()
+                        .label("Choose Folder…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let chooser = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: Some("Choose Music Folder".into()),
+                            });
+                            let draft = this.owner;
+                            cx.spawn_in(window, async move |entity, cx| {
+                                let result = chooser.await;
+                                let _ = cx.update(|window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if this.owner != draft || !this.editor_open {
+                                            return;
+                                        }
+                                        match result {
+                                            Ok(Ok(Some(paths))) => {
+                                                if let Some(path) = paths.first() {
+                                                    this.fields[0].update(cx, |field, cx| {
+                                                        field.set_value(
+                                                            path.to_string_lossy().into_owned(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            }
+                                            Ok(Err(error)) => this.error = Some(error.to_string()),
+                                            _ => {}
+                                        }
+                                        cx.notify();
+                                    })
+                                });
+                            })
+                            .detach();
+                        })),
+                ),
+            );
+        }
         if self.kind != Kind::Local {
             form = form.child(self.field(1, "Username", "")).child(self.field(
                 2,
@@ -769,6 +769,7 @@ impl ConnectionSettings {
             form = form.child(
                 Field::new().label_indent(false).child(
                     Button::new("analysis-fields")
+                        .small()
                         .ghost()
                         .small()
                         .label(if self.analysis {
@@ -776,9 +777,8 @@ impl ConnectionSettings {
                         } else {
                             "AudioMuse (optional)…"
                         })
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.analysis = !this.analysis;
-                            this.resize_editor(window, cx);
                             cx.notify();
                         })),
                 ),
@@ -816,25 +816,30 @@ impl ConnectionSettings {
                     .description("Checking connection…"),
             );
         }
-        form =
-            form.footer(
-                gpui_kit::component::h_flex()
-                    .gap_2()
-                    .child(Button::new("cancel-connection").label("Cancel").on_click(
-                        cx.listener(|this, _, window, cx| this.cancel_editor(window, cx)),
-                    ))
-                    .child(
-                        Button::new("save-connection")
-                            .primary()
-                            .label(if busy {
-                                "Checking…"
-                            } else {
-                                "Save Connection"
-                            })
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    ),
-            );
+        form = form.footer(
+            gpui_kit::component::h_flex()
+                .gap_2()
+                .child(
+                    Button::new("cancel-connection")
+                        .small()
+                        .label(if self.saved { "Done" } else { "Cancel" })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_editor(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("save-connection")
+                        .small()
+                        .primary()
+                        .label(if busy {
+                            "Checking…"
+                        } else {
+                            "Save Connection"
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                ),
+        );
         form
     }
 }
@@ -859,100 +864,52 @@ impl Render for ConnectionSettings {
                 .update(cx, |this, cx| this.editor(cx).into_any_element())
                 .unwrap_or_else(|_| div().into_any_element())
         });
-        let mut source_groups: Vec<(String, SettingGroup)> = Vec::new();
+        use crate::app::sources::options::OptionAction;
+        let mut sources = SettingGroup::new();
         for (index, choice) in self.snapshot.libraries.iter().enumerate() {
-            let choice = choice.clone();
+            let Some(key) = choice.artwork_key() else {
+                continue;
+            };
+            let active = self.snapshot.active_library.as_ref() == Some(&key);
+            let label = choice.label();
+            let provider = choice.provider();
             let owner = owner.clone();
-            let manage = choice.clone();
-            let sender = self.commands.clone();
-            let group = choice.group();
-            let item = SettingItem::render(move |_, _, cx| {
-                let selected = choice.clone();
+            sources = sources.item(SettingItem::render(move |_, _, _| {
                 let owner = owner.clone();
-                let manage = manage.clone();
-                let sender = sender.clone();
-                gpui_kit::component::h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(choice.label())
-                            .when_some(
-                                match &choice {
-                                    LibraryChoice::Navidrome { source, .. }
-                                        if source.libraries.len() > 1 =>
-                                    {
-                                        Some(
-                                            source
-                                                .libraries
-                                                .iter()
-                                                .map(|f| f.name.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join(" · "),
-                                        )
-                                    }
-                                    _ => None,
-                                },
-                                |view, folders| {
-                                    view.child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(folders),
-                                    )
-                                },
-                            ),
-                    )
+                let key = key.clone();
+                let detail = if active {
+                    format!("{provider} · Active")
+                } else {
+                    provider.into()
+                };
+                Button::new(("library", index))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .debug_selector(move || format!("settings-library-{index}"))
+                    .accessibility_label(format!("{label}, {detail}"))
                     .child(
                         gpui_kit::component::h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(("edit-library", index))
-                                    .small()
-                                    .label("Edit Connection")
-                                    .on_click(move |_, window, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.choose(
-                                                Some(selected.clone()),
-                                                connection_kind(&selected),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new(("manage-library", index))
-                                    .small()
-                                    .label("Manage…")
-                                    .on_click(move |_, _, _| {
-                                        let _ = sender.try_send(Command::Action(
-                                            crate::app::action::SettingsAction::ManageLibrary(
-                                                manage.clone(),
-                                            )
-                                            .into(),
-                                        ));
-                                    }),
-                            ),
+                            .w_full()
+                            .justify_between()
+                            .child(label.clone())
+                            .child(detail),
                     )
-            });
-            if let Some((_, existing)) = source_groups.iter_mut().find(|(name, _)| name == &group) {
-                *existing = std::mem::replace(existing, SettingGroup::new()).item(item);
-            } else {
-                source_groups.push((
-                    group.clone(),
-                    SettingGroup::new().item(section_heading(group)).item(item),
-                ));
-            }
+                    .on_click(move |_, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.category_navigation = false;
+                            this.detail_key = Some(key.clone());
+                            this.settings_revision += 1;
+                            cx.notify();
+                        });
+                    })
+            }));
         }
         let mut add = SettingGroup::new().item(section_heading("Add Library"));
         for (label, kind) in [
-            ("Subsonic / Navidrome", Kind::Server),
-            ("WebDAV", Kind::Webdav),
-            ("Local Folder", Kind::Local),
+            ("Add Navidrome Library…", Kind::Server),
+            ("Add WebDAV Library…", Kind::Webdav),
+            ("Add Local Folder…", Kind::Local),
         ] {
             let owner = owner.clone();
             add = add.item(SettingItem::render(move |_, _, _| {
@@ -978,10 +935,102 @@ impl Render for ConnectionSettings {
                     }))
                     .item(editor),
             )
+        } else if let Some(choice) = self
+            .snapshot
+            .libraries
+            .iter()
+            .find(|c| self.detail_key.is_some() && c.artwork_key() == self.detail_key)
+        {
+            let choice = choice.clone();
+            let key = self.detail_key.clone().unwrap();
+            let back = owner.clone();
+            let back = SettingItem::render(move |_, _, _| {
+                let owner = back.clone();
+                gpui_kit::component::h_flex().child(
+                    Button::new("back-libraries")
+                        .small()
+                        .debug_selector(|| "settings-back-libraries".into())
+                        .icon(gpui_kit::component::IconName::ChevronLeft)
+                        .label("Libraries")
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.detail_key = None;
+                                this.settings_revision += 1;
+                                cx.notify();
+                            });
+                        }),
+                )
+            });
+            let mut details = SettingGroup::new()
+                .item(back)
+                .item(section_heading(choice.label()));
+            let editor_owner = owner.clone();
+            let selected = choice.clone();
+            details = details.item(SettingItem::render(move |_, _, _| {
+                let owner = editor_owner.clone();
+                let choice = selected.clone();
+                gpui_kit::component::h_flex().child(
+                    Button::new("edit-library")
+                        .small()
+                        .label("Edit Connection…")
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.choose(
+                                    Some(choice.clone()),
+                                    connection_kind(&choice),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                )
+            }));
+            if self.snapshot.active_library.as_ref() != Some(&key) {
+                details =
+                    details.item(self.library_action(&key, OptionAction::Activate, "Make Active"));
+            }
+            if matches!(choice, LibraryChoice::Navidrome { .. }) {
+                details = details.item(self.library_action(
+                    &key,
+                    OptionAction::AudioMuse,
+                    "AudioMuse Connection…",
+                ));
+                let enabled = self.snapshot.sonic_enabled.contains(&key);
+                let sender = self.commands.clone();
+                let target = key.clone();
+                details = details.item(SettingItem::new(
+                    "Sonic / AI features",
+                    SettingField::checkbox(
+                        move |_| enabled,
+                        move |_, _| {
+                            let _ = sender.try_send(Command::LibraryOption(
+                                target.clone(),
+                                OptionAction::Sonic,
+                            ));
+                        },
+                    ),
+                ));
+            }
+            details = details
+                .item(self.library_action(&key, OptionAction::Rename, "Rename…"))
+                .item(self.library_action(&key, OptionAction::Remove, "Remove Library…"));
+            let page = SettingPage::new("Libraries")
+                .resettable(false)
+                .group(details);
+            if let Some(cache) = self
+                .snapshot
+                .settings_caches
+                .iter()
+                .find(|cache| cache.choice.artwork_key().as_ref() == Some(&key))
+            {
+                page.group(self.cache_group(cache, &key, "Cache".into()))
+            } else {
+                page
+            }
         } else {
             SettingPage::new("Libraries")
                 .resettable(false)
-                .groups(source_groups.into_iter().map(|(_, group)| group))
+                .group(sources)
                 .group(add)
         };
         let settings = KitSettings::new(SharedString::from(format!(
@@ -995,13 +1044,27 @@ impl Render for ConnectionSettings {
         .on_select({
             let owner = owner.clone();
             move |index, _, cx| {
-                let _ = owner.update(cx, |this, _| this.category_index = index.page_ix);
+                let _ = owner.update(cx, |this, _| {
+                    if index.page_ix == 4 && this.category_index != 4 {
+                        let _ = this.commands.try_send(Command::Action(
+                            crate::app::action::SettingsAction::RefreshCacheStats.into(),
+                        ));
+                    }
+                    if this.category_index != index.page_ix {
+                        this.activity_open = false;
+                        this.artwork_clicks = 0;
+                    }
+                    this.category_index = index.page_ix;
+                });
             }
         })
         .sidebar_width(px(200.))
         .pane_focus(&self.pane_focus[0], &self.pane_focus[1]);
         let mut pages = Vec::new();
         for page in &self.snapshot.preferences {
+            if page.page == crate::app::state::SettingsPage::Caches {
+                continue;
+            }
             let mut group = SettingGroup::new();
             let page_view = SettingPage::new(page.page.name()).resettable(false);
             if page.page == crate::app::state::SettingsPage::Sidebar {
@@ -1111,9 +1174,9 @@ impl Render for ConnectionSettings {
                             .child("Theme")
                             .child(
                                 gpui_kit::div()
-                                    .h(px(
-                                        crate::app::theme::ThemeName::all().len() as f32 * 28. + 8.
-                                    ))
+                                    .h(px((crate::app::theme::ThemeName::all().len() as f32 * 28.
+                                        + 8.)
+                                        .min(240.)))
                                     .w_full()
                                     .flex()
                                     .gap_3()
@@ -1178,6 +1241,39 @@ impl Render for ConnectionSettings {
                             },
                         ),
                     )
+                } else if setting == crate::app::state::TextampSetting::Transcode {
+                    let choices = crate::app::preferences::TRANSCODE_BITRATES
+                        .into_iter()
+                        .map(|rate| {
+                            let label = if rate == 0 {
+                                "Original audio".to_owned()
+                            } else {
+                                format!("Up to {rate} kbps")
+                            };
+                            (
+                                SharedString::from(rate.to_string()),
+                                SharedString::from(label),
+                            )
+                        })
+                        .collect();
+                    let rate = self.snapshot.transcode_kbps;
+                    SettingItem::new(
+                        item.label.clone(),
+                        SettingField::dropdown(
+                            choices,
+                            move |_| SharedString::from(rate.to_string()),
+                            move |value, _| {
+                                if let Ok(rate) = value.parse::<u32>() {
+                                    let _ = sender.try_send(Command::Action(
+                                        crate::app::action::SettingsAction::SetTranscodeBitrate(
+                                            rate,
+                                        )
+                                        .into(),
+                                    ));
+                                }
+                            },
+                        ),
+                    )
                 } else if let Some(checked) = item.checked {
                     SettingItem::new(
                         item.label.clone(),
@@ -1220,52 +1316,95 @@ impl Render for ConnectionSettings {
                 };
                 group = group.item(field);
             }
+            if page.page == crate::app::state::SettingsPage::Themes {
+                let sender = self.commands.clone();
+                group = group.item(SettingItem::render(move |_, _, _| {
+                    let sender = sender.clone();
+                    gpui_kit::component::h_flex().child(
+                        Button::new("reset-view")
+                            .small()
+                            .label("Reset View")
+                            .on_click(move |_, _, _| {
+                                let _ = sender.try_send(Command::Action(
+                                    crate::app::action::SettingsAction::ResetViewPreferences.into(),
+                                ));
+                            }),
+                    )
+                }));
+            }
             pages.push(page_view.group(group));
         }
-        pages.push(
-            SettingPage::new("About")
-                .resettable(false)
-                .group(
-                    SettingGroup::new().item(SettingItem::render(move |_, _, cx| {
-                        let owner = owner.clone();
-                        let history = owner.upgrade().and_then(|entity| {
-                            let editor = entity.read(cx);
-                            editor
-                                .activity_open
-                                .then(|| editor.snapshot.activity_history.clone())
-                                .flatten()
-                        });
-                        let logo = super::about::content(cx);
-                        div()
+        let mut caches = SettingPage::new("Caches").resettable(false);
+        if self.snapshot.settings_caches.is_empty() {
+            caches = caches.group(
+                SettingGroup::new().item(section_heading("Add a library to see its cache.")),
+            );
+        }
+        for cache in &self.snapshot.settings_caches {
+            let Some(key) = cache.choice.artwork_key() else {
+                continue;
+            };
+            caches = caches.group(self.cache_group(cache, &key, cache.choice.label()));
+        }
+        pages.push(caches);
+        let about = SettingPage::new("About")
+            .header_style(&gpui::StyleRefinement::default().hidden())
+            .resettable(false)
+            .group(
+                SettingGroup::new().item(SettingItem::render(move |_, _, cx| {
+                    let owner = owner.clone();
+                    if let Some(editor) = owner.upgrade()
+                        && editor.read(cx).activity_open
+                    {
+                        let history = editor.read(cx).snapshot.activity_history.clone();
+                        return div()
                             .flex()
                             .flex_col()
-                            .child(div().id("activity-log-disclosure").child(logo).on_click(
-                                move |_, _, cx| {
-                                    let _ = owner.update(cx, |editor, cx| {
-                                        editor.about_taps += 1;
-                                        if editor.about_taps == 4 {
-                                            editor.about_taps = 0;
-                                            editor.activity_open = true;
-                                            let _ = editor.commands.try_send(Command::Action(
-                                            crate::app::action::SettingsAction::ReadActivityHistory
-                                                .into(),
-                                        ));
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                Button::new("activity-back")
+                                    .debug_selector(|| "settings-about-back".into())
+                                    .small()
+                                    .icon(gpui_kit::component::IconName::ChevronLeft)
+                                    .label("About")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |editor, cx| {
+                                            editor.activity_open = false;
                                             cx.notify();
-                                        }
-                                    });
-                                },
-                            ))
-                            .children(history.map(|text| div().child(text.to_string())))
-                    })),
-                ),
-        );
+                                        });
+                                    }),
+                            )
+                            .child("Activity Log")
+                            .child(history.as_deref().unwrap_or("Loading…").to_string())
+                            .into_any_element();
+                    }
+                    super::about::content(cx, move |event, _, cx| {
+                        let _ = owner.update(cx, |editor, cx| {
+                            if matches!(event, gpui::ClickEvent::Keyboard(_))
+                                || crate::app::state::SettingsState::activate_artwork(
+                                    &mut editor.artwork_clicks,
+                                )
+                            {
+                                editor.artwork_clicks = 0;
+                                editor.activity_open = true;
+                                let _ = editor.commands.try_send(Command::Action(
+                                    crate::app::action::SettingsAction::ReadActivityHistory.into(),
+                                ));
+                                cx.notify();
+                            }
+                        });
+                    })
+                })),
+            );
         // The resizable sidebar divider separates the two panes. Spacing
         // separates each page heading from the controls below it.
         let page_header = gpui::StyleRefinement::default().border_0().pb_1();
         let settings = settings.pages(
             std::iter::once(libraries)
                 .chain(pages)
-                .map(|page| page.header_style(&page_header)),
+                .map(|page| page.header_style(&page_header))
+                .chain(std::iter::once(about)),
         );
         div()
             .debug_selector(|| "settings-content".into())
@@ -1321,12 +1460,17 @@ impl Render for ConnectionSettings {
                                 .focus_handle(cx)
                                 .contains_focused(window, cx) =>
                     {
-                        this.category_index = if event.keystroke.key == "up" {
+                        let next = if event.keystroke.key == "up" {
                             this.category_index.saturating_sub(1)
                         } else {
                             (this.category_index + 1)
                                 .min(crate::app::state::SettingsState::CATEGORY_COUNT - 1)
                         };
+                        if next != this.category_index {
+                            this.activity_open = false;
+                            this.artwork_clicks = 0;
+                            this.category_index = next;
+                        }
                         this.settings_revision += 1;
                         cx.notify();
                         cx.stop_propagation();
@@ -1356,9 +1500,20 @@ impl Render for ConnectionSettings {
                             cx,
                         );
                     }
-                    "escape" if !window.has_active_dialog(cx) => {
-                        if this.editor_open {
+                    "escape"
+                        if (this.category_index == 0
+                            && (this.editor_open || this.detail_key.is_some()))
+                            || this.activity_open
+                            || !window.has_active_dialog(cx) =>
+                    {
+                        if this.activity_open {
+                            this.activity_open = false;
+                            cx.notify();
+                        } else if this.category_index == 0 && this.editor_open {
                             this.cancel_editor(window, cx);
+                        } else if this.category_index == 0 && this.detail_key.take().is_some() {
+                            this.settings_revision += 1;
+                            cx.notify();
                         } else if this.category_navigation {
                             this.close(window, cx);
                         } else {
@@ -1390,16 +1545,6 @@ impl Render for ConnectionSettings {
             }))
             .font_family(cx.theme().font_family.clone())
             .line_height(px(20.))
-            .when(self.host == SettingsHost::Window, |view| {
-                view.child(
-                    TitleBar::new().child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    ),
-                )
-            })
             .child(settings)
     }
 }
@@ -1416,32 +1561,26 @@ fn connection_kind(choice: &LibraryChoice) -> Kind {
 
 #[cfg(all(test, feature = "desktop-tests"))]
 mod lifecycle_tests {
-    use super::{
-        Command, ConnectionSettings, Engine, Kind, Progress, RequestOwnership, SettingsHost,
-        Snapshot,
-    };
+    use super::{Command, ConnectionSettings, Engine, Kind, Progress, RequestOwnership, Snapshot};
     use gpui_kit::gpui::{self, AppContext, Entity, TestAppContext, VisualTestContext};
 
     struct Fixture<'a> {
         editor: Entity<ConnectionSettings>,
         cx: &'a mut VisualTestContext,
-        commands: super::super::engine::CommandPort,
-        inbox: tokio::sync::mpsc::Receiver<Command>,
-        registry: super::super::WindowRegistry,
+        inbox: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        registry: super::super::MainWindow,
     }
 
     fn fixture(cx: &mut TestAppContext) -> Fixture<'_> {
         cx.update(super::super::init);
         let (engine, _updates, mut inbox) = Engine::fixture(Snapshot::default());
-        let commands = engine.commands.clone();
-        let registry = super::super::WindowRegistry::default();
+        let registry = super::super::MainWindow::default();
         let registration = std::rc::Rc::downgrade(&registry.settings_editor);
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let saved = slot.clone();
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let editor = cx.new(|cx| {
                 ConnectionSettings::new(
-                    SettingsHost::Dialog,
                     registration,
                     engine.commands.clone(),
                     engine.snapshot.clone(),
@@ -1453,20 +1592,93 @@ mod lifecycle_tests {
             gpui_kit::base::Root::new(editor, window, cx)
         });
         let editor = slot.borrow().clone().unwrap();
-        *registry.settings_editor.borrow_mut() = Some((
-            cx.update(|window, _| window.window_handle()),
-            editor.clone(),
-        ));
+        *registry.settings_editor.borrow_mut() = Some(editor.clone());
         while inbox.try_recv().is_ok() {}
         Fixture {
             editor,
             cx,
-            commands,
             inbox,
             registry,
         }
     }
 
+    #[gpui::test]
+    fn opening_library_details_and_returning_preserves_active_source(cx: &mut TestAppContext) {
+        let Fixture {
+            editor,
+            cx,
+            mut inbox,
+            ..
+        } = fixture(cx);
+        let source = crate::library::FolderSource {
+            id: "music".into(),
+            name: "Music".into(),
+            location: crate::library::FolderLocation::Local {
+                path: "/fixture".into(),
+            },
+        };
+        editor.update(cx, |editor, cx| {
+            editor.snapshot.libraries = vec![crate::app::sources::LibraryChoice::Folder(source)];
+            editor.snapshot.preferences =
+                super::super::preferences::project(&crate::app::AppState::new());
+            cx.notify();
+        });
+        for selector in ["settings-library-0", "settings-back-libraries"] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let target = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(target, Default::default());
+            cx.run_until_parked();
+        }
+        assert!(editor.read_with(cx, |editor, _| editor.detail_key.is_none()));
+        assert!(
+            !std::iter::from_fn(|| inbox.try_recv().ok()).any(|cmd| matches!(
+                cmd,
+                Command::LibraryOption(..) | Command::SaveConnection { .. }
+            ))
+        );
+    }
+    #[gpui::test]
+    fn about_artwork_reveals_activity_on_the_fourth_click(cx: &mut TestAppContext) {
+        let Fixture {
+            editor,
+            cx,
+            mut inbox,
+            ..
+        } = fixture(cx);
+        editor.update(cx, |editor, cx| {
+            editor.snapshot.preferences =
+                super::super::preferences::project(&crate::app::AppState::new());
+            editor.category_index = crate::app::state::SettingsState::CATEGORY_COUNT - 1;
+            editor.settings_revision += 1;
+            cx.notify();
+        });
+        for i in 1..=4 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let logo = cx.debug_bounds("about-ansi-logo").unwrap();
+            cx.simulate_click(logo.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                editor.read_with(cx, |editor, _| editor.activity_open),
+                i == 4
+            );
+            assert_eq!(
+                std::iter::from_fn(|| inbox.try_recv().ok()).any(|cmd| matches!(
+                    cmd,
+                    Command::Action(crate::app::Action::Settings(
+                        crate::app::action::SettingsAction::ReadActivityHistory
+                    ))
+                )),
+                i == 4
+            );
+        }
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let back = cx.debug_bounds("settings-about-back").unwrap().center();
+        cx.simulate_click(back, Default::default());
+        cx.run_until_parked();
+        assert!(!editor.read_with(cx, |editor, _| editor.activity_open));
+    }
     #[gpui::test]
     fn theme_highlight_previews_without_saving_and_enter_applies(cx: &mut TestAppContext) {
         use crate::app::state::TextampSetting;
@@ -1554,13 +1766,47 @@ mod lifecycle_tests {
     }
 
     #[gpui::test]
-    fn settings_handoff_retains_draft_and_ownership_when_the_command_queue_is_full(
+    fn closing_a_transferred_editor_preserves_the_staged_connection(cx: &mut TestAppContext) {
+        let Fixture {
+            editor,
+            cx,
+            mut inbox,
+            registry,
+        } = fixture(cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.choose(None, Kind::Server, window, cx);
+                editor.fields[0].update(cx, |field, cx| {
+                    field.set_value("http://127.0.0.1:1234", window, cx)
+                });
+                editor.phase = Some(Progress::Checking);
+                while inbox.try_recv().is_ok() {}
+                editor.handoff(window, cx).unwrap();
+                editor.finish_close(cx);
+            })
+        });
+        let Command::StageSettings(draft) = inbox.try_recv().unwrap() else {
+            panic!("Expected staged Settings");
+        };
+        assert!(matches!(
+            draft.progress,
+            crate::app::settings_transfer::Progress::Checking
+        ));
+        let Some(crate::app::sources::dialogs::Dialog::Navidrome(form)) = draft.dialog else {
+            panic!("Expected server form");
+        };
+        assert_eq!(form.fields[0].value.as_str(), "http://127.0.0.1:1234");
+        assert!(inbox.try_recv().is_err());
+        assert!(registry.settings_editor.borrow().is_none());
+    }
+
+    #[gpui::test]
+    fn settings_handoff_retains_draft_and_ownership_if_the_engine_has_closed(
         cx: &mut TestAppContext,
     ) {
         let Fixture {
             editor,
             cx,
-            commands,
             mut inbox,
             ..
         } = fixture(cx);
@@ -1573,8 +1819,7 @@ mod lifecycle_tests {
                 editor.phase = Some(Progress::Checking);
             })
         });
-        while inbox.try_recv().is_ok() {}
-        while commands.try_send(Command::SettingsClosed).is_ok() {}
+        inbox.close();
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 assert!(editor.handoff(window, cx).is_err());
@@ -1585,18 +1830,5 @@ mod lifecycle_tests {
                 );
             })
         });
-        while inbox.try_recv().is_ok() {}
-        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.handoff(window, cx).unwrap()));
-        let Command::StageSettings(draft) = inbox.try_recv().unwrap() else {
-            panic!("Expected the retained Settings draft")
-        };
-        assert!(matches!(
-            draft.progress,
-            crate::app::settings_transfer::Progress::Checking
-        ));
-        let Some(crate::app::sources::dialogs::Dialog::Navidrome(form)) = draft.dialog else {
-            panic!("Expected the staged server form")
-        };
-        assert_eq!(form.fields[0].value.as_str(), "http://127.0.0.1:1234");
     }
 }

@@ -10,6 +10,16 @@ use crate::{
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+fn artwork_focused(state: &AppState) -> bool {
+    state.view == app::View::NowPlaying
+        && state.now_playing_focus == app::state::NowPlayingFocus::Artwork
+        && state.tui_artist_focus.is_none()
+        && state.tui_player_link.is_none()
+        && state.tui_rail_focus.is_none()
+        && state.tui_transport_focus.is_none()
+        && state.tui_footer_focus.is_none()
+}
+
 fn sidebar_symbols(state: &AppState) -> Vec<(ratatui::layout::Rect, &'static str)> {
     let h = &state.hit_regions;
     h.queue_menus
@@ -87,7 +97,7 @@ impl TextSession {
         let old_settings_category = state.settings_state.category_index();
         let old_settings_item = state.settings_state.item_index;
         let old_settings_focus = state.settings_state.focus;
-        let old_queue_visible = state.tui_queue_visible;
+        let old_queue = state.docked_queue;
         let result = (|| -> anyhow::Result<()> {
             if self.renderer.is_none() {
                 self.renderer = Some(Renderer::new(metrics)?);
@@ -100,7 +110,7 @@ impl TextSession {
                 if let Some(draft) = state.staged_settings.clone() {
                     draft.restore(state);
                 }
-                state.tui_queue_visible = queue_open;
+                state.docked_queue.set_visible(queue_open);
                 if state.track_pane_open {
                     state.miller_reveal_right = true;
                 }
@@ -151,7 +161,7 @@ impl TextSession {
                 state.settings_state.select_category(old_settings_category);
                 state.settings_state.item_index = old_settings_item;
                 state.settings_state.focus = old_settings_focus;
-                state.tui_queue_visible = old_queue_visible;
+                state.docked_queue = old_queue;
                 if let Some(preparation) = preparing {
                     state.windowed_presentation.fail(preparation);
                     self.suspend();
@@ -201,6 +211,7 @@ impl TextSession {
             frame.dirty_rows.is_empty()
                 && state.hit_regions.graphical_visualizer.is_none()
                 && previous.frame.cursor == frame.cursor
+                && previous.artwork_focused == artwork_focused(state)
                 && previous.editor == editor
                 && previous.sidebar_symbols == sidebar_symbols
                 && previous.graphical_visualizer == state.hit_regions.graphical_visualizer
@@ -246,6 +257,7 @@ impl TextSession {
             frame,
             breadcrumbs: super::browser::terminal_breadcrumbs(state),
             editor,
+            artwork_focused: artwork_focused(state),
             mini_artwork: if matches!(state.popups.modal(), app::state::Modal::Closed)
                 && !state.palette.open
                 && state.hit_regions.popup_outer.is_none()
@@ -300,10 +312,14 @@ impl TextSession {
         };
         match input {
             text_mode::Input::Edit(edit) => app::terminal_text::edit(edit, state),
-            text_mode::Input::Key(key) => terminal_event(Event::Key(key)),
-            text_mode::Input::Mouse(mouse) => terminal_event(Event::Mouse(mouse)),
+            text_mode::Input::Key(key) => {
+                terminal_event(Event::Terminal(crate::tui::Input::Key(key)))
+            }
+            text_mode::Input::Mouse(mouse) => {
+                terminal_event(Event::Terminal(crate::tui::Input::Mouse(mouse)))
+            }
             text_mode::Input::Text(text) | text_mode::Input::Paste(text) => {
-                terminal_event(Event::Paste(text))
+                terminal_event(Event::Terminal(crate::tui::Input::Paste(text)))
             }
             text_mode::Input::Focus(focused) => {
                 if !focused {
@@ -429,6 +445,60 @@ mod tests {
         assert!(app::details::project(&state).is_none());
     }
     #[test]
+    fn embedded_keyboard_reaches_the_library_toggle_and_collapsed_queue() {
+        use app::{
+            action::{NavigationAction, QueueAction},
+            tui_navigation::{RailControl, SidebarButton},
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = AppState::new();
+        state.windowed_presentation = Presentation::windowed();
+        let request = state
+            .windowed_presentation
+            .request(WindowedMode::Text)
+            .unwrap();
+        let mut session = TextSession::default();
+        let mut config = Config::default();
+        session.viewport(
+            request.identity,
+            viewport(1),
+            &mut state,
+            &mut config,
+            false,
+        );
+        state.docked_queue.set_visible(false);
+        let (events, _) = mpsc::channel(8);
+        let mut press = |code, state: &mut AppState| {
+            session.input(
+                request.identity,
+                Some(1),
+                text_mode::Input::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                state,
+                &config,
+                &events,
+            )
+        };
+        press(KeyCode::Up, &mut state);
+        assert_eq!(state.tui_sidebar_header, Some(SidebarButton::Toggle));
+        let actions = press(KeyCode::Enter, &mut state);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Navigation(NavigationAction::ToggleSidebar))),
+            "{actions:?}"
+        );
+        press(KeyCode::Tab, &mut state);
+        assert_eq!(state.tui_rail_focus, Some(RailControl::Next));
+        let actions = press(KeyCode::Enter, &mut state);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Queue(QueueAction::ShowHistory(false)))),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
     fn settings_restore_over_the_same_now_playing_workspace() {
         use app::windowed_presentation::Workspace;
         let mut state = AppState::new();
@@ -518,7 +588,7 @@ mod tests {
         assert_eq!(state.playback.position_ms, 12345);
         assert_eq!(state.playback.status, app::PlayStatus::Paused);
         assert!(!state.tui_sidebar_visible);
-        assert!(state.tui_queue_visible);
+        assert!(state.docked_queue.visible());
         let (events, _) = mpsc::channel(8);
         text.viewport(request.identity, viewport(2), &mut state, &mut config, true);
         text.input(

@@ -27,6 +27,26 @@ fn column(keys: &[&str]) -> BrowseColumn {
     BrowseColumn::new_with_tracks("tracks", BrowseItem::from_tracks(&tracks), tracks)
 }
 
+fn enable_library_radio(state: &mut AppState) {
+    let albums: Vec<_> = (0..20)
+        .map(|i| textamp::library::models::Album {
+            rating_key: format!("album-{i}"),
+            parent_rating_key: Some(format!("artist-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let tracks: Vec<_> = albums
+        .iter()
+        .map(|a| textamp::library::track::Track {
+            rating_key: format!("song-{}", a.rating_key),
+            parent_rating_key: Some(a.rating_key.clone()),
+            ..Default::default()
+        })
+        .collect();
+    state.library.radio_availability =
+        textamp::services::radio::Availability::build(&tracks, &albums).into();
+}
+
 fn run_label(state: &mut AppState, label: &str) -> Vec<Action> {
     let entry = command_palette::materialize_entries(state)
         .into_iter()
@@ -267,23 +287,7 @@ fn tui_radio_renders_only_the_station_catalog_and_stops_at_its_last_row() {
     };
 
     let mut state = common::navidrome_state();
-    let albums: Vec<_> = (0..20)
-        .map(|i| textamp::library::models::Album {
-            rating_key: format!("album-{i}"),
-            parent_rating_key: Some(format!("artist-{i}")),
-            ..Default::default()
-        })
-        .collect();
-    let tracks: Vec<_> = albums
-        .iter()
-        .map(|a| textamp::library::track::Track {
-            rating_key: format!("song-{}", a.rating_key),
-            parent_rating_key: Some(a.rating_key.clone()),
-            ..Default::default()
-        })
-        .collect();
-    state.library.radio_availability =
-        textamp::services::radio::Availability::build(&tracks, &albums).into();
+    enable_library_radio(&mut state);
     state.view = View::Browse;
     state.desktop_library_root = LibraryRoot::Radio;
     let (tx, _rx) = mpsc::channel(8);
@@ -313,6 +317,7 @@ fn utility_rows_are_native_commands_not_station_urls_in_both_playback_views() {
     for view in [View::Queue, View::NowPlaying] {
         let mut state = common::navidrome_state();
         state.active_library = Some("navidrome:fixture:all".into());
+        enable_library_radio(&mut state);
         state.view = view;
         state.station_nav.columns = vec![textamp::app::state::StationColumn::new(
             None,

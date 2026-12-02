@@ -88,59 +88,15 @@ pub(crate) fn sort_letter(title: &str, index: usize) -> Option<char> {
     sort_key(title).chars().nth(index)
 }
 
-/// Letters shown on the browse alphabet strip, in the natural sort
-/// order: `%` (ASCII non-alphanumeric), `0` (digits), `a..z`, then
-/// `'文'` (the bucket for everything starting with a non-ASCII glyph
-/// — CJK, Cyrillic, Greek, etc., which sort after `z`).
-/// Index space is shared between rendering, click hit-testing, and
-/// keyboard nav of the strip itself.
-pub const ALPHABET_STRIP_LETTERS: [char; 29] = [
-    '%', '0', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q',
-    'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '文',
-];
-
-/// Find the row index in the artist root column whose `sort_key`
-/// starts with the given alphabet-strip letter.
-/// - `'%'` matches an ASCII non-alphanumeric first character (punctuation, &, etc.)
-/// - `'0'` matches an ASCII digit
-/// - `'a'..='z'` matches that letter
-/// - `'文'` matches any non-ASCII first character (CJK, Cyrillic, etc.)
-pub fn alphabet_target_index(state: &crate::app::state::AppState, ch: char) -> Option<usize> {
-    use crate::app::state::BrowseCategory;
-    if state.browse_category == BrowseCategory::Folders {
-        return None;
-    }
-    if !ch.is_ascii_alphabetic() && !matches!(ch, '0' | '%' | '文') {
-        return None;
-    }
-    let root = state.browse_nav()?.columns.first()?;
-    root.items.iter().position(|item| {
-        sort_letter(item.title(), 0).is_some_and(|first| match ch {
-            '0' => first.is_ascii_digit(),
-            '%' => first.is_ascii() && !first.is_ascii_alphanumeric(),
-            '文' => !first.is_ascii(),
-            c if c.is_ascii_alphabetic() => first.eq_ignore_ascii_case(&c),
-            _ => false,
-        })
-    })
-}
-
-/// Apply an alphabet-strip jump. Pure scroll action: pins the
-/// artist root column's scroll offset to the matched row but does
-/// NOT change the selection or close any drilled-in child columns
-/// — same semantics as the GUI's alphabet jump. Returns the matched
-/// row index, if any.
-pub fn alphabet_jump(state: &mut crate::app::state::AppState, ch: char) -> Option<usize> {
-    let target = alphabet_target_index(state, ch)?;
-    state.scroll.browse = Some((0, target));
-    Some(target)
-}
-
 /// Get artist key and name for the bio popup (F4).
 /// Priority: highlighted Sonically-Similar row in the track pane
 /// → selected track → selected album → selected artist → now-playing track.
 /// For compilation tracks, uses the track artist (original_title) instead of album artist.
 pub fn get_artist_for_bio(state: &crate::app::state::AppState) -> Option<(String, String)> {
+    biography_subject(state).filter(|(_, name)| crate::services::biography::identifies_artist(name))
+}
+
+fn biography_subject(state: &crate::app::state::AppState) -> Option<(String, String)> {
     use crate::app::state::{BrowseItem, PlaybackMode, View};
     if state.view == View::Browse
         && !state.category_column_focused

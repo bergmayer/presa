@@ -9,8 +9,11 @@
 //! name into the same overlay used for keyboard shortcuts.
 
 use crate::app::state::RepeatMode;
+#[cfg(feature = "terminal-ui")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(feature = "terminal-ui")]
 use tui_input::Input;
+#[cfg(feature = "terminal-ui")]
 use tui_input::backend::crossterm::EventHandler;
 
 use crate::app::action::{
@@ -115,6 +118,12 @@ fn static_entries() -> Vec<StaticEntry> {
             hint: "F3",
             command: PaletteCommandKind::SwitchLibrary,
             aliases: &["change library", "library picker", "server"],
+        },
+        StaticEntry {
+            label: "Reset View",
+            hint: "",
+            command: PaletteCommandKind::ResetView,
+            aliases: &["restore layout", "reset appearance"],
         },
         // Catalogue actions.
         StaticEntry {
@@ -356,6 +365,12 @@ fn static_entries() -> Vec<StaticEntry> {
             aliases: &["newest first", "recently added order"],
         },
         StaticEntry {
+            label: "Sort: Last Played",
+            hint: "",
+            command: PaletteCommandKind::ApplySort(ColumnSortMode::ByLastPlayed),
+            aliases: &["date last played", "most recently played first"],
+        },
+        StaticEntry {
             label: "Sort: By Duration",
             hint: "",
             command: PaletteCommandKind::ApplySort(ColumnSortMode::ByDuration),
@@ -374,6 +389,18 @@ fn static_entries() -> Vec<StaticEntry> {
             aliases: &["flip order", "ascending descending"],
         },
         StaticEntry {
+            label: "Increase Artwork Size",
+            hint: "",
+            command: PaletteCommandKind::AdjustGridArtwork(1),
+            aliases: &["larger covers", "grid zoom"],
+        },
+        StaticEntry {
+            label: "Decrease Artwork Size",
+            hint: "",
+            command: PaletteCommandKind::AdjustGridArtwork(-1),
+            aliases: &["smaller covers", "grid zoom"],
+        },
+        StaticEntry {
             label: "Sort: Toggle Group by Album",
             hint: "",
             command: PaletteCommandKind::ToggleGroupByAlbum,
@@ -384,6 +411,12 @@ fn static_entries() -> Vec<StaticEntry> {
             hint: "",
             command: PaletteCommandKind::ToggleArtwork,
             aliases: &["thumbnails", "covers", "art tiles"],
+        },
+        StaticEntry {
+            label: "Show All Artists",
+            hint: "",
+            command: PaletteCommandKind::ToggleAllArtists,
+            aliases: &[],
         },
         StaticEntry {
             label: "Show Compilation-Only Artists",
@@ -695,7 +728,7 @@ pub fn materialize_entries(state: &AppState) -> Vec<PaletteEntry> {
         // reordering happens in
         // `crate::app::track_context::track_context_entries`.
         let history = state.view == View::Queue
-            && state.showing_queue_history
+            && state.docked_queue.history()
             && !state.palette.player_context;
         let entries = if history {
             crate::app::track_context::track_context_with_policy(
@@ -763,6 +796,17 @@ pub fn materialize_entries(state: &AppState) -> Vec<PaletteEntry> {
             hint: String::new(),
             command: PaletteCommandKind::PlayFocusedAlbum,
             aliases: vec!["play this".into(), "start album".into()],
+        });
+    }
+    if state.view == View::Browse
+        && !state.category_column_focused
+        && state.album_for_playback().is_some()
+    {
+        out.push(PaletteEntry {
+            label: "Play Album Shuffled".into(),
+            hint: String::new(),
+            command: PaletteCommandKind::PlayFocusedAlbumShuffled,
+            aliases: vec![],
         });
     }
 
@@ -995,6 +1039,7 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
             vec![NavigationAction::SetView(View::NowPlaying).into()]
         }
         PaletteCommandKind::OpenHelp => vec![NavigationAction::SetView(View::Help).into()],
+        PaletteCommandKind::ResetView => vec![SettingsAction::ResetViewPreferences.into()],
         PaletteCommandKind::OpenSettings => vec![SettingsAction::OpenSettings.into()],
         PaletteCommandKind::OpenSearch => vec![SearchAction::OpenSearchPopup.into()],
         PaletteCommandKind::SaveDescriptionPlaylist => {
@@ -1142,7 +1187,21 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
                 ]
             }),
         PaletteCommandKind::OpenSort => vec![SearchAction::OpenSortPopup.into()],
-        PaletteCommandKind::SetAlbumLayout(grid) => vec![SettingsAction::SetAlbumGrid(grid).into()],
+        PaletteCommandKind::SetAlbumLayout(grid) => {
+            state.browse_nav().map_or_else(Vec::new, |nav| {
+                vec![super::view_options::set_layout(
+                    state,
+                    nav.focused_column,
+                    grid,
+                )]
+            })
+        }
+        PaletteCommandKind::ToggleAllArtists => state
+            .browse_nav()
+            .map(|nav| nav.focused_column)
+            .map_or_else(Vec::new, |index| {
+                super::view_options::toggle_all_artists(state, index)
+            }),
         PaletteCommandKind::ToggleCompilationArtists => {
             vec![
                 SettingsAction::SetShowCompilationOnlyArtists(!state.show_compilation_only_artists)
@@ -1153,11 +1212,22 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
             // Toggle on the focused Miller column. If we're on the
             // category column or there's no nav, no-op.
             let col_idx = state.browse_nav().map(|n| n.focused_column).unwrap_or(0);
-            crate::app::handlers::key_input::sort_popup::toggle_artwork(state, col_idx)
+            crate::app::view_options::toggle_artwork(state, col_idx)
         }
+        PaletteCommandKind::AdjustGridArtwork(delta) => state
+            .browse_nav()
+            .and_then(|nav| {
+                let index = nav.focused_column;
+                let size = super::view_options::artwork_size(state, index)
+                    .saturating_add_signed(delta)
+                    .min(super::view_options::MAX_GRID_ARTWORK_SIZE);
+                super::view_options::artwork_size_action(state, index, size)
+            })
+            .into_iter()
+            .collect(),
         PaletteCommandKind::ToggleGroupByAlbum => {
             let col_idx = state.browse_nav().map(|n| n.focused_column).unwrap_or(0);
-            crate::app::handlers::key_input::sort_popup::toggle_group_by_album(state, col_idx)
+            crate::app::view_options::toggle_group_by_album(state, col_idx)
         }
         PaletteCommandKind::PlayFocusedTrack => {
             // Highlighted Sonically-Similar row → play it as a
@@ -1200,6 +1270,11 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
                 .into(),
             ]
         }
+        PaletteCommandKind::PlayFocusedAlbumShuffled => state
+            .album_for_playback()
+            .map(|(rating_key, _)| QueueAction::PlayAlbumShuffled { rating_key }.into())
+            .into_iter()
+            .collect(),
         PaletteCommandKind::PlayFocusedAlbum => match state.focused_album() {
             Some((rating_key, title)) => {
                 vec![QueueAction::PlayAlbumNow { rating_key, title }.into()]
@@ -1229,7 +1304,7 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
         }
         PaletteCommandKind::ReverseSort => vec![SearchAction::ReverseFocusedSortDirection.into()],
         PaletteCommandKind::CloseColumn => {
-            crate::app::handlers::key_input::close_focused_browse_column(state);
+            crate::app::browse_drill::close_focused_browse_column(state);
             crate::app::tui_navigation::focus_root_after_close(state);
             vec![]
         }
@@ -1344,6 +1419,7 @@ fn play_focused_track(state: &AppState, single: bool) -> Vec<Action> {
 
 /// What the input handler decided to do with this key.
 pub enum PaletteOutcome {
+    Adjust(Vec<Action>),
     Continue,
     Execute(PaletteCommandKind),
     Cancel,
@@ -1376,6 +1452,17 @@ pub fn open_with_query(state: &mut AppState, q: &str) -> Vec<Action> {
 pub fn refresh_matches(state: &mut AppState) {
     let mut entries = super::sources::navidrome::playlist_edit::choices(state)
         .unwrap_or_else(|| materialize_entries(state));
+    if !state.desktop_frontend {
+        entries.retain_mut(|entry| match entry.command {
+            PaletteCommandKind::AdjustGridArtwork(-1) => false,
+            PaletteCommandKind::AdjustGridArtwork(1) => {
+                entry.command = PaletteCommandKind::AdjustGridArtwork(0);
+                entry.label = "Artwork Size".into();
+                true
+            }
+            _ => true,
+        });
+    }
     for entry in &mut entries {
         super::command_catalog::prepare(entry);
     }
@@ -1385,18 +1472,25 @@ pub fn refresh_matches(state: &mut AppState) {
         .iter()
         .map(String::as_str)
         .eq(["View", "View Options"])
-        && let Some(nav) = state.browse_nav()
-        && let Some(popup) = super::view_options::for_column(state, nav.focused_column)
     {
-        let choices = super::view_options::choices(state, &popup);
-        for entry in &mut entries {
-            if let Some(option) = super::view_options::command_option(&entry.command)
-                && choices
-                    .iter()
-                    .any(|choice| choice.id == option && choice.checked)
-                && super::command_catalog::disabled_reason(state, &entry.command).is_none()
-            {
-                entry.hint = "✓".into();
+        use super::view_options;
+        entries.sort_by_key(|entry| {
+            view_options::command_option(&entry.command).map_or(usize::MAX, view_options::order)
+        });
+        if let Some(nav) = state.browse_nav()
+            && let Some(popup) = view_options::for_column(state, nav.focused_column)
+        {
+            let choices = view_options::choices(state, &popup);
+            for entry in &mut entries {
+                if let Some(option) = view_options::command_option(&entry.command)
+                    && let Some(choice) = choices.iter().find(|choice| choice.id == option)
+                    && super::command_catalog::disabled_reason(state, &entry.command).is_none()
+                {
+                    entry.label = choice.label.into();
+                    if choice.checked {
+                        entry.hint = "✓".into();
+                    }
+                }
             }
         }
     }
@@ -1492,10 +1586,28 @@ pub fn refresh_matches(state: &mut AppState) {
 }
 
 /// Process a single key event while the palette is open.
+#[cfg(feature = "terminal-ui")]
 pub fn handle_key(state: &mut AppState, key: KeyEvent) -> PaletteOutcome {
     use KeyCode as K;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+    if matches!(key.code, K::Left | K::Right)
+        && state.palette.query.is_empty()
+        && state
+            .palette
+            .matches
+            .get(state.palette.selected)
+            .and_then(|&index| state.palette.entries.get(index))
+            .is_some_and(|entry| {
+                matches!(entry.command, PaletteCommandKind::AdjustGridArtwork(0))
+                    && super::command_catalog::disabled_reason(state, &entry.command).is_none()
+            })
+    {
+        return PaletteOutcome::Adjust(run(
+            PaletteCommandKind::AdjustGridArtwork(if key.code == K::Left { -1 } else { 1 }),
+            state,
+        ));
+    }
     match key.code {
         K::Esc => return PaletteOutcome::Cancel,
         K::Left if state.palette.query.is_empty() && !state.palette.path.is_empty() => {
@@ -1561,6 +1673,51 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> PaletteOutcome {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+    #[cfg(feature = "terminal-ui")]
+    #[test]
+    fn album_grid_size_slider_stays_open_and_resizes_the_terminal_grid() {
+        use crate::app::state::{BrowseColumn, BrowseItem};
+        let mut state = AppState::new();
+        state.view = View::Browse;
+        state.category_column_focused = false;
+        state.artist_nav.columns = vec![BrowseColumn::new(
+            "Albums",
+            vec![BrowseItem::Album {
+                key: "album".into(),
+                title: "Album".into(),
+                artist: "Artist".into(),
+                year: None,
+                thumb: None,
+                is_placeholder: false,
+            }],
+        )];
+        state.artist_nav.columns[0].artwork_visible = true;
+        super::super::view_options::open_for_input(&mut state);
+        state.palette.selected = state
+            .palette
+            .matches
+            .iter()
+            .position(|&index| {
+                matches!(
+                    state.palette.entries[index].command,
+                    PaletteCommandKind::AdjustGridArtwork(0)
+                )
+            })
+            .unwrap();
+        let columns = |size| super::super::view_options::terminal_album_grid_columns(120, size);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for (code, expected) in [(KeyCode::Right, 1), (KeyCode::Left, 0)] {
+            let PaletteOutcome::Adjust(actions) = handle_key(&mut state, key(code)) else {
+                panic!("slider must keep palette open")
+            };
+            assert!(
+                matches!(actions.as_slice(), [Action::Settings(SettingsAction::SetColumnArtworkSize { size, .. })] if *size == expected)
+            );
+            state.column_artwork_sizes.insert("albums".into(), expected);
+        }
+        assert!(columns(1) < columns(0));
+    }
+
     #[test]
     fn palette_search_matches_catalog_typos_and_hidden_synonyms() {
         let mut state = AppState::new();

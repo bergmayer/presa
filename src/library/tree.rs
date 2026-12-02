@@ -18,6 +18,28 @@ pub struct Tree {
     pub mixed: HashSet<String>,
 }
 impl Tree {
+    /// A missing child in an enumerated parent proves that its whole branch disappeared.
+    pub fn may_contain_track(&self, track: &super::track::Track) -> bool {
+        let super::track::TrackOrigin::Folder { path, .. } = &track.origin else {
+            return false;
+        };
+        let mut child = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if self.directories.contains_key(child) && !self.mixed.contains(child) {
+            return false;
+        }
+        while !child.is_empty() {
+            let parent = child.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if self
+                .directories
+                .get(parent)
+                .is_some_and(|rows| !rows.iter().any(|row| row.path == child))
+            {
+                return false;
+            }
+            child = parent;
+        }
+        true
+    }
     pub fn listing(&self, path: &str) -> Option<Vec<FolderEntry>> {
         self.directories
             .get(path)
@@ -29,7 +51,26 @@ impl Tree {
 /// Bound depth, directory count, concurrency and total time. A failed scan is
 /// never saved by the caller, leaving the last complete tree usable.
 pub async fn scan(source: &FolderSource) -> Result<Tree> {
+    scan_observed(source, &FolderRadio::default())
+        .await
+        .map(|(tree, _)| tree)
+}
+
+pub(crate) async fn scan_observed(
+    source: &FolderSource,
+    observed: &FolderRadio,
+) -> Result<(Tree, HashSet<String>)> {
+    let mut observed_dirs = BTreeMap::<&str, HashSet<&str>>::new();
+    for track in observed.albums.values() {
+        if let super::track::TrackOrigin::Folder { path, .. } = &track.origin {
+            observed_dirs
+                .entry(path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                .or_default()
+                .insert(path);
+        }
+    }
     tokio::time::timeout(std::time::Duration::from_secs(600), async {
+        let mut removed = HashSet::new();
         let mut tree = Tree::default();
         let mut radio = FolderRadio::default();
         let mut pending = VecDeque::from([(String::new(), 0usize)]);
@@ -44,11 +85,10 @@ pub async fn scan(source: &FolderSource) -> Result<Tree> {
                     let entries = source.list(&path).await.context("Read folder tree")?;
                     let mut tagged = None;
                     if matches!(source.location, super::FolderLocation::Local { .. }) {
-                        use rand::prelude::IteratorRandom;
                         let entry = entries
                             .iter()
                             .filter(|e| !e.directory)
-                            .choose(&mut rand::rng());
+                            .min_by(|a, b| a.path.cmp(&b.path));
                         if let Some(entry) = entry
                             && let Ok(file) = source.file(&entry.path).await
                         {
@@ -71,6 +111,14 @@ pub async fn scan(source: &FolderSource) -> Result<Tree> {
                 break;
             };
             let (path, depth, entries, tagged) = listing?;
+            if let Some(mut expected) = observed_dirs.remove(path.as_str()) {
+                for entry in &entries {
+                    if !entry.directory {
+                        expected.remove(entry.path.as_str());
+                    }
+                }
+                removed.extend(expected.into_iter().map(str::to_owned));
+            }
             if let Some(track) = tagged {
                 radio.observe(track);
             }
@@ -100,8 +148,16 @@ pub async fn scan(source: &FolderSource) -> Result<Tree> {
             }
             tree.directories.insert(path, directories);
         }
-        tree.radio = Some(radio);
-        Ok(tree)
+        tree.radio =
+            matches!(source.location, super::FolderLocation::Local { .. }).then_some(radio);
+        for track in observed.albums.values() {
+            if !tree.may_contain_track(track)
+                && let super::track::TrackOrigin::Folder { path, .. } = &track.origin
+            {
+                removed.insert(path.clone());
+            }
+        }
+        Ok((tree, removed))
     })
     .await
     .context("Folder scan timed out; previous cache retained")?
@@ -110,6 +166,39 @@ pub async fn scan(source: &FolderSource) -> Result<Tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn refresh_forgets_confirmed_deletions_and_preserves_uninspected_albums() {
+        let root = tempfile::tempdir().unwrap();
+        let source = FolderSource {
+            id: "radio".into(),
+            name: "Radio".into(),
+            location: super::super::FolderLocation::Local {
+                path: root.path().into(),
+            },
+        };
+        let mut observed = FolderRadio::default();
+        for index in 0..20 {
+            let path = format!("box/discs/album-{index}/track.mp3");
+            let file = root.path().join(&path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
+            let mut track = super::super::track::Track::from_folder("radio", &path);
+            track.grandparent_title = Some(format!("artist-{index}"));
+            observed.observe(track);
+        }
+        assert!(observed.available());
+        let (_, removed) = scan_observed(&source, &observed).await.unwrap();
+        assert!(removed.is_empty());
+        std::fs::remove_dir_all(root.path().join("box/discs/album-1")).unwrap();
+        let (_, removed) = scan_observed(&source, &observed).await.unwrap();
+        assert_eq!(
+            removed,
+            HashSet::from(["box/discs/album-1/track.mp3".into()])
+        );
+        observed.remove_paths(&removed);
+        assert!(!observed.available());
+    }
+
     #[tokio::test]
     async fn tree_keeps_directories_not_tracks_and_does_not_hide_loose_tracks() {
         let root = tempfile::tempdir().unwrap();

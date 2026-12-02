@@ -3,7 +3,9 @@
 //! copy of those navigation destinations.
 use super::*;
 use crate::app::action::SystemAction;
-use crate::app::state::{ConfirmAction, ConfirmDialog, PaletteCommandKind, PaletteEntry};
+use crate::app::state::{
+    ConfirmAction, ConfirmDialog, PaletteCommandKind, PaletteEntry, PlayAllRow,
+};
 use crate::navidrome::{Song, array};
 
 #[derive(Debug, Clone)]
@@ -11,6 +13,14 @@ pub enum Command {
     Analysis,
     Collection(CollectionKind),
     Star(bool),
+    StarPlaying {
+        media_id: u64,
+        starred: bool,
+    },
+    StarAlbum {
+        key: String,
+        starred: bool,
+    },
     Rating(u8),
     Lyrics,
     SaveQueue,
@@ -94,6 +104,133 @@ pub enum Collection {
     Tracks(Vec<Track>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FavoriteItem {
+    Track(String),
+    Album(String),
+}
+
+impl FavoriteItem {
+    pub(super) fn slot(&self) -> &'static str {
+        match self {
+            Self::Album(_) => "album-favorite-status",
+            Self::Track(_) => "track-favorite-status",
+        }
+    }
+
+    #[cfg(any(feature = "mobile", feature = "desktop"))]
+    async fn read_starred(&self, session: &Session, id: &str) -> anyhow::Result<bool> {
+        match self {
+            Self::Track(_) => {
+                let song = session.client.song(id).await?;
+                anyhow::ensure!(song.id == id, "Server returned a different track");
+                Ok(song.starred.is_some())
+            }
+            Self::Album(_) => {
+                let album = session.client.album(id).await?;
+                anyhow::ensure!(album.id == id, "Server returned a different album");
+                Ok(album.starred.is_some())
+            }
+        }
+    }
+
+    fn parameter_and_key(&self) -> (&'static str, &str) {
+        match self {
+            Self::Track(key) => ("id", key),
+            Self::Album(key) => ("albumId", key),
+        }
+    }
+}
+
+fn current_favorite_item(state: &AppState) -> Option<FavoriteItem> {
+    match state.view {
+        View::NowPlaying => state
+            .current_track()
+            .map(|track| FavoriteItem::Track(track.rating_key.clone())),
+        View::Browse => state.browse_nav()?.columns.iter().rev().find_map(|column| {
+            if let Some(PlayAllRow::Album { rating_key, .. }) = &column.play_all_row {
+                Some(FavoriteItem::Album(rating_key.clone()))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn favorite_status(state: &AppState, item: &FavoriteItem) -> Option<bool> {
+    let (observed, starred) = state.sources.favorite_status.get(item.slot())?;
+    (observed == item).then_some(*starred).flatten()
+}
+
+#[cfg(feature = "mobile")]
+pub(crate) fn reconcile_favorite(state: &mut AppState, tx: &tokio::sync::mpsc::Sender<Event>) {
+    reconcile_visible_favorites(state, tx, false);
+}
+
+#[cfg(any(feature = "mobile", feature = "desktop"))]
+pub(crate) fn reconcile_visible_favorites(
+    state: &mut AppState,
+    tx: &tokio::sync::mpsc::Sender<Event>,
+    transport_visible: bool,
+) {
+    let visible = current_favorite_item(state);
+    let track = (transport_visible || state.view == View::NowPlaying)
+        .then(|| state.current_track())
+        .flatten()
+        .map(|t| FavoriteItem::Track(t.rating_key.clone()));
+    for (slot, target) in [
+        ("track-favorite-status", track),
+        (
+            "album-favorite-status",
+            visible.filter(|item| matches!(item, FavoriteItem::Album(_))),
+        ),
+    ] {
+        let target = target
+            .filter(|_| !state.downloads.is_offline())
+            .zip(state.sources.active.navidrome())
+            .and_then(|(item, session)| {
+                let id = session.id(item.parameter_and_key().1).ok()?;
+                Some((item, id, session.clone()))
+            });
+        let Some((item, id, session)) = target else {
+            state.sources.favorite_status.remove(slot);
+            state.sources.nav_tasks.remove(slot);
+            continue;
+        };
+        if state
+            .sources
+            .favorite_status
+            .get(slot)
+            .is_some_and(|(observed, _)| *observed == item)
+            || state.sources.nav_tasks.contains_key("metadata-write")
+        {
+            continue;
+        }
+        state
+            .sources
+            .favorite_status
+            .insert(slot, (item.clone(), None));
+        effects::spawn(state, tx, slot, async move {
+            // The task lease cancels both the network read and its backoff when
+            // the user changes targets, switches libraries, or goes offline.
+            let mut delay = std::time::Duration::from_secs(2);
+            loop {
+                match item.read_starred(&session, &id).await {
+                    Ok(starred) => {
+                        return Ok(vec![NavAction::FavoriteObserved { item, starred }.into()]);
+                    }
+                    Err(error) if crate::navidrome::temporary_read_failure(&error) => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(120));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+    }
+}
+
 fn favorite_target(state: &AppState) -> Option<(&'static str, String)> {
     if let Some(track) = state.palette_target_track() {
         return Some(("id", track.rating_key));
@@ -112,6 +249,10 @@ pub async fn load_collection(
     kind: CollectionKind,
 ) -> anyhow::Result<Collection> {
     use CollectionKind::*;
+    let observation = session
+        .cache_store()
+        .ok()
+        .map(|store| observations::Request::new(&store));
     let ticket = collection_ticket(session, kind);
     let mut params = session.client.scope();
     let collection = match kind {
@@ -168,6 +309,12 @@ pub async fn load_collection(
             )
         }
     };
+    if let Collection::Albums(albums) = &collection
+        && !albums.is_empty()
+        && let Some(request) = observation
+    {
+        request.albums(albums.clone()).await;
+    }
     if let Some(ticket) = ticket {
         let saved = collection.clone();
         if let Err(error) = crate::app::tasks::spawn_blocking(move || ticket.write(&saved)).await? {
@@ -353,6 +500,7 @@ pub fn dispatch(command: Command, state: &mut AppState, tx: &mpsc::Sender<Event>
         }
         Command::Append { playlist, addition } => {
             if state.downloads.is_offline()
+                || !addition.belongs_to(&session)
                 || !state
                     .library
                     .playlists
@@ -466,26 +614,26 @@ pub fn dispatch(command: Command, state: &mut AppState, tx: &mpsc::Sender<Event>
             let Some((parameter, key)) = favorite_target(state) else {
                 return;
             };
-            effects::spawn(state, tx, "metadata-write", async move {
-                session
-                    .client
-                    .call(
-                        if starred { "star" } else { "unstar" },
-                        &[(parameter, session.id(&key)?)],
-                    )
-                    .await?;
-                Ok(vec![
-                    SystemAction::SetStatus(
-                        if starred {
-                            "Favorite saved"
-                        } else {
-                            "Favorite removed"
-                        }
-                        .into(),
-                    )
-                    .into(),
-                ])
-            });
+            write_favorite(state, tx, session, parameter, key, starred);
+        }
+        Command::StarPlaying { media_id, starred } => {
+            if media_id == state.playback.preparation_id
+                && let Some(item) = state
+                    .current_track()
+                    .map(|t| FavoriteItem::Track(t.rating_key.clone()))
+                && favorite_status(state, &item) == Some(!starred)
+            {
+                let (parameter, key) = item.parameter_and_key();
+                write_favorite(state, tx, session, parameter, key.into(), starred);
+            }
+        }
+        Command::StarAlbum { key, starred } => {
+            let item = FavoriteItem::Album(key.clone());
+            if current_favorite_item(state) == Some(item.clone())
+                && favorite_status(state, &item) == Some(!starred)
+            {
+                write_favorite(state, tx, session, "albumId", key, starred);
+            }
         }
         Command::Rating(rating) => {
             let Some(track) = state.palette_target_track() else {
@@ -558,14 +706,19 @@ pub fn dispatch(command: Command, state: &mut AppState, tx: &mpsc::Sender<Event>
                             .await;
                     }
                     let items = load_collection(&session, kind).await?;
-                    Ok(vec![
+                    let mut actions = vec![];
+                    if matches!(&items, Collection::Albums(_)) {
+                        actions.push(NavAction::ReconcileObservations.into());
+                    }
+                    actions.push(
                         NavAction::List {
                             request_id,
                             kind,
                             items,
                         }
                         .into(),
-                    ])
+                    );
+                    Ok(actions)
                 },
             );
         }
@@ -653,4 +806,56 @@ pub fn dispatch(command: Command, state: &mut AppState, tx: &mpsc::Sender<Event>
             });
         }
     }
+}
+
+fn write_favorite(
+    state: &mut AppState,
+    tx: &tokio::sync::mpsc::Sender<Event>,
+    session: Session,
+    parameter: &'static str,
+    key: String,
+    starred: bool,
+) {
+    if state.downloads.is_offline() || state.sources.nav_tasks.contains_key("metadata-write") {
+        return;
+    }
+    let item = match parameter {
+        "id" => Some(FavoriteItem::Track(key.clone())),
+        "albumId" => Some(FavoriteItem::Album(key.clone())),
+        _ => None,
+    };
+    if let Some(item) = &item
+        && state
+            .sources
+            .favorite_status
+            .get(item.slot())
+            .is_some_and(|(observed, status)| observed == item && status.is_none())
+    {
+        state.sources.nav_tasks.remove(item.slot());
+        state.sources.favorite_status.remove(item.slot());
+    }
+    effects::spawn(state, tx, "metadata-write", async move {
+        session
+            .client
+            .call(
+                if starred { "star" } else { "unstar" },
+                &[(parameter, session.id(&key)?)],
+            )
+            .await?;
+        let mut actions = vec![
+            SystemAction::SetStatus(
+                if starred {
+                    "Favorite saved"
+                } else {
+                    "Favorite removed"
+                }
+                .into(),
+            )
+            .into(),
+        ];
+        if let Some(item) = item {
+            actions.push(NavAction::FavoriteObserved { item, starred }.into());
+        }
+        Ok(actions)
+    });
 }

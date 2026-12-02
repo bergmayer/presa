@@ -5,7 +5,9 @@ Open **Audio Player** in the main sidebar of the Mac GUI or TUI. In the GUI,
 
 Y2Linux exposes Internal Storage and SD Card separately over MTP. Select **SD Card** to reuse libraries previously synced to the card. The Mac uses ImageCaptureCore to read and write objects over USB. Textamp uses the profile and library manifests on the player. After an MTP sync finishes, the player can be disconnected.
 
-Enable playback logging on supported firmware. During sync, Textamp reads completed listens from the AudioScrobbler 1.1 log and matches them to managed tracks. Navidrome receives the original playback time. WebDAV listens are recorded locally. The on-player receipt prevents resubmission. If a connection drops during a scrobble request, an unconfirmed receipt is retained because the server may already have counted it. Older indexes without track tags may require a recognizable filename to identify a listen.
+Regular MTP sync uses each library's on-player index to recognize unchanged tracks. It opens individual audio folders for changes, interrupted transfers, and older tracks whose tags are needed to identify a listen. If you manually remove or alter an indexed file outside Textamp, sync may still count it as present until the source track changes.
+
+Enable playback logging on supported firmware. Textamp imports completed listens from the AudioScrobbler 1.1 log even when there are no track changes. Navidrome receives the original playback time. WebDAV listens are recorded locally. The on-player receipt prevents resubmission. If a connection drops during a scrobble request, an unconfirmed receipt is retained because the server may already have counted it. Older indexes without track tags may require a recognizable filename to identify a listen.
 
 Choose the storage volume when multiple MTP storage areas are available, then check or
 uncheck entries in **Playlists**. The Mac checklist includes a filter for long

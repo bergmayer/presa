@@ -298,9 +298,9 @@ impl SidebarItem for SidebarMenuItem {
                     .size_full()
                     .id("item")
                     .when(!is_disabled, |item| {
-                        item.focusable().tab_stop(true).focus(|style| {
-                            style.border_1().border_color(cx.theme().selection)
-                        })
+                        item.focusable()
+                            .tab_stop(true)
+                            .focus(|style| style.border_1().border_color(cx.theme().selection))
                     })
                     .role(Role::TreeItem)
                     .aria_label(accessibility_label.unwrap_or_else(|| label_text.clone()))
@@ -314,7 +314,7 @@ impl SidebarItem for SidebarMenuItem {
                     .refine_style(&self.style)
                     .when(is_hoverable, |this| {
                         this.hover(|this| {
-                            this.bg(cx.theme().sidebar_accent.opacity(0.8))
+                            this.bg(cx.theme().sidebar_accent)
                                 .text_color(cx.theme().sidebar_accent_foreground)
                         })
                     })

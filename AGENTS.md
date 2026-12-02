@@ -95,6 +95,14 @@ enabling desktop features as well as through the affected frontend. Pure windowi
 layout and platform controls may remain frontend-specific. Verify interaction
 behavior in both frontends and document any concrete capability limitation.
 
+### iOS and Android parity
+
+Every change to the iOS app must be mirrored in the Android app in the same
+change. This includes iPhone and iPad UI, interactions, accessibility, settings
+and features. Use native controls where appropriate and verify the equivalent
+behavior on both platforms. Haptics are the sole exception. Android may omit
+or simplify iOS haptic feedback.
+
 ## Desktop component policy
 
 This policy applies only to the GPUI GUI. It does not require GPUI or GPUI Kit
@@ -206,8 +214,8 @@ F3 switches libraries; F2 → Libraries manages sources/accounts. Startup opens 
 saved selection, then another saved source if needed; no source opens normal
 browsing with an add-library prompt. Startup must not start playback.
 
-Settings uses a flat category list (Libraries, Appearance, Audio,
-Sidebar, Search, About) and one content pane. Up/Down selects categories;
+Settings uses a flat category list (Libraries, Appearance, Behavior,
+Sidebar, Caches, About) and one content pane. Up/Down selects categories;
 Enter/Right enters controls; Tab/Shift+Tab switches panes; Left/Esc returns to
 categories, Esc there closes. F10 focuses categories. Narrow terminals show
 one pane at a time. The command palette works in settings.

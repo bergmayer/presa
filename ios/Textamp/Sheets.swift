@@ -43,10 +43,17 @@ struct SheetDismissToolbarItem: ToolbarContent {
 private struct LibrarySheetDetents: ViewModifier {
   let sheet: String?
   let dismiss: () -> Void
+  @State private var searchHeight: PresentationDetent = .fraction(0.5)
   @State private var lyricsHeight: PresentationDetent = .large
 
   @ViewBuilder func body(content: Content) -> some View {
-    if sheet == "lyrics" {
+    if sheet == "search" {
+      content.presentationDetents([.fraction(0.5), .large], selection: $searchHeight)
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.resizes)
+        .presentationCompactAdaptation(.sheet)
+        .onDisappear { searchHeight = .fraction(0.5) }
+    } else if ["lyrics", "track_info", "related"].contains(sheet ?? "") {
       content.modifier(PlaybackSheetDetents(height: $lyricsHeight, dismiss: dismiss))
         .onDisappear { lyricsHeight = .large }
     } else {
@@ -63,7 +70,7 @@ struct PresentedUtilitySheet: View {
     if model.sheet == "input", let form = model.snapshot?.input, form.fileMode != nil,
       let generation = form.generation {
       PlaylistFileSheet(form: form, generation: generation)
-        .id("\(generation)-\(form.fileMode ?? "")-\(form.text)")
+        .id(form.instance)
         .presentationDetents([.large])
         .interactiveDismissDisabled()
     } else {
@@ -83,7 +90,7 @@ private struct PlaylistFileSheet: View {
     Group {
       if form.fileMode == "import" || exportURL != nil {
         PlaylistDocumentPicker(exportURL: exportURL) { url in
-          var fields: [String: Any] = ["generation": generation]
+          var fields: [String: Any] = ["generation": generation, "instance": form.instance]
           if let url { fields["path"] = url.path }
           model.send("playlist_file_picked", fields)
         }
@@ -160,14 +167,21 @@ struct SearchSheet: View {
       Group {
         switch model.sheet {
         case "journey": JourneyFormView()
-        case "input", "save_playlist": InputSheet(focus: $focus)
+        case "input", "save_playlist":
+          if let form = model.snapshot?.input {
+            InputSheet(form: form, focus: $focus).id(form.instance)
+          }
         case "confirm":
           Form {
             Text(model.snapshot?.confirmation?.text ?? "").listRowBackground(model.theme.card)
-            Button("Confirm", role: .destructive) { model.send("confirm", ["accept": true]) }
-              .listRowBackground(model.theme.card)
-            Button("Cancel", role: .cancel) { model.send("confirm", ["accept": false]) }
-              .listRowBackground(model.theme.card)
+            if let instance = model.snapshot?.confirmation?.instance {
+              Button("Confirm", role: .destructive) {
+                model.send("confirm", ["instance": instance, "accept": true])
+              }.listRowBackground(model.theme.card)
+              Button("Cancel", role: .cancel) {
+                model.send("confirm", ["instance": instance, "accept": false])
+              }.listRowBackground(model.theme.card)
+            }
           }
         case "library_picker":
           List(model.snapshot?.libraries ?? []) { library in
@@ -191,6 +205,20 @@ struct SearchSheet: View {
               Button(command.label) { model.invoke(command.token) }.listRowBackground(
                 model.theme.card)
             }
+          }
+        case "track_info", "related":
+          ScrollView {
+            if let detail = model.snapshot?.playingDetail {
+              VStack(alignment: .leading, spacing: 12) {
+                if model.sheet == "track_info" {
+                  MetadataRows(rows: detail.rows, links: detail.links)
+                } else if detail.hasRecommendations {
+                  RelatedMusicSection(detail: detail, showsHeading: false)
+                } else {
+                  Text("No similar tracks").foregroundStyle(model.theme.muted)
+                }
+              }.frame(maxWidth: .infinity, alignment: .leading).padding()
+            } else { ProgressView() }
           }
         case "lyrics": LyricsScreen()
         default:
@@ -223,14 +251,14 @@ struct SearchSheet: View {
                 Text("Recently Chosen").font(.subheadline).foregroundStyle(model.theme.muted)
                   .listRowBackground(model.theme.card)
               }
-              ForEach(results) { item in
+              ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                 Button {
                   model.invoke(item.token)
                 } label: {
                   ChoiceLabel(item: item)
                 }.listRowBackground(
                   model.sheet == "palette" && selectedCommand?.id == item.id
-                    ? model.theme.tint.opacity(0.15) : model.theme.card
+                    ? model.theme.tint.opacity(0.15) : (model.sheet == "search" ? model.theme.libraryRowBackground(index) : model.theme.card)
                 ).disabled(item.disabled != nil).id(item.id).accessibilityIdentifier(
                   item.controlId ?? item.id)
               }
@@ -267,7 +295,6 @@ struct SearchSheet: View {
     }
     .modifier(LibrarySheetDetents(sheet: model.sheet, dismiss: model.closeSheet))
     .defaultFocus($focus, initialFocus)
-    .onAppear { if model.sheet == "search" { focus = .query } }
     .onChange(of: model.sheet) { _, value in
       if value == "search" || value == "palette" {
         query = ""
@@ -300,7 +327,7 @@ struct SearchSheet: View {
   }
   private var initialFocus: Field? {
     switch model.sheet {
-    case "search", "palette": .query
+    case "palette": .query
     case "input", "save_playlist": .input
     default: nil
     }
@@ -320,6 +347,8 @@ struct SearchSheet: View {
       return query.isEmpty
         ? model.snapshot?.palettePath.last ?? "Command Palette" : "Command Palette"
     case "save_playlist": return "Save Playlist"
+    case "track_info": return "Track Info"
+    case "related": return "Similar Tracks"
     case "lyrics": return "Lyrics"
     case "downloads": return "Downloads"
     case "library_picker": return "Switch Library"
@@ -340,25 +369,28 @@ struct SearchSheet: View {
 struct InputSheet: View {
   @Environment(AppModel.self) var model
   @State private var text = ""
+  let form: InputForm
   @FocusState.Binding var focus: SearchSheet.Field?
   private var playlist: Bool { model.sheet == "save_playlist" }
   var body: some View {
     Form {
-      TextField(playlist ? "Playlist Name" : model.snapshot?.input?.title ?? "", text: $text)
+      TextField(playlist ? "Playlist Name" : form.title, text: $text)
         .focused($focus, equals: .input).submitLabel(.done).onSubmit(submit)
-        .onChange(of: text) { _, value in model.send("edit_input", ["text": value]) }
+        .onChange(of: text) { _, value in
+          model.send("edit_input", ["instance": form.instance, "text": value])
+        }
         .listRowBackground(model.theme.card)
-      Button(playlist ? "Save Playlist" : model.snapshot?.input?.submit ?? "Save", action: submit)
+      Button(playlist ? "Save Playlist" : form.submit ?? "Save", action: submit)
         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .listRowBackground(model.theme.card)
         .accessibilityIdentifier("input-submit")
     }.onAppear {
-      text = model.snapshot?.input?.text ?? ""
+      text = form.text
     }
   }
   private func submit() {
     focus = nil
-    model.send("submit_input", ["text": text])
+    model.send("submit_input", ["instance": form.instance, "text": text])
   }
 }
 
@@ -465,7 +497,7 @@ private struct ArtistMixPicker: View {
             Text("No matching artists").foregroundStyle(model.theme.muted)
               .listRowBackground(model.theme.card)
           }
-          ForEach(dialog.choices) { artist in
+          ForEach(Array(dialog.choices.enumerated()), id: \.element.id) { index, artist in
             Button {
               model.invoke(artist.token)
               query = ""
@@ -476,7 +508,7 @@ private struct ArtistMixPicker: View {
                 Image(systemName: "plus").accessibilityHidden(true)
               }.contentShape(Rectangle())
             }.disabled(artist.disabled != nil).accessibilityLabel(artist.label)
-              .listRowBackground(model.theme.card)
+              .listRowBackground(model.theme.libraryRowBackground(index))
           }
         }
       }.listStyle(.plain).scrollContentBackground(.hidden).scrollDismissesKeyboard(.interactively)
@@ -813,6 +845,7 @@ struct ConnectionForm: View {
   @State private var owner: String?
   @State private var initialized = false
   @State private var fields = Array(repeating: "", count: 8)
+  @State private var initialLibraries: Set<String> = []
   @State private var submitted = false
   @Environment(\.dismiss) var dismiss
   var body: some View {
@@ -838,6 +871,7 @@ struct ConnectionForm: View {
         InlineError(message: error)
       }
       Button {
+        initialLibraries = Set(model.snapshot?.libraries.map(\.id) ?? [])
         submitted = true
         var request: [String: Any] = [
           "provider": provider, "fields": Array(fields.prefix(provider == "navidrome" ? 8 : 4)),
@@ -867,6 +901,13 @@ struct ConnectionForm: View {
         initialized = true
       }
     }
+    .onChange(of: model.snapshot?.libraries.map(\.id)) { _, ids in
+      if submitted && editToken == nil && model.snapshot?.connection == nil
+        && !(Set(ids ?? []).subtracting(initialLibraries)).isEmpty {
+        submitted = false
+        dismiss()
+      }
+    }
     .onChange(of: model.snapshot?.connection) { _, value in
       if let value {
         owner = value.owner
@@ -878,6 +919,7 @@ struct ConnectionForm: View {
         }
         if value.error != nil { submitted = false }
       } else if submitted {
+        submitted = false
         dismiss()
       }
     }

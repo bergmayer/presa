@@ -68,7 +68,7 @@ impl Categories {
             catalog
                 .artists
                 .iter()
-                .map(|item| SearchRecord::name(&item.title)),
+                .map(|item| SearchRecord::artist(&item.title)),
             cancelled,
         )?;
         let albums = records(catalog.albums.iter().map(SearchRecord::album), cancelled)?;
@@ -302,6 +302,7 @@ impl IndexedCatalog {
         if cancelled() {
             return SearchResults::default();
         }
+        let artist_records = &index.artists;
         let titles = artist_indices
             .iter()
             .map(|&i| (2, &self.catalog.artists[i].title))
@@ -329,12 +330,15 @@ impl IndexedCatalog {
                 } else {
                     kind
                 };
-                (relevance, kind, index)
+                let exact_artist = artist_indices
+                    .get(index)
+                    .is_some_and(|&i| artist_records[i].exact_artist(&plan));
+                (!exact_artist, relevance, kind, index)
             })
             .collect();
         ranked.sort_unstable();
         SearchResults {
-            global_order: ranked.into_iter().map(|(_, _, index)| index).collect(),
+            global_order: ranked.into_iter().map(|(_, _, _, index)| index).collect(),
             artists: artist_indices
                 .into_iter()
                 .map(|i| self.catalog.artists[i].clone())
@@ -402,6 +406,40 @@ mod tests {
                 SearchTab::Artists
             ]
         );
+    }
+    #[test]
+    fn full_artist_name_with_or_without_the_leads_even_in_a_crowded_catalog() {
+        let mut artists: Vec<_> = (0..60)
+            .map(|i| Artist {
+                title: format!("Beach Boys Tribute {i}"),
+                ..Default::default()
+            })
+            .collect();
+        artists.push(Artist {
+            title: "The Beach Boys".into(),
+            ..Default::default()
+        });
+        let catalog = Cache::default().prepare(CatalogSearch {
+            artists: Arc::new(artists),
+            albums: Arc::new(vec![Album {
+                title: "Beach Boys".into(),
+                ..Default::default()
+            }]),
+            tracks: Arc::new(vec![Track {
+                title: "The Beach Boys".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        for query in ["Beach Boys", "the beach boys"] {
+            for results in [
+                catalog.categories(query, || false),
+                catalog.search(query, || false),
+            ] {
+                assert_eq!(results.artists[0].title, "The Beach Boys");
+                assert_eq!(results.global_order[0], 0);
+            }
+        }
     }
     #[test]
     fn surname_finds_artist_before_self_titled_album() {

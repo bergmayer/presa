@@ -8,13 +8,15 @@ pub struct ViewOptions {
     pub covers: Option<bool>,
     pub album_grid: Option<bool>,
     pub compilation_artists: bool,
+    pub all_artists: bool,
     pub grouped: bool,
     pub reverse: bool,
     pub sort: Option<crate::app::state::ColumnSortMode>,
 }
 pub fn view_options(state: &crate::app::AppState) -> ViewOptions {
+    let index = state.browse_nav().map(|nav| nav.focused_column);
     let column = state.browse_nav().and_then(|nav| nav.focused());
-    let checked = |id| crate::app::view_options::is_checked(state, column, id);
+    let checked = |id| crate::app::view_options::is_checked(state, index, id);
     use crate::app::state::SortPopupOption;
     let popup = state
         .browse_nav()
@@ -23,7 +25,9 @@ pub fn view_options(state: &crate::app::AppState) -> ViewOptions {
     ViewOptions {
         application_mode: state.application_mode(),
         covers: available(SortPopupOption::Artwork).then(|| checked(SortPopupOption::Artwork)),
-        album_grid: available(SortPopupOption::AlbumGrid).then_some(state.album_grid),
+        album_grid: available(SortPopupOption::AlbumGrid)
+            .then(|| checked(SortPopupOption::AlbumGrid)),
+        all_artists: checked(SortPopupOption::ShowAllArtists),
         compilation_artists: checked(SortPopupOption::CompilationOnlyArtists),
         grouped: if popup.as_ref().is_some_and(|popup| popup.is_downloads) {
             state.downloads.group_by_album
@@ -67,6 +71,7 @@ pub fn check_view_options(menus: &mut [Menu], options: &ViewOptions) {
                             }
                             SetAlbumLayout(grid) => Some(options.album_grid == Some(grid)),
                             ToggleArtwork => Some(options.covers.unwrap_or(false)),
+                            ToggleAllArtists => Some(options.all_artists),
                             ToggleCompilationArtists => Some(options.compilation_artists),
                             ToggleGroupByAlbum => Some(options.grouped),
                             ReverseSort => Some(options.reverse),
@@ -348,13 +353,6 @@ mod tests {
                 "Toggle Full Screen"
             ]
         );
-        let window = menus.iter().find(|menu| menu.name == "Window").unwrap();
-        assert!(
-            !window
-                .items
-                .iter()
-                .any(|item| matches!(item, MenuItem::Submenu(menu) if menu.name == "Window Mode"))
-        );
     }
 
     #[test]
@@ -409,14 +407,33 @@ mod tests {
     fn native_menus_keep_long_command_families_in_submenus() {
         let menus = super::super::native_menus(&[]);
         let view = menus.iter().find(|menu| menu.name == "View").unwrap();
-        for title in ["View Options", "Browse", "Full Screen"] {
-            assert!(
-                view.items
-                    .iter()
-                    .any(|item| matches!(item, MenuItem::Submenu(menu) if menu.name == title)),
-                "missing {title}"
-            );
-        }
+        let submenu = |title: &str| {
+            view.items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name == title => Some(menu),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {title}"))
+        };
+        let labels = |title: &str| {
+            submenu(title)
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.as_ref()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        submenu("Browse");
+        submenu("Full Screen");
+        assert!(
+            labels("Sort Options")
+                .windows(2)
+                .any(|pair| pair == ["Last Played", "By Title"])
+        );
+        assert!(labels("View Options").starts_with(&["Grid", "List", "Group by Album"]));
         let queue = menus.iter().find(|menu| menu.name == "Queue").unwrap();
         for title in ["Queue Edits", "Reorder", "Saved Queue"] {
             assert!(
@@ -433,19 +450,6 @@ mod tests {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
-    #[test]
-    fn multi_window_menu_has_a_standalone_visualizer_destination() {
-        let mut snapshot = crate::desktop::Snapshot {
-            presentation: crate::app::windowed_presentation::Presentation::windowed(),
-            ..Default::default()
-        };
-        for multi in [false, true] {
-            snapshot.separate_player = multi;
-            let menus = crate::desktop::native_menus_for_snapshot(&snapshot);
-            let window = menus.iter().find(|menu| menu.name == "Window").unwrap();
-            assert_eq!(window.items.iter().any(|item| matches!(item, MenuItem::Action {name,action,..} if name == "Visualizer" && action.as_any().is::<crate::desktop::Visualizer>())), multi);
-        }
-    }
     #[test]
     fn modes_submenu_checks_only_the_current_mode_and_preserves_the_cycle_shortcut() {
         for mode in crate::app::launch::ApplicationMode::ALL {

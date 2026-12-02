@@ -5,6 +5,8 @@ use crate::library::track::Track;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Catalog {
+    #[serde(default)]
+    pub(crate) observed_before: u64,
     artists: Vec<Artist>,
     pub(crate) albums: Vec<Album>,
     tracks: Vec<Track>,
@@ -16,6 +18,8 @@ pub struct Catalog {
 /// Catalog and derived browsing data arrive together, under the same request guard.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PreparedCatalog {
+    #[serde(default)]
+    explicit_artist_credits: bool,
     catalog: Catalog,
     artists: crate::services::compilations::ArtistIndex,
     lookup: crate::services::catalog_lookup::TrackLookup,
@@ -26,7 +30,9 @@ pub struct PreparedCatalog {
 impl PreparedCatalog {
     fn browse(&self) -> Self {
         Self {
+            explicit_artist_credits: self.explicit_artist_credits,
             catalog: Catalog {
+                observed_before: self.catalog.observed_before,
                 artists: self.catalog.artists.clone(),
                 albums: self.catalog.albums.clone(),
                 playlists: self.catalog.playlists.clone(),
@@ -58,15 +64,19 @@ fn read_browse_catalog(
     legacy: Option<(crate::library::cache::Ticket, String)>,
 ) -> anyhow::Result<Option<crate::library::cache::Hit<PreparedCatalog>>> {
     let ttl = crate::library::cache::REFRESH_INTERVAL;
-    if let Some(hit) = ticket.read(ttl)? {
+    if let Some(hit) = ticket
+        .read::<PreparedCatalog>(ttl)?
+        .filter(|hit| hit.value.explicit_artist_credits)
+    {
         return Ok(Some(hit));
     }
     let Some((legacy, folder)) = legacy else {
         return Ok(None);
     };
-    Ok(legacy.read::<PreparedCatalog>(ttl)?.filter(
-        |hit| matches!(hit.value.catalog.libraries.as_slice(), [only] if only.id == folder),
-    ))
+    Ok(legacy.read::<PreparedCatalog>(ttl)?.filter(|hit| {
+        hit.value.explicit_artist_credits
+            && matches!(hit.value.catalog.libraries.as_slice(), [only] if only.id == folder)
+    }))
 }
 
 fn read_catalog(
@@ -89,6 +99,53 @@ fn read_catalog(
         tracing::warn!("Migrate Navidrome cache: {error}");
     }
     Ok(hit)
+}
+
+/// Show the available legacy catalogs offline while an unfiltered account refresh runs.
+fn read_folder_catalogs(
+    tickets: Vec<crate::library::cache::Ticket>,
+) -> Option<crate::library::cache::Hit<Catalog>> {
+    let mut combined: Option<Catalog> = None;
+    let mut tickets: Vec<_> = tickets
+        .into_iter()
+        .filter_map(|ticket| Some((ticket.stored_timestamp()?, ticket)))
+        .collect();
+    tickets.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    for (_, ticket) in tickets {
+        match ticket.read::<Catalog>(crate::library::cache::REFRESH_INTERVAL) {
+            Ok(Some(hit)) => {
+                if let Some(catalog) = &mut combined {
+                    catalog.artists.extend(hit.value.artists);
+                    catalog.albums.extend(hit.value.albums);
+                    catalog.tracks.extend(hit.value.tracks);
+                    // Playlists are account-wide even in a folder-scoped catalog.
+                } else {
+                    combined = Some(hit.value);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Read legacy Navidrome folder catalog"),
+        }
+    }
+    let mut catalog = combined?;
+    let mut seen = std::collections::HashSet::new();
+    catalog
+        .artists
+        .retain(|row| seen.insert(row.rating_key.clone()));
+    seen.clear();
+    catalog
+        .albums
+        .retain(|row| seen.insert(row.rating_key.clone()));
+    seen.clear();
+    catalog
+        .tracks
+        .retain(|row| seen.insert(row.rating_key.clone()));
+    catalog.observed_before = 0;
+    Some(crate::library::cache::Hit {
+        value: catalog,
+        stale: true,
+        timestamp: 0,
+    })
 }
 
 pub fn load(state: &mut AppState, tx: &mpsc::Sender<Event>) {
@@ -155,21 +212,30 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
     let store = session.cache_store();
     let browse_ticket = store.as_ref().ok().map(|s| s.ticket("browse-catalog-v1"));
     let playlists = store.as_ref().ok().map(|s| s.ticket("playlist-list"));
+    let observation_store = store.as_ref().ok().cloned();
     let ticket = store.map(|s| s.ticket("catalog"));
-    // Account-wide snapshots are valid for a sole folder only when their stored directory agrees.
+    // A sole legacy folder can supply the entire account catalog.
     let legacy_store = match session.source.libraries.as_slice() {
-        [only] if session.client.folder.as_ref() == Some(&only.id) => {
-            crate::library::cache::Store::new((
-                "navidrome",
-                &session.source.id,
-                session.source.url.trim_end_matches('/'),
-                &session.source.username,
-                None::<String>,
-            ))
-            .ok()
-            .map(|store| (store, only.id.clone()))
+        [only] if session.client.folder.is_none() => {
+            super::super::manager::navidrome_store(&session.source, Some(only.id.clone()))
+                .ok()
+                .map(|store| (store, only.id.clone()))
         }
         _ => None,
+    };
+    let folder_catalogs = if session.client.folder.is_none() {
+        session
+            .source
+            .libraries
+            .iter()
+            .filter_map(|folder| {
+                super::super::manager::navidrome_store(&session.source, Some(folder.id.clone()))
+                    .ok()
+                    .map(|store| store.ticket("catalog"))
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     let legacy = legacy_store
         .as_ref()
@@ -212,7 +278,12 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                     albums = hit.value.catalog.albums.len(),
                     "Navidrome browse cache ready"
                 );
-                restored_browse = Some(hit.timestamp);
+                restored_browse = Some((
+                    hit.timestamp,
+                    hit.value.artists.compilations.guest_albums.len(),
+                    hit.value.artists.compilations.track_credits.len(),
+                    hit.value.artists.joint_artist_names.len(),
+                ));
                 browse = None;
                 let _ = tx
                     .send(Event::Effect(
@@ -229,18 +300,28 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                 let browse_ticket = browse_ticket.clone();
                 match crate::app::tasks::spawn_blocking(move || {
                     read_catalog(&ticket, legacy).map(|hit| {
-                        hit.map(|mut hit| {
-                            restore_playlists(playlists.as_ref(), &mut hit.value.playlists);
-                            let value = hit.value.prepare();
-                            if restored_browse != Some(hit.timestamp) {
-                                value.save_browse(browse_ticket, hit.timestamp);
-                            }
-                            crate::library::cache::Hit {
-                                value,
-                                stale: hit.stale,
-                                timestamp: hit.timestamp,
-                            }
-                        })
+                        hit.or_else(|| read_folder_catalogs(folder_catalogs))
+                            .map(|mut hit| {
+                                restore_playlists(playlists.as_ref(), &mut hit.value.playlists);
+                                let value = hit.value.prepare();
+                                // Refresh older compact snapshots that lack guest appearances.
+                                if hit.timestamp != 0
+                                    && restored_browse
+                                        != Some((
+                                            hit.timestamp,
+                                            value.artists.compilations.guest_albums.len(),
+                                            value.artists.compilations.track_credits.len(),
+                                            value.artists.joint_artist_names.len(),
+                                        ))
+                                {
+                                    value.save_browse(browse_ticket, hit.timestamp);
+                                }
+                                crate::library::cache::Hit {
+                                    value,
+                                    stale: hit.stale,
+                                    timestamp: hit.timestamp,
+                                }
+                            })
                     })
                 })
                 .await
@@ -290,6 +371,7 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
             "Navidrome network refresh started"
         );
         let result = fetch(&mut session, browse).await;
+        let timestamp = crate::library::cache::now();
         // Transfer the catalog to the worker and back instead of cloning a
         // potentially enormous library solely to serialize it.
         let result = match (ticket, result) {
@@ -297,9 +379,14 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                 match crate::app::tasks::spawn_blocking(move || {
                     let prepared = catalog.prepare();
                     let saved = ticket
-                        .map(|ticket| ticket.write(&prepared.catalog))
+                        .map(|ticket| ticket.write_at(&prepared.catalog, timestamp))
                         .transpose();
-                    prepared.save_browse(browse_ticket, crate::library::cache::now());
+                    if matches!(saved, Ok(Some(())))
+                        && let Some(store) = observation_store
+                    {
+                        super::observations::compact(&store, prepared.catalog.observed_before);
+                    }
+                    prepared.save_browse(browse_ticket, timestamp);
                     (prepared, saved)
                 })
                 .await
@@ -335,7 +422,7 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                     generation,
                     request_id,
                     refreshing: false,
-                    timestamp: crate::library::cache::now(),
+                    timestamp,
                     result,
                 }
                 .into(),
@@ -357,19 +444,20 @@ pub(crate) async fn fetch(
     session: &mut Session,
     browse: Option<BrowseRequest>,
 ) -> Result<Catalog, String> {
+    let observed_before = super::observations::now();
     let started = std::time::Instant::now();
     // Individual requests have deadlines and pagination has a finite page limit.
     // A large catalog may keep making progress for longer than five minutes.
     async {
         super::discover(session).await?;
-        let preview_request = browse.as_ref().map(|request| {
+        let mut preview_request = browse.as_ref().map(|request| {
             (
                 request.generation,
                 request.request_id,
                 request.events.clone(),
             )
         });
-        let preview_session = session.clone();
+        let track_session = session.clone();
         let metadata = async {
             let (artists, albums, playlists) = tokio::try_join!(
                 session.client.artists(),
@@ -383,6 +471,7 @@ pub(crate) async fn fetch(
                 "Navidrome browse metadata fetched"
             );
             let catalog = Catalog {
+                observed_before,
                 artists: artists.into_iter().map(|a| session.artist(a)).collect(),
                 albums: albums.into_iter().map(|a| session.album(a)).collect(),
                 tracks: vec![],
@@ -414,43 +503,49 @@ pub(crate) async fn fetch(
                 Ok(catalog)
             }
         };
-        let (mut catalog, mut songs) = tokio::try_join!(
+        let (mut catalog, mut tracks) = tokio::try_join!(
             metadata,
-            session.client.songs_with_first_page("", move |first| {
-                if let Some((generation, request_id, events)) = preview_request {
-                    let tracks = first
-                        .into_iter()
-                        .map(|song| preview_session.track(song))
-                        .collect();
+            session.client.song_pages("", move |page| {
+                let tracks: Vec<_> = page
+                    .into_iter()
+                    .map(|song| track_session.track(song))
+                    .collect();
+                if let Some((generation, request_id, events)) = preview_request.take() {
                     let _ = events.try_send(Event::Effect(
                         NavAction::TrackPreview {
                             generation,
                             request_id,
-                            tracks,
+                            tracks: tracks.clone(),
                         }
                         .into(),
                     ));
                 }
+                tracks
             })
         )?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
-            tracks = songs.len(),
+            tracks = tracks.len(),
             "Navidrome track catalog fetched"
         );
         let playlist_ticket = session
             .cache_store()
             .ok()
             .map(|s| s.ticket("playlist-list"));
-        let session = session.clone();
         let catalog = crate::app::tasks::spawn_blocking(move || {
-            songs.sort_by(|a, b| {
-                a.album_id
-                    .cmp(&b.album_id)
-                    .then_with(|| a.album_order().cmp(&b.album_order()))
+            tracks.sort_by(|a, b| {
+                a.parent_rating_key
+                    .cmp(&b.parent_rating_key)
+                    .then_with(|| {
+                        a.parent_index
+                            .unwrap_or(1)
+                            .cmp(&b.parent_index.unwrap_or(1))
+                    })
+                    .then_with(|| a.index.unwrap_or(0).cmp(&b.index.unwrap_or(0)))
+                    .then_with(|| a.title.cmp(&b.title))
             });
             restore_playlists(playlist_ticket.as_ref(), &mut catalog.playlists);
-            catalog.tracks = songs.into_iter().map(|song| session.track(song)).collect();
+            catalog.tracks = tracks;
             catalog
         })
         .await?;
@@ -459,45 +554,66 @@ pub(crate) async fn fetch(
     .await
     .map_err(|e: anyhow::Error| format!("{e:#}"))
 }
+fn index_music(
+    catalog_artists: &mut Vec<Artist>,
+    albums: &mut [Album],
+    tracks: &[Track],
+) -> (
+    crate::services::compilations::ArtistIndex,
+    crate::services::catalog_lookup::TrackLookup,
+) {
+    // Observations can rebuild from a previously prepared catalog. Recompute synthetic performers.
+    catalog_artists.retain(|artist| !artist.rating_key.starts_with("track_artist:"));
+    let artists =
+        crate::services::compilations::ArtistIndex::build(catalog_artists, albums, tracks);
+    catalog_artists.retain(|a| {
+        !artists
+            .joint_artist_names
+            .contains(&crate::services::artist_alias_service::normalize_artist_name(&a.title))
+    });
+    let existing: std::collections::HashSet<_> = catalog_artists
+        .iter()
+        .map(|a| a.rating_key.clone())
+        .collect();
+    // Guest and compilation performers may have no album-artist record on the server.
+    catalog_artists.extend(
+        artists
+            .track_artists
+            .iter()
+            .filter(|a| {
+                (artists
+                    .compilations
+                    .single_artist
+                    .contains_key(&a.rating_key)
+                    || artists.compilations.artist_map.contains_key(&a.rating_key)
+                    || artists
+                        .compilations
+                        .guest_albums
+                        .contains_key(&a.rating_key))
+                    && !existing.contains(&a.rating_key)
+            })
+            .cloned(),
+    );
+    catalog_artists.sort_by_cached_key(|a| helpers::sort_key(&a.title));
+    albums.sort_by_cached_key(|a| helpers::sort_key(&a.title));
+
+    let lookup = crate::services::catalog_lookup::TrackLookup::build(
+        catalog_artists,
+        &artists.track_artists,
+        albums,
+        tracks,
+        &artists.compilations,
+    );
+    (artists, lookup)
+}
 impl Catalog {
     /// Run on a blocking worker when loading either disk or server data.
     pub fn prepare(mut self) -> PreparedCatalog {
-        let artists = crate::services::compilations::ArtistIndex::build(
-            &self.artists,
-            &self.albums,
-            &self.tracks,
-        );
-        let existing: std::collections::HashSet<_> =
-            self.artists.iter().map(|a| a.rating_key.clone()).collect();
-        // Compilation performers may have no album-artist record on the
-        // server. Keep them searchable; the root list hides compilation-only ones.
-        self.artists.extend(
-            artists
-                .track_artists
-                .iter()
-                .filter(|a| {
-                    (artists
-                        .compilations
-                        .single_artist
-                        .contains_key(&a.rating_key)
-                        || artists.compilations.artist_map.contains_key(&a.rating_key))
-                        && !existing.contains(&a.rating_key)
-                })
-                .cloned(),
-        );
-        self.artists
-            .sort_by_cached_key(|a| helpers::sort_key(&a.title));
-        self.albums
-            .sort_by_cached_key(|a| helpers::sort_key(&a.title));
+        let (artists, lookup) = index_music(&mut self.artists, &mut self.albums, &self.tracks);
         self.playlists
             .sort_by_cached_key(|a| helpers::sort_key(&a.title));
-        let lookup = crate::services::catalog_lookup::TrackLookup::build(
-            &self.artists,
-            &artists.track_artists,
-            &self.albums,
-            &self.tracks,
-        );
         PreparedCatalog {
+            explicit_artist_credits: true,
             availability: crate::services::radio::Availability::build(&self.tracks, &self.albums),
             lookup,
             catalog: self,
@@ -515,16 +631,13 @@ impl Catalog {
 
 pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
     let PreparedCatalog {
+        explicit_artist_credits: _,
         catalog,
         artists,
         lookup,
         availability,
     } = prepared;
     if let ActiveSource::Navidrome(session) = &mut state.sources.active {
-        session.source.libraries = catalog.libraries;
-        session.client.folder = session
-            .source
-            .canonical_folder(session.client.folder.clone());
         state.active_library = Some(format!(
             "navidrome:{}:{}",
             session.source.id,
@@ -532,16 +645,85 @@ pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
         ));
         session.extensions = catalog.extensions;
     }
-    state.library.artists_total = catalog.artists.len() as u32;
-    state.library.artists = std::sync::Arc::new(catalog.artists);
-    state.library.albums = std::sync::Arc::new(catalog.albums);
-    state.library.all_tracks = std::sync::Arc::new(catalog.tracks);
+    state.sources.catalog_observed_before = catalog.observed_before;
+    state.library.visited_album_tracks.clear();
+    state.replace_playlists(catalog.playlists);
+    install_music(
+        state,
+        PreparedMusic {
+            catalog_artists: catalog.artists,
+            albums: catalog.albums,
+            tracks: catalog.tracks.into(),
+            changed_track_albums: vec![],
+            artists,
+            lookup,
+            availability,
+        },
+    );
+    super::radio::load(state);
+    state.clear_status();
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedMusic {
+    catalog_artists: Vec<Artist>,
+    albums: Vec<Album>,
+    tracks: std::sync::Arc<Vec<Track>>,
+    changed_track_albums: Vec<String>,
+    artists: crate::services::compilations::ArtistIndex,
+    lookup: crate::services::catalog_lookup::TrackLookup,
+    availability: crate::services::radio::Availability,
+}
+
+impl PreparedMusic {
+    pub(super) fn new(
+        mut catalog_artists: Vec<Artist>,
+        mut albums: Vec<Album>,
+        tracks: std::sync::Arc<Vec<Track>>,
+        changed_track_albums: Vec<String>,
+    ) -> Self {
+        let (artists, lookup) = index_music(&mut catalog_artists, &mut albums, &tracks);
+        let availability = crate::services::radio::Availability::build(&tracks, &albums);
+        Self {
+            catalog_artists,
+            albums,
+            tracks,
+            changed_track_albums,
+            artists,
+            lookup,
+            availability,
+        }
+    }
+}
+
+pub(super) fn install_music(state: &mut AppState, music: PreparedMusic) {
+    let PreparedMusic {
+        catalog_artists,
+        albums,
+        tracks,
+        changed_track_albums,
+        artists,
+        lookup,
+        availability,
+    } = music;
+    state.library.artists_total = catalog_artists.len() as u32;
+    state.library.artists = catalog_artists.into();
+    state.library.albums = albums.into();
+    for key in changed_track_albums {
+        if let Some(visited) = state.library.visited_album_tracks.get_mut(&key) {
+            *visited = lookup
+                .albums
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|&row| tracks[row].clone())
+                .collect();
+        }
+    }
+    state.library.all_tracks = tracks;
     state.library.track_lookup = lookup;
     state.library.radio_availability = availability.into();
     state.library.audio_mood_cache = Default::default();
-    state.library.visited_album_tracks.clear();
-    state.replace_playlists(catalog.playlists);
-    super::radio::load(state);
     state.library.compilations = artists.compilations;
     state.library.track_artists = artists.track_artists;
     state.library.artist_aliases = std::sync::Arc::new(artists.aliases);
@@ -557,12 +739,7 @@ pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
     }
     // An aggregate destination may have been opened before cached metadata arrived.
     for column in state.artist_nav.columns.iter_mut().skip(1) {
-        if column.title == "all albums"
-            && !column
-                .items
-                .iter()
-                .any(|item| matches!(item, crate::app::state::BrowseItem::Album { .. }))
-        {
+        if column.title == "all albums" {
             let mut items = crate::app::state::BrowseItem::from_albums(
                 &state.library.albums,
                 &state.library.album_display_artist,
@@ -571,12 +748,11 @@ pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
                 scope: crate::app::state::AllTracksScope::Library,
                 thumb: None,
             });
-            column.items = items;
-            column.selected_index = 0;
+            column.replace_content(items, vec![]);
         } else if column.title == "all tracks" {
             column.replace_content(
                 crate::app::state::BrowseItem::from_tracks(&state.library.all_tracks),
-                state.library.all_tracks.as_ref().clone(),
+                state.library.all_tracks.clone(),
             );
         }
     }
@@ -597,7 +773,6 @@ pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
         );
         state.tag_nav.loading = false;
     }
-    state.clear_status();
 }
 fn tags(values: impl Iterator<Item = String>) -> Vec<Genre> {
     let values: std::collections::BTreeSet<_> = values.collect();
@@ -667,12 +842,99 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn james_guest_credits_link_the_complete_release_and_only_the_credited_recordings() {
+        let mut artists = vec![Artist {
+            title: "Richard D. James".into(),
+            rating_key: "james".into(),
+            ..Default::default()
+        }];
+        let mut albums = ["Seefeel", "Various Artists", "Richard D. James"].map(|owner| Album {
+            rating_key: owner.into(),
+            parent_title: Some(owner.into()),
+            parent_rating_key: Some(owner.into()),
+            title: "Pure, Impure".into(),
+            subtype: Some("compilation".into()),
+            ..Default::default()
+        });
+        let mut tracks: Vec<_> = (0..11)
+            .map(|i| Track {
+                rating_key: i.to_string(),
+                parent_rating_key: Some("Seefeel".into()),
+                original_title: Some("Seefeel".into()),
+                title: match i {
+                    7 => "Time to Find Me (AFX fast mix)",
+                    8 => "Time to Find Me [AFX slow mix]",
+                    _ => "Time to Find Me",
+                }
+                .into(),
+                ..Default::default()
+            })
+            .collect();
+        for excluded in ["Various Artists", "Richard D. James"] {
+            tracks.push(Track {
+                rating_key: excluded.into(),
+                parent_rating_key: Some(excluded.into()),
+                title: "Song (AFX Remix)".into(),
+                original_title: Some(excluded.into()),
+                ..Default::default()
+            });
+        }
+        let (index, lookup) = index_music(&mut artists, &mut albums, &tracks);
+        let comp = &index.compilations;
+        assert_eq!(
+            comp.artist_label(&tracks[7]),
+            "Seefeel, AFX, Richard D. James"
+        );
+        assert_eq!(comp.artist_label(&tracks[0]), "Seefeel");
+        assert_eq!(comp.track_credits.len(), 2);
+        assert_eq!(lookup.albums["Seefeel"].len(), 11);
+        for key in ["james", "track_artist:afx"] {
+            assert_eq!(
+                comp.guest_albums[key].iter().collect::<Vec<_>>(),
+                ["Seefeel"]
+            );
+            assert!(lookup.artists[key].contains(&7) && lookup.artists[key].contains(&8));
+            assert!(!lookup.artists[key].contains(&0));
+            assert!(artists.iter().any(|a| a.rating_key == key));
+        }
+        tracks[0].credited_artists = vec!["Polygon Window".into(), "Richard D. James".into()];
+        tracks[1].title = "Thinking about AFX".into();
+        tracks[2].original_title = Some("Seefeel feat. AFX".into());
+        let (index, _) = index_music(&mut artists, &mut albums, &tracks);
+        assert_eq!(
+            index.compilations.artist_label(&tracks[0]),
+            "Seefeel, Polygon Window, Richard D. James"
+        );
+        assert_eq!(index.compilations.artist_label(&tracks[1]), "Seefeel");
+        assert_eq!(
+            index.compilations.artist_label(&tracks[2]),
+            "Seefeel feat. AFX, Richard D. James"
+        );
+    }
+
+    #[test]
     fn browse_cache_restores_roots_and_a_bounded_track_preview() {
         let dir = tempfile::tempdir().unwrap();
         let ticket = crate::library::cache::Store::at(dir.path().into(), "browse-fixture")
             .unwrap()
             .ticket("browse-catalog-v1");
+        let mut tracks: Vec<_> = (0..500)
+            .map(|i| Track {
+                rating_key: format!("song-{i}"),
+                parent_rating_key: Some("album".into()),
+                original_title: Some("Artist".into()),
+                ..Default::default()
+            })
+            .collect();
+        tracks.push(Track {
+            rating_key: "guest-song".into(),
+            parent_rating_key: Some("album".into()),
+            original_title: Some("Artist & Guest".into()),
+            joint_artists: vec!["Artist".into(), "Guest".into()],
+            ..Default::default()
+        });
         let catalog = Catalog {
+            observed_before: 0,
             artists: vec![Artist {
                 rating_key: "artist".into(),
                 title: "Artist".into(),
@@ -681,14 +943,11 @@ mod cache_tests {
             albums: vec![Album {
                 rating_key: "album".into(),
                 title: "Album".into(),
+                parent_title: Some("Artist".into()),
                 parent_rating_key: Some("artist".into()),
                 ..Default::default()
             }],
-            tracks: vec![Track {
-                rating_key: "song".into(),
-                parent_rating_key: Some("album".into()),
-                ..Default::default()
-            }],
+            tracks,
             playlists: vec![],
             libraries: vec![],
             extensions: Default::default(),
@@ -704,9 +963,10 @@ mod cache_tests {
         assert_eq!(hit.timestamp, timestamp);
         assert!(hit.stale);
         let restored = hit.value;
-        assert_eq!(restored.catalog.artists.len(), 1);
+        assert_eq!(restored.catalog.artists.len(), 2);
         assert_eq!(restored.catalog.albums.len(), 1);
-        assert_eq!(restored.catalog.tracks.len(), 1);
+        assert_eq!(restored.catalog.tracks.len(), 500);
+        assert!(restored.artists.compilations.guest_albums["track_artist:guest"].contains("album"));
         assert_eq!(restored.lookup.len, 0);
         let mut state = AppState::new();
         install(&mut state, restored);
@@ -717,19 +977,20 @@ mod cache_tests {
                 .any(|item| item.key() == "artist")
         );
         install(&mut state, catalog);
-        assert_eq!(state.library.all_tracks.len(), 1);
+        assert_eq!(state.library.all_tracks.len(), 501);
     }
 
     #[test]
     fn compact_sole_folder_cache_is_usable_before_full_catalog_migration() {
         let dir = tempfile::tempdir().unwrap();
-        let current = crate::library::cache::Store::at(dir.path().into(), ("nav", Some("1")))
+        let current = crate::library::cache::Store::at(dir.path().into(), ("nav", None::<String>))
             .unwrap()
             .ticket("browse-catalog-v1");
-        let legacy = crate::library::cache::Store::at(dir.path().into(), ("nav", None::<String>))
+        let legacy = crate::library::cache::Store::at(dir.path().into(), ("nav", Some("1")))
             .unwrap()
             .ticket("browse-catalog-v1");
         let compact = Catalog {
+            observed_before: 0,
             artists: vec![],
             albums: vec![],
             tracks: vec![],
@@ -760,13 +1021,14 @@ mod cache_tests {
     #[test]
     fn sole_folder_reuses_legacy_cache_but_never_a_multi_folder_catalog() {
         let dir = tempfile::tempdir().unwrap();
-        let new = crate::library::cache::Store::at(dir.path().into(), ("nav", Some("1")))
+        let new = crate::library::cache::Store::at(dir.path().into(), ("nav", None::<String>))
             .unwrap()
             .ticket("catalog");
-        let old = crate::library::cache::Store::at(dir.path().into(), ("nav", None::<String>))
+        let old = crate::library::cache::Store::at(dir.path().into(), ("nav", Some("1")))
             .unwrap()
             .ticket("catalog");
         let mut catalog = Catalog {
+            observed_before: 0,
             artists: vec![],
             albums: vec![],
             tracks: vec![],
@@ -825,6 +1087,7 @@ mod startup_navigation_tests {
                 }],
             ));
         let catalog = Catalog {
+            observed_before: 0,
             albums: vec![Album {
                 rating_key: "album".into(),
                 title: "Album".into(),
@@ -866,6 +1129,37 @@ pub(crate) fn publish_preview(state: &mut AppState) -> Vec<Action> {
 #[cfg(test)]
 mod track_refresh_tests {
     use super::*;
+    #[test]
+    fn track_columns_share_catalog_rows_until_reordered() {
+        use crate::app::state::{BrowseColumn, BrowseItem, ColumnSortMode};
+        use std::sync::Arc;
+
+        let catalog = Arc::new(vec![
+            Track {
+                title: "Beta".into(),
+                rating_key: "b".into(),
+                ..Default::default()
+            },
+            Track {
+                title: "Alpha".into(),
+                rating_key: "a".into(),
+                ..Default::default()
+            },
+        ]);
+        let mut column = BrowseColumn::new_with_tracks(
+            "all tracks",
+            BrowseItem::from_tracks(&catalog),
+            catalog.clone(),
+        );
+        assert!(Arc::ptr_eq(&catalog, &column.tracks));
+
+        column.apply_sort(ColumnSortMode::ByTitle);
+        assert_eq!(column.tracks[0].rating_key, "a");
+        assert_eq!(catalog[0].rating_key, "b");
+        column.unshuffle();
+        assert!(Arc::ptr_eq(&catalog, &column.tracks));
+    }
+
     #[test]
     fn full_track_catalog_preserves_column_options_and_selected_identities() {
         use crate::app::state::{BrowseColumn, BrowseItem, ColumnSortMode, PlayAllRow};

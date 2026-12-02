@@ -105,13 +105,30 @@ pub(super) fn handle_adventure_launcher_keys(key: KeyEvent, state: &mut AppState
             .map(|control| activate(control, state))
             .unwrap_or_default();
     }
-    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+    let control = launcher.terminal_focus;
+    let arrow_step = !desktop
+        && match control {
+            Control::Types => matches!(key.code, KeyCode::Up | KeyCode::Down),
+            Control::Results => {
+                key.code == KeyCode::Right
+                    || (key.code == KeyCode::Left
+                        && matches!(launcher.drill, AdventureDrillLevel::Search))
+            }
+            Control::Start | Control::End | Control::Count => {
+                matches!(key.code, KeyCode::Up | KeyCode::Down)
+            }
+            _ => matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+            ),
+        };
+    if arrow_step || matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
         let controls = journey::controls(launcher.purpose);
         let index = controls
             .iter()
             .position(|control| *control == launcher.terminal_focus)
             .unwrap_or(0);
-        let next = if key.code == KeyCode::Tab {
+        let next = if matches!(key.code, KeyCode::Tab | KeyCode::Down | KeyCode::Right) {
             (index + 1) % controls.len()
         } else {
             (index + controls.len() - 1) % controls.len()
@@ -127,7 +144,7 @@ pub(super) fn handle_adventure_launcher_keys(key: KeyEvent, state: &mut AppState
         launcher.terminal_focus = Control::Results;
     }
     let control = launcher.terminal_focus;
-    if matches!(control, Control::Start | Control::End | Control::Count) {
+    if matches!(control, Control::Start | Control::End) {
         let step = if control == Control::Start {
             AdventureStep::FindStartTrack
         } else {

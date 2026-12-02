@@ -274,6 +274,11 @@ pub fn handle_app_event(
                 );
                 return vec![];
             }
+            if state.playback.paused_buffering_attempt.take() == Some(state.playback.request_id) {
+                state.playback.status = PlayStatus::Stopped;
+                state.set_error(msg);
+                return vec![];
+            }
             state.playback.status = PlayStatus::Stopped;
             state.consecutive_playback_errors += 1;
 
@@ -357,7 +362,12 @@ pub fn handle_app_event(
             }
             // The decoder actor emits this only after it has decoded a PCM
             // runway and attached the source to the device mixer.
-            state.playback.status = PlayStatus::Playing;
+            state.playback.status =
+                if state.playback.paused_buffering_attempt.take() == Some(playback_id) {
+                    PlayStatus::Paused
+                } else {
+                    PlayStatus::Playing
+                };
             state.playback.playback_started_at = Some(std::time::Instant::now());
             vec![]
         }
@@ -414,6 +424,19 @@ pub fn handle_app_event(
             vec![]
         }
 
+        Event::WorkerFailed(failure) => {
+            crate::app::worker_recovery::apply(state, event_tx, failure)
+        }
+        Event::HistorySaved(revision, result) => {
+            match result {
+                Ok(rows) if revision == state.history_writer.revision => {
+                    state.listening_history = rows
+                }
+                Err(error) => state.set_error(error),
+                _ => {}
+            }
+            vec![]
+        }
         Event::Tick => {
             // Clear expired modifier bars
             if let Some(deadline) = state.alt_bar_until
@@ -441,14 +464,17 @@ pub fn handle_app_event(
             if state.playback.status == PlayStatus::Playing {
                 if !state.play_recorded
                     && state.playback.position_ms > 0
-                    && let Some(play) = state
+                    && let Some(mut play) = state
                         .current_track()
                         .map(crate::app::listening_history::Play::from_track)
                 {
-                    state.play_recorded = true;
-                    match crate::app::listening_history::save(Some(play)) {
-                        Ok(rows) => state.listening_history = rows,
-                        Err(e) => state.set_error(format!("Could not save listening history: {e}")),
+                    play.library.clone_from(&state.active_library);
+                    match state.history_writer.enqueue(
+                        crate::app::listening_history::Operation::Record(Box::new(play)),
+                        event_tx,
+                    ) {
+                        Ok(()) => state.play_recorded = true,
+                        Err(error) => state.set_error(error.to_string()),
                     }
                 }
                 let reached_scrobble_threshold = state.playback.duration_ms > 0
@@ -661,20 +687,23 @@ pub fn handle_app_event(
                             }
                         }
                     }
-                    if !col.artwork_visible && !crate::app::view_options::album_grid(state, ci) {
+                    if !col.artwork_visible {
                         continue;
                     }
                     let total_items = col.items.len();
                     if total_items == 0 {
                         continue;
                     }
+                    #[cfg(feature = "terminal-ui")]
                     let rendered = state
                         .hit_regions
                         .miller_item_rows
                         .iter()
                         .filter(|(column, _, _)| *column == ci)
                         .filter_map(|(_, _, row)| col.items.get(*row));
-                    // Desktop does not produce terminal viewport feedback.
+                    #[cfg(not(feature = "terminal-ui"))]
+                    let rendered = std::iter::empty();
+                    // Native hosts do not produce terminal viewport feedback.
                     let rows = if state.desktop_frontend {
                         let count = 5.min(total_items);
                         let start = crate::services::NavigationService::calc_scroll_offset(
@@ -734,6 +763,7 @@ pub fn handle_app_event(
                 || (state.visualizers_available
                     && (matches!(state.view, View::NowPlaying | View::Queue)
                         || state.desktop_player_visible
+                        || state.desktop_visualizer_window
                         || (state.fullscreen.is_open() && !state.fullscreen.is_artwork()))))
                 && let Some(track) = state.current_track().cloned()
             {
@@ -773,7 +803,6 @@ pub fn handle_app_event(
             vec![]
         }
 
-        Event::Mouse(mouse_event) => super::mouse_input::handle_mouse(mouse_event, state),
         Event::Visualizer(VisualizerEvent::AnalysisProgress {
             track_key,
             progress,
@@ -986,6 +1015,7 @@ pub fn handle_app_event(
                 && version == state.list_filter.version
                 && generation == state.library_generation
             {
+                state.list_filter.task = None;
                 state.list_filter.loading = false;
                 state.list_filter.selected = state
                     .list_filter
@@ -998,6 +1028,23 @@ pub fn handle_app_event(
                             .position(|index| *index == anchor)
                     })
                     .unwrap_or(0);
+                let column = state.list_filter.column;
+                if state.list_filter.category == state.browse_category {
+                    if state.browse_category == crate::app::state::BrowseCategory::Folders {
+                        if let Some(col) = state
+                            .folder_state
+                            .as_mut()
+                            .and_then(|nav| nav.columns.get_mut(column))
+                        {
+                            col.alphabet.take();
+                        }
+                    } else if let Some(col) = state
+                        .browse_nav_mut()
+                        .and_then(|nav| nav.columns.get_mut(column))
+                    {
+                        col.alphabet.take();
+                    }
+                }
                 state.list_filter.results = Some(results);
                 // Only update column selection if user is still on the filter column.
                 // If they've drilled deeper (e.g., into subfolders), preserve their
@@ -1007,7 +1054,7 @@ pub fn handle_app_event(
                     && let Some(&first_idx) =
                         results.matched_indices.get(state.list_filter.selected)
                 {
-                    super::key_input::update_filter_column_selection(state, first_idx);
+                    crate::app::browse_drill::update_filter_column_selection(state, first_idx);
                 }
             }
             vec![]

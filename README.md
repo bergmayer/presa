@@ -69,6 +69,8 @@ tracks play locally, and album and artist details remain available from saved
 metadata. Network-only recommendations show “Unavailable offline” in offline mode. Transfers are bounded to two simultaneous tracks; completed
 copies survive restart, while unfinished jobs must be requested again.
 
+Hold **Play** on an album and choose **Play Shuffled** to start a one-time shuffled queue. Album and playlist track lists hide the alphabet jumper in their original order. Now Playing dims **Lyrics** for tracks marked instrumental.
+
 ## iOS application
 
 The iOS app uses native SwiftUI screens over the shared Rust runtime. It presents
@@ -79,13 +81,15 @@ artwork. Swipe down to hide the onscreen keyboard and keep editing later.
 Queue rows support dragging, swipe deletion and Save Queue as Playlist.
 See [iOS build and platform details](docs/IOS.md).
 
+Catalog search puts a matching full artist name first, including when you omit a leading “The” (for example, “Beach Boys”).
+
 ## macOS application
 
 The Mac GUI and TUI sidebars include **Audio Player**. Connect the player in MTP (file transfer) mode. Choose Navidrome
-playlists in the column and select **Review Sync…** to inspect additions, updates, removals and matching files. **Apply Sync** transfers the changes. If an MTP transfer is interrupted, Textamp tries to reconnect to the same player and storage up to three times and retries the interrupted file. **On this player…** searches the indexed files across libraries.
-The queue has **Next** and **History** tabs. Shuffle keeps the current track first (or the first queued track before playback starts) and shuffles the rest. Playing a later queue entry clears the entries above it. Skipped entries do not count as plays. History retains up to 512 plays across launches. On Mac, the trash button on the right sidebar clears the selected queue tab. Clearing History preserves upcoming music. In the TUI queue, press **h** to switch tabs and **c** in History to clear it.
+playlists in the column (in the terminal, use Up/Down and Space to check a playlist, or / to filter long lists) and select **Review Sync…** to inspect additions, updates, removals and matching files. **Apply Sync** transfers the changes. If an MTP transfer is interrupted, Textamp tries to reconnect to the same player and storage up to three times and retries the interrupted file. **On this player…** searches the indexed files across libraries.
+The queue has **Next** and **History** tabs. The docked queue starts collapsed on Mac, in the TUI and on wide iPad. Adding tracks opens **Next**. Replacing the queue and starting playback opens the queue, retaining its tab if already open. Undo and automatic radio refill preserve the current pane. On compact iOS screens, adding tracks keeps the current browsing screen. Shuffle keeps the current track first (or the first queued track before playback starts) and shuffles the rest. Playing a later queue entry clears the entries above it. Skipped entries do not count as plays. History retains up to 512 plays across launches. On Mac, the trash button on the right sidebar clears the selected queue tab. Clearing History preserves upcoming music. In the TUI queue, press **h** to switch tabs and **c** in History to clear it.
 
-Audio Player lists the last successful sync with each player on this Mac, including disconnected players. **Clear Sync History** clears those dates and device names.
+Audio Player lists the last successful sync with each player on this Mac, including disconnected players. Each new summary includes files copied, unchanged and removed, audio bytes downloaded and listens imported. **Clear Sync History** clears the saved summaries. The activity log separately retains six days of sync activity, including filenames, reasons for transfers, the audio source, and whether Textamp wrote the file or kept the existing copy.
 The player carries its sync selections between Macs configured for the same library.
 Synced tracks are organized as `Textamp <library ID>/Artist/Album/01 Title.ext` on the player.
 For WebDAV, browse and filter cached folders or open **Synced folders** to review
@@ -134,14 +138,13 @@ masked credential inputs, list items, menus, tabs, dialogs, breadcrumbs,
 metadata descriptions, scrollbars, status bars and transport sliders. See the
 GUI-only component policy in [AGENTS.md](AGENTS.md).
 
-Settings (**Textamp → Settings…**, **⌘,**) uses an overlay, with
-Libraries, Appearance, Audio, Sidebar, Search and About categories.
+Settings (**Textamp → Settings…**, **⌘,**) uses an overlay, with the same six categories as the TUI. Libraries, Appearance, Behavior, Sidebar, Caches and About appear in that order. Behavior groups streaming, queue and search preferences.
 Appearance offers Text and GUI in one Mode control; standalone terminals omit it. Theme previews show the highlighted choice; confirmation applies it.
 Libraries accepts Subsonic/Navidrome, WebDAV and local sources plus optional
 AudioMuse credentials. Opening Settings or saving a connection leaves the active
 source and playback unchanged. **F10**, Up/Down selects a category; Enter/Right
 enters its controls. Tab moves between controls; **⌘S** saves a focused connection
-form. Saved connections also have explicit Edit Connection and Manage controls.
+form. Select a saved library to edit its connection, activation and analysis settings. Caches shows usage and scan controls for each library.
 
 **⇧⌘P** or the **⌘** toolbar button opens the shared command palette. **Esc**
 dismisses it immediately, including with a query. Its Zed-style search-first
@@ -157,7 +160,7 @@ the last open Miller column. **⌘-click** and **Shift-click** select multiple t
 right-click targets the clicked item and preserves an appropriate existing group.
 Artist columns start with All Tracks. Album pages show cover art, metadata and tracks, with Artist Biography and Album Info on either side of Play. Track Details includes available lyrics and track-specific artwork. In the terminal, Left and Right choose playback controls, Down selects a similar track, and Page Up and Page Down scroll through the lyrics. Similar Albums shows recommended releases in a cover grid beneath the tracks. Similar Artists follows with portraits of artists that Navidrome associates with the album artist. Artist album lists show a centered portrait and biography excerpt above the albums, with a Similar Artists grid below.
 
-Library and Now Playing share one window by default. Click empty space in the transport bar to open Now Playing or return to the library. Click transport metadata to open Now Playing. On Mac, click the cover to enter mini mode and click it again to return. The Mac sidebar’s top-level icons stay accessible beside the player. The left sidebar has a visibility toggle. Next and History on the right open the queue to that view. Click the selected icon again to close it. Search, Settings, the command palette and Radio sit below Next and History on the right. Click Radio to start the selected station or hold it to choose a station for future clicks. Playback controls sit in the transport bar.
+Click empty space in the transport bar to open Now Playing or return to the library. Click transport metadata to open Now Playing. On Mac, click the cover to enter mini mode and click it again to return. The Mac sidebar’s top-level icons stay accessible beside the player. The left sidebar has a visibility toggle. Next and History on the right open the queue to that view. Click the selected icon again to close it. Search, Settings, the command palette and Radio sit below Next and History on the right. Click Radio to start the selected station or hold it to choose a station for future clicks. The Mac transport includes a track favorite button and opens Lyrics, Visualizer, Track Info and Similar Tracks in separate windows. In the album toolbar, the heart follows the queue actions. A checkmark opens Remove Download when the whole album is saved.
 A small chevron collapses the player back to the bottom; library selection and
 scroll positions stay in place. The artwork header and queue remain resizable;
 transport controls keep their horizontal alignment throughout the transition.
@@ -194,7 +197,7 @@ with its own 12-second time range and dBFS scale. These are sampled pre-volume P
 true-peak measurements or output-device loudness.
 
 The visualizer row's expand icon (or F7) shows just the visualizer; Escape restores
-the Now Playing layout. The transport tile raises the other window when using separate windows.
+the Now Playing layout.
 Mac uses the system UI font. **⌃⌘F** toggles the native Mac window's full-screen mode.
 
 Library is a sidebar heading with Artists, Albums and Tracks destinations.
@@ -213,17 +216,21 @@ Radio Stations is available in the queue’s Radio menu, Discover and the comman
 palette. Artist Mix and seed-based stations use a single chooser.
 In text mode, F6 or the column’s ≡ button opens View → View Options in the command palette. The Mac menu bar uses the same submenu. Unavailable options appear dimmed.
 
-Single-album pages keep tracks in release order. Other columns’ View Options buttons offer the same sort modes, direction,
-grouping and artwork options as the TUI for that kind of column. Show artwork
+Single-album pages keep tracks in release order. View Options puts sort and direction
+first, then layout and grouping, then visibility controls. Recently Played albums
+offer **Last played** (newest first). Choose **Reverse order** for oldest first. Show artwork
 defaults on and is remembered by column type across both presentations; playlists
 also have Group by album. Album columns default to **Grid**, including grouped downloads and playlists.
-Choose **List** in View Options for compact rows. In the Mac grid, Left and Right
+On the Mac, drag tracks or albums onto an editable Navidrome playlist in the sidebar or a playlist column.
+Use **Artwork Size** in View Options to resize grid covers and list thumbnails. Drag the slider on Mac, or highlight it and press Left or Right in the terminal. Artwork size and layout are saved by column type. **Reset View**, available in the command palette, the Mac View menu and mobile Settings, restores layout, sorting, grouping, artwork rendering, artwork visibility and size, compilation artist visibility and sidebar defaults across all libraries. It preserves the theme, library connections, audio settings, playback, queue, history and downloads.
+
+Choose **List** or **Grid** for album and artist listings. **Show artwork** controls thumbnails independently. Artwork is on by default in grids and album lists. Other lists start with artwork off. In the Mac grid, Left and Right
 move between covers, Up and Down move by row, and Return opens the selected album. On an artist’s page, the web search button appears below the portrait
 when a biography is unavailable. When a biography is available, open **…more**
 to find the same button in the reader. In the terminal, press Up from the first row and Enter to open the biography. The album page offers the biography button
-while availability is unknown and switches to web search after an unsuccessful lookup. Choose Google or DuckDuckGo in Search settings.
+while availability is unknown and switches to web search after an unsuccessful lookup. Choose Google or DuckDuckGo under Settings → Behavior.
 Album rows without artwork show a generic cover in the same square slot.
-Settings → Cache & Scanning shows per-library disk use, re-scan/cancel and clear
+Mac Settings → Caches shows per-library disk use, re-scan/cancel and clear
 controls. Both frontends share cached startup, weekly refresh and cache jobs.
 
 View → Reset View restores panel sizes. Artist, album and genre metadata links
@@ -251,14 +258,15 @@ current radio-station hierarchy. Bare letter keys jump within the focused column
 Textamp recalculates station availability from each Navidrome catalog when it loads or refreshes. Mood, genre and decade choices require two distinct matching tracks. AudioMuse mood choices are checked against the selected library when Mood Mix opens. Local and WebDAV libraries use playable files found during folder scanning and browsing. A WebDAV album folder can supply artwork in `cover.jpg`; embedded track artwork takes precedence during playback.
 
 Radio in the sidebar, Discover → Radio, and the queue’s Radio button all open the same Radio columns in the library workspace. Radio lists stations and station categories. One-time edits such as Shuffle, Twofer and Stretch live in Queue Tools. Artist Mix opens an artist chooser. On iPhone and iPad, search by name, add or remove artists, then tap Play Mix. Stations requiring an input open their controls immediately in the detail pane; selecting them does not start playback. Discover includes Radio, AI, Journey, Library Mix, random album playback and Go to Random Album.
-The fast-scroll alphabet index occupies a separate fitted strip, without
-covering track names. Library navigation dismisses discovery popups and their
+The alphabet index has its own strip beside eligible lists and grids. Library navigation dismisses discovery popups and their
 return targets.
 
 Native dialogs present search and adjacent result details, similar/related music,
 biographies, lyrics/analysis, sorting, output
 selection, library management and confirmations. Capability checks, cancellation,
 request identities and stale-response protection remain shared with the TUI.
+Library lists alternate subtle row backgrounds across themes, including when filtered or scrolled. The root sidebar, artwork grids, queue and history use uniform backgrounds.
+
 The brushed aluminum theme frames the Mac workspace in textured silver with an inset border. Mobile uses a narrower rim. The terminal uses flat silver surfaces and blue selections.
 The desktop remains experimental. See [desktop architecture and interactions](docs/DESKTOP.md)
 and [runtime boundaries](docs/RUNTIME.md). The complete TUI remains the default frontend.
@@ -274,17 +282,15 @@ label to select it. The command palette includes **Full-screen Visualizer** and
 **Full-screen Artwork**. Missing art shows a placeholder; resizing uses the
 existing artwork and visualizer renderers.
 
-Desktop Navidrome startup combines all music folders for the selected account.
-Switch Library labels individual folders as narrower scopes. Settings lists one
-connection per account and names its included folders. Settings → About displays
+Textamp displays one library per Navidrome account, including music from every
+server folder the account can access. The library switcher and cache settings use
+the saved account name. Settings → About displays
 the original colored ANSI logo.
 
 Textamp uses the system audio output. Select speakers or headphones in your OS
 sound settings; playback volume remains in the transport bar.
 
-⌘1 and ⌘3 show Library and Now Playing; ⌘2 toggles Play Queue. Separate windows are an optional saved
-choice in the Window menu and command palette. Both share one playback engine
-and queue. Shrinking Now Playing below 720 points wide or 520 points tall shows a
+⌘1 and ⌘3 show Library and Now Playing; ⌘2 toggles Play Queue. Shrinking Now Playing below 720 points wide or 520 points tall shows a
 mini-player with square artwork, title, artist, playback buttons and a seek slider;
 expanding restores metadata and visualizers. Play Queue is independent: its transport
 button opens a rising, resizable panel beside Library or Now Playing. View Options stays a fixed size.
@@ -377,8 +383,7 @@ on a second click. **:** or **Ctrl+P** opens the command palette. Available comm
   visible browse entries; **Search** controls external search services.
   Changes save automatically. Artwork settings apply to the active library.
 - **About** shows version, project and terminal information.
-- Multiple accounts and music folders are supported. A single-folder account
-  has no duplicate “All music” entry. Duplicate connections are rejected.
+- Each saved Navidrome account has one catalog and one cache entry. Duplicate connections are rejected.
 - Local paths accept `~/Music`. WebDAV uses the exact collection URL; redirects
   are not followed. Use HTTPS outside trusted networks.
 
@@ -438,8 +443,8 @@ list; their music remains available through Compilations and search. Various
 Artists releases remain compilations even when only one performer's tracks are
 present. Single-artist collections, such as greatest hits, stay with the performer
 when the album credit and complete track list agree. Ordinary
-albums with guest artists are not treated as compilations just for having guests.
-In a Compilations list, **All Tracks** includes the complete listed albums.
+albums with guest artists are not treated as compilations just for having guests. If Artist A owns an album and Artist B performs a track, the full album appears in both artists’ album lists under its original album credit. On another artist’s ordinary album, an explicit Richard D. James or solo alias credit (including a named remix such as “AFX slow mix”) links the whole album to James and the credited alias. Only the credited recordings appear in their track listings.
+Compilation lists start with **All Tracks**. Artist compilation views start with that artist’s tracks. **View Options → Show All Artists** reveals the other performers on the same releases, including in the artist’s All Tracks view.
 
 This grouping uses cached album and track metadata, not AI, and never changes
 your music tags. It is rebuilt on cache load and library refresh. Older caches
@@ -466,10 +471,10 @@ Search Google; Enter activates it. G searches directly in your default browser.
 No custom biography sidecars.
 
 Apple Music and YouTube searches are enabled by default; Spotify can be enabled
-in Search settings. The iOS overflow menu offers app-only searches. External search
+under Settings → Behavior. The iOS overflow menu offers app-only searches. External search
 uses visible details first, then the active artist or album column, then the playing
 track; commands are disabled without a music subject. All enabled services are
-available in the contextual palette. Search Apple Music uses ⌘⇧A on Apple keyboards or Ctrl+Shift+A in the desktop and terminal interfaces. On iOS, for a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. An ambiguous or missing match, or an unavailable catalog, falls back to the original search link. Music controls whether it displays search results after launch.
+available in the contextual palette. Search Apple Music uses ⌘⇧A on Apple keyboards or Ctrl+Shift+A in the desktop and terminal interfaces. On iOS, for a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Textamp cannot resolve an exact match, it sends the original query to the Music app.
 
 ## Radio and AudioMuse
 
@@ -511,7 +516,7 @@ Off hides analysis-dependent controls and cancels pending analysis work without
 stopping music. On permits attempts, not a guarantee that analysis is complete.
 Folder sources have no sonic toggle.
 
-**M** configures direct AudioMuse access for the selected account/music folder:
+**M** configures direct AudioMuse access for the selected Navidrome account:
 URL, username, password and AudioMuse music-server name. Its server-scoped
 analysis export (`/api/sync`) is required. The **audiomuse** sidebar offers labels,
 tempo, energy, key, analyzed tracks, Describe music and Search lyrics. CLAP and
@@ -549,7 +554,7 @@ albums, tracks, playlist metadata and ordered playlist contents (including repea
 The cached catalog opens immediately. Interrupted fills resume in the background
 when the library reopens. After a network catalog
 refresh, a cancellable background scan prepares ordered playlists and album
-covers, including playlist albums outside the selected music folder. It reuses
+covers, including albums referenced by playlists. It reuses
 unchanged playlist revisions and saved images. **Re-scan library now** also
 checks playlist contents with the server. Up to eight playlist requests and
 four artwork requests run concurrently. Local and WebDAV scans list the root
@@ -560,6 +565,11 @@ Saved data opens first. Metadata refreshes weekly while a library is in use;
 **F5** refreshes the current view. Server system lists query on opening. AudioMuse
 shares the weekly/manual policy and fetches changed records. Folder scans and
 changed AudioMuse metadata batches use up to four concurrent requests.
+
+Live Navidrome album collections, including Recently Added, update the selected
+library’s album and artist listings and local search. Opening an album in a
+collection also refreshes its tracks. These updates survive restart and leave
+the weekly full-library refresh schedule intact.
 
 The Subsonic / Navidrome connection form includes optional AudioMuse fields,
 so both connections can be checked and saved together. Leave the AudioMuse URL
@@ -577,7 +587,7 @@ cache** removes only that library's metadata/analysis; reopen or re-scan to rebu
 Shared artwork has a separately labelled clear control. Music and sign-ins stay
 untouched.
 
-Shared artwork, waveform and spectrogram caches live separately.
+Shared artwork, waveform and spectrogram caches live separately. When a waveform or spectrogram needs its own network transfer, Textamp streams up to 512 MiB per track into a temporary file. Analysis reads downloaded tracks and prepared playback files directly from disk, regardless of size.
 Renaming a library does not change its cache identity.
 XDG overrides are honored; macOS defaults are `~/Library/Application Support/textamp`
 for configuration/private credentials and `~/Library/Caches/textamp` for caches.
@@ -623,8 +633,9 @@ positions. Ordinary column browsing does not add history entries. Enter on a
 library item opens it without playback; double-click and explicit playback
 commands remain available.
 
-In the TUI, Tab and Shift-Tab move between panels; arrows navigate inside each
-panel. In the transport panel, Up/Down selects controls and Left/Right adjusts
+In the TUI, Tab and Shift-Tab move between panes. The Library and its columns share one Tab stop.
+Press Up from the first sidebar row to focus Show / Hide Library, then Enter to toggle it.
+Down returns to the sidebar rows. In Journey, use Up/Down between fields and Right from results to reach the action buttons. In Lyrics, Left/Right selects an action and Enter runs it. Left and Right move across column header controls. On the queue rail, select Playing Next or Listening History with the arrows and press Enter to open or close it. In the transport panel, Up/Down selects controls and Left/Right adjusts
 the focused slider. Settings opens in a centered popover that adapts to the terminal size.
 
 Settings values, command variants, queue tools and detail metadata use shared

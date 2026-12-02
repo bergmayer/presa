@@ -44,7 +44,7 @@ fn nav_state() -> AppState {
 }
 
 #[test]
-fn sidebar_has_no_outer_title_and_renders_disclosure_headings() {
+fn sidebar_shows_navigation_controls_and_disclosure_headings() {
     for provider in ["navidrome", "none", "folder"] {
         let mut state = nav_state();
         match provider {
@@ -80,16 +80,24 @@ fn sidebar_has_no_outer_title_and_renders_disclosure_headings() {
             .map(|x| buffer[(x, region.area.y)].symbol())
             .collect();
         assert!(
-            border.chars().all(|c| c == '━'),
-            "untitled sidebar border: {border}"
+            border.contains("◧ Library") && border.contains('‹'),
+            "{border}"
         );
+        assert_eq!(state.hit_regions.sidebar_toggle.unwrap().y, region.area.y);
+        assert_eq!(state.hit_regions.sidebar_back.unwrap().y, region.area.y);
+        let sidebar = textamp::app::sidebar::sidebar(&state);
         for (index, row) in state.category_rows().iter().enumerate() {
             if let CategoryRow::Header(label) = row {
                 let y = region.inner.y + index as u16;
                 let line: String = (region.inner.x..region.inner.right())
                     .map(|x| buffer[(x, y)].symbol())
                     .collect();
-                assert!(line.contains(&format!("▾ {label}")), "{provider}: {line}");
+                assert!(line.contains(*label), "{provider}: {line}");
+                assert_eq!(
+                    line.contains('▾'),
+                    textamp::app::sidebar::allows_disclosure(&sidebar, label),
+                    "{provider}: {line}"
+                );
             }
         }
     }
@@ -168,7 +176,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         if provider == "folder" {
             state.sources.active = ActiveSource::Folder("fixture".into());
         }
-        state.settings_state.page = textamp::app::state::SettingsPage::Audio;
+        state.settings_state.page = textamp::app::state::SettingsPage::Behavior;
         let rows = state.textamp_settings();
         assert_eq!(
             rows.contains(&TextampSetting::Transcode),
@@ -193,8 +201,6 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
 
         let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-        state.settings_state.page = textamp::app::state::SettingsPage::Services;
-        let rows = state.textamp_settings();
         for target in [
             SearchTarget::AppleMusic,
             SearchTarget::Spotify,

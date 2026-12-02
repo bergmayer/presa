@@ -14,6 +14,7 @@ pub enum ColumnControl {
     Add,
     DownloadAlbum,
     PlaylistEdit,
+    SavePlaylist,
     Options,
     Close,
 }
@@ -31,13 +32,7 @@ pub(crate) fn artist_mix(
     column: &BrowseColumn,
 ) -> Option<super::playback_controls::Control> {
     let artist = column.artist_header.as_ref()?;
-    if state.downloads.is_offline()
-        || !state
-            .sources
-            .active
-            .capabilities()
-            .supports(crate::library::capabilities::Feature::ArtistRadio)
-    {
+    if !super::sources::command_visible(state, &super::state::PaletteCommandKind::ArtistRadio) {
         return None;
     }
     Some(super::playback_controls::Control::new(
@@ -79,6 +74,9 @@ pub fn controls(state: &AppState, index: usize) -> Vec<ColumnControl> {
         }
         if super::sources::navidrome::playlist_edit::editable(state, column).is_some() {
             result.push(ColumnControl::PlaylistEdit);
+        }
+        if index == 1 && super::sources::audiomuse::description_results(state).is_some() {
+            result.push(ColumnControl::SavePlaylist);
         }
         if column.has_album_details() {
             result.push(ColumnControl::DownloadAlbum);
@@ -167,6 +165,9 @@ pub fn activate(
             state.tui_column_header = None;
             vec![SearchAction::ActivateListFilter.into()]
         }
+        ColumnControl::SavePlaylist => {
+            vec![super::sources::audiomuse::Command::PromptSavePlaylist.into()]
+        }
         ColumnControl::DownloadAlbum => {
             let Some(PlayAllRow::Album { rating_key, .. }) = state
                 .browse_nav()
@@ -227,7 +228,7 @@ pub fn activate(
         ColumnControl::Options => super::view_options::open_for_input(state),
         ColumnControl::Close => {
             state.tui_column_header = None;
-            crate::app::handlers::key_input::close_browse_column_at(state, index);
+            crate::app::browse_drill::close_browse_column_at(state, index);
             crate::app::tui_navigation::focus_root_after_close(state);
             vec![]
         }
@@ -239,7 +240,7 @@ pub fn activate(
                 return vec![];
             };
             let controls =
-                super::playback_controls::collection_controls(row, &column.ready_tracks());
+                super::playback_controls::for_column(row, column);
             let selected = if control == ColumnControl::Add {
                 2
             } else if next {
@@ -257,6 +258,7 @@ pub fn activate(
 pub use super::playback_controls::{DetailControl, QueuePlacement, TrackRange, track_action};
 
 /// Translate modifiers that terminal keyboard and mouse protocols can report.
+#[cfg(feature = "terminal-ui")]
 pub fn track_range(modifiers: crossterm::event::KeyModifiers) -> TrackRange {
     if modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
         TrackRange::Following

@@ -5,7 +5,10 @@ use crate::library::track::{Media, MediaPart, Track};
 use crate::navidrome::models as n;
 
 fn clean(s: String) -> String {
-    crate::util::sanitize_display_text(&s).into_owned()
+    match crate::util::sanitize_display_text(&s) {
+        std::borrow::Cow::Borrowed(_) => s,
+        std::borrow::Cow::Owned(cleaned) => cleaned,
+    }
 }
 impl Session {
     pub fn artist(&self, a: n::Artist) -> Artist {
@@ -75,6 +78,23 @@ impl Session {
             .map(|name| clean(name).trim().to_owned())
             .filter(|name| !name.is_empty() && seen.insert(name.clone()))
             .collect();
+        let mut performers: Vec<_> = t
+            .artists
+            .into_iter()
+            .map(|a| clean(a.name))
+            .filter(|name| !name.trim().is_empty())
+            .collect();
+        let joint_artists = if performers.len() > 1
+            && t.artist.as_deref().is_some_and(|display| {
+                !display.trim().is_empty()
+                    && performers
+                        .iter()
+                        .all(|name| !name.eq_ignore_ascii_case(display.trim()))
+            }) {
+            std::mem::take(&mut performers)
+        } else {
+            Vec::new()
+        };
         Track {
             view_count: t.play_count,
             parent_index: t.disc_number,
@@ -83,7 +103,6 @@ impl Session {
                 song_id: t.id.clone(),
             },
             rating_key: self.key(&t.id),
-            key: self.key(&t.id),
             title: clean(t.title),
             genres,
             parent_title: t.album.map(clean),
@@ -94,6 +113,21 @@ impl Session {
                 .or_else(|| t.artist.clone())
                 .map(clean),
             grandparent_rating_key: t.artist_id.map(|s| self.key(&s)),
+            joint_artists,
+            credited_artists: performers
+                .into_iter()
+                .chain(
+                    t.contributors
+                        .into_iter()
+                        .filter(|c| {
+                            c.role.eq_ignore_ascii_case("remixer")
+                                || c.role.eq_ignore_ascii_case("performer")
+                        })
+                        .map(|c| c.artist.name),
+                )
+                .filter(|name| Some(name) != t.artist.as_ref())
+                .map(clean)
+                .collect(),
             original_title: t.artist.map(clean),
             thumb: t.cover_art.map(|s| self.key(&s)),
             index: t.track,

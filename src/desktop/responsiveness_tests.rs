@@ -148,7 +148,7 @@ fn live_catalog_responsiveness() {
     let url = std::fs::read_to_string(ready).unwrap();
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
-    std::fs::write(paths.config_dir.join("config.toml"), format!("[default_navidrome]\nsource_id = \"fixture\"\n[[navidrome_sources]]\nid = \"fixture\"\nname = \"Fixture\"\nurl = \"{url}\"\nusername = \"fixture\"\n[ui]\ndesktop_separate_player = false\n")).unwrap();
+    std::fs::write(paths.config_dir.join("config.toml"), format!("[default_navidrome]\nsource_id = \"fixture\"\n[[navidrome_sources]]\nid = \"fixture\"\nname = \"Fixture\"\nurl = \"{url}\"\nusername = \"fixture\"\n")).unwrap();
     std::fs::write(
         paths.data_dir.join("navidrome-credentials.toml"),
         "fixture = \"fixture-password\"\n",
@@ -197,13 +197,12 @@ fn live_catalog_responsiveness() {
                 let started = Instant::now();
                 engine
                     .commands
-                    .send(Command::Select {
+                    .try_send(Command::Select {
                         target,
                         mode: browser::Selection::Single,
                         origin: browser::Origin::Keyboard,
                         intent: browser::Intent::Inspect,
                     })
-                    .await
                     .unwrap();
                 frame = wait(&mut updates, |s| {
                     s.navigation_serial > serial
@@ -218,16 +217,15 @@ fn live_catalog_responsiveness() {
             let started = Instant::now();
             engine
                 .commands
-                .send(Command::Palette(PaletteCommandKind::SetApplicationMode(
+                .try_send(Command::Palette(PaletteCommandKind::SetApplicationMode(
                     ApplicationMode::Text,
                 )))
-                .await
                 .unwrap();
             let preparing = wait(&mut updates, |s| s.presentation.pending().is_some()).await;
             let request = preparing.presentation.pending().unwrap();
             engine
                 .commands
-                .send(Command::TextViewport {
+                .try_send(Command::TextViewport {
                     identity: request.identity,
                     viewport: crate::text_mode::backend::Viewport {
                         metrics: crate::text_mode::backend::Metrics {
@@ -246,7 +244,6 @@ fn live_catalog_responsiveness() {
                         },
                     },
                 })
-                .await
                 .unwrap();
             let text = wait(&mut updates, |s| {
                 s.presentation.active() == Some(WindowedMode::Text) && s.text_frame.is_some()
@@ -262,18 +259,16 @@ fn live_catalog_responsiveness() {
             let started = Instant::now();
             engine
                 .commands
-                .send(Command::Palette(PaletteCommandKind::SetApplicationMode(
+                .try_send(Command::Palette(PaletteCommandKind::SetApplicationMode(
                     ApplicationMode::Gui,
                 )))
-                .await
                 .unwrap();
             let preparing = wait(&mut updates, |s| s.presentation.pending().is_some()).await;
             engine
                 .commands
-                .send(Command::PresentationReady(
+                .try_send(Command::PresentationReady(
                     preparing.presentation.pending().unwrap(),
                 ))
-                .await
                 .unwrap();
             let gui = wait(&mut updates, |s| {
                 s.presentation.active() == Some(WindowedMode::Gui) && s.columns.len() > 1

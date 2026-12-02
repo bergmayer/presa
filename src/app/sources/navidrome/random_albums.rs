@@ -40,6 +40,7 @@ fn load(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
         })
         .map_err(|error| format!("{error:#}"));
         Ok(vec![
+            NavAction::ReconcileObservations.into(),
             NavAction::RandomAlbumsLoaded { generation, result }.into(),
         ])
     });

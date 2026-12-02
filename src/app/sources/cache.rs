@@ -18,43 +18,70 @@ pub struct CacheLibrary {
 pub fn summaries(state: &AppState) -> Vec<CacheLibrary> {
     crate::app::sources::library_choices(state)
         .into_iter()
-        .map(|choice| {
-            let key = choice.artwork_key();
-            let metadata = state
-                .settings_state
-                .cache_entries
-                .iter()
-                .find(|(c, _)| c.artwork_key() == key)
-                .map(|(_, size)| match size {
-                    Ok(bytes) => crate::util::format_bytes(*bytes),
-                    Err(error) => error.clone(),
-                })
-                .unwrap_or_else(|| "Measuring…".into());
-            let artwork = key
-                .as_ref()
-                .and_then(|k| state.settings_state.artwork_cache_entries.get(k))
-                .map(|(count, bytes)| {
-                    format!("{count} images · {}", crate::util::format_bytes(*bytes))
-                })
-                .unwrap_or_else(|| "Measuring…".into());
-            let status = crate::app::sources::cache::status(&choice, state);
-            let running = crate::app::sources::cache::running(&choice, state);
-            let controls = super::options::cache_controls(&choice, state);
-            CacheLibrary {
-                choice,
-                metadata,
-                artwork,
-                status,
-                running,
-                controls,
+        .map(|choice| summary(state, choice))
+        .collect()
+}
+
+pub fn summary(state: &AppState, choice: LibraryChoice) -> CacheLibrary {
+    let key = choice.artwork_key();
+    let metadata = state
+        .settings_state
+        .cache_entries
+        .iter()
+        .find(|(c, _)| c.artwork_key() == key)
+        .map(|(_, size)| match size {
+            Ok(bytes) => crate::util::format_bytes(*bytes),
+            Err(error) => error.clone(),
+        })
+        .unwrap_or_else(|| "Measuring…".into());
+    let artwork = key
+        .as_ref()
+        .and_then(|k| state.settings_state.artwork_cache_entries.get(k))
+        .map(|(count, bytes)| format!("{count} images · {}", crate::util::format_bytes(*bytes)))
+        .unwrap_or_else(|| "Measuring…".into());
+    let status = crate::app::sources::cache::status(&choice, state);
+    let running = crate::app::sources::cache::running(&choice, state);
+    let controls = super::options::cache_controls(&choice, state);
+    CacheLibrary {
+        choice,
+        metadata,
+        artwork,
+        status,
+        running,
+        controls,
+    }
+}
+
+pub fn last_full_sync(state: &AppState, key: &str) -> String {
+    let timestamp = state
+        .settings_state
+        .catalog_sync_times
+        .get(key)
+        .and_then(|t| time::OffsetDateTime::from_unix_timestamp((*t).try_into().ok()?).ok());
+    timestamp
+        .map(|utc| {
+            let local = utc
+                .to_offset(time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC));
+            format!(
+                "{} at {:02}:{:02}",
+                local.date(),
+                local.hour(),
+                local.minute()
+            )
+        })
+        .unwrap_or_else(|| {
+            if state.settings_state.cache_task.is_some() {
+                "Checking…".into()
+            } else {
+                "No full sync recorded".into()
             }
         })
-        .collect()
 }
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub folder_radio: Option<crate::library::tree::FolderRadio>,
+    pub removed_folder_tracks: std::collections::HashSet<String>,
     pub updated: u64,
     pub warning: Option<String>,
 }
@@ -62,6 +89,7 @@ impl ScanResult {
     fn fresh(warning: Option<String>) -> Self {
         Self {
             folder_radio: None,
+            removed_folder_tracks: Default::default(),
             updated: crate::library::cache::now(),
             warning,
         }
@@ -75,6 +103,16 @@ pub enum Work {
     Idle,
     Cleared,
 }
+impl ScanState {
+    pub(crate) fn worker_failed(&mut self, failure: &crate::app::tasks::WorkerFailure) {
+        if matches!(&self.work, Work::Scan(task) | Work::Warm(task) | Work::Clear(task) if failure.owns(task))
+        {
+            self.work = Work::Idle;
+            self.message = failure.message.clone();
+        }
+    }
+}
+
 impl Work {
     fn scan_task(&self) -> Option<&TaskLease> {
         match self {
@@ -170,8 +208,6 @@ pub(super) fn warm_catalog(state: &mut AppState, tx: &mpsc::Sender<Event>) {
     };
     let choice = LibraryChoice::Navidrome {
         source: session.source.clone(),
-        folder: session.client.folder.clone(),
-        name: String::new(),
     };
     let Some(key) = scope(&choice) else { return };
     if state
@@ -265,8 +301,8 @@ pub fn clear(choice: LibraryChoice, state: &mut AppState, tx: &mpsc::Sender<Even
     let tx = tx.clone();
     let task = crate::app::tasks::spawn_blocking(move || {
         let result = choice
-            .cache_store()
-            .and_then(|store| store.clear())
+            .cache_stores()
+            .and_then(|stores| stores.iter().map(|store| store.clear()).sum())
             .map_err(|e| e.to_string());
         let _ = tx.blocking_send(Event::Effect(
             SettingsAction::SourceCacheCleared {
@@ -375,29 +411,52 @@ async fn rescan(
     match choice {
         LibraryChoice::Folder(source) => {
             let ticket = store.ticket(KEY);
-            if !manual {
-                let read = ticket.clone();
-                if let Some(hit) =
-                    crate::app::tasks::spawn_blocking(move || read.read::<Tree>(REFRESH_INTERVAL))
-                        .await??
-                        .filter(|hit| !hit.stale && hit.value.radio.is_some())
-                {
-                    return Ok(ScanResult {
-                        folder_radio: hit.value.radio,
-                        updated: hit.timestamp,
-                        warning: None,
-                    });
+            let read = ticket.clone();
+            let cached = if manual {
+                None
+            } else {
+                crate::app::tasks::spawn_blocking(move || read.read::<Tree>(REFRESH_INTERVAL))
+                    .await??
+                    .filter(|hit| {
+                        !hit.stale
+                            && (hit.value.radio.is_some()
+                                || matches!(
+                                    source.location,
+                                    crate::library::FolderLocation::Webdav { .. }
+                                ))
+                    })
+            };
+            let reader = store.clone();
+            let mut known =
+                crate::app::tasks::spawn_blocking(move || reader.observed_radio()).await??;
+            if let Some(hit) = cached {
+                if let Some(scanned) = hit.value.radio {
+                    known.albums.extend(scanned.albums);
                 }
+                return Ok(ScanResult {
+                    folder_radio: Some(known),
+                    updated: hit.timestamp,
+                    ..ScanResult::fresh(None)
+                });
             }
-            let tree = crate::library::tree::scan(source).await?;
-            let folder_radio = tree.radio.clone();
-            crate::app::tasks::spawn_blocking(move || ticket.write(&tree)).await??;
-            return Ok(ScanResult {
-                folder_radio,
-                ..ScanResult::fresh(None)
-            });
+            let (tree, removed) = crate::library::tree::scan_observed(source, &known).await?;
+            crate::app::tasks::spawn_blocking(move || {
+                let radio = store.update_radio(|radio| {
+                    radio.remove_paths(&removed);
+                    if let Some(scanned) = &tree.radio {
+                        radio.albums.extend(scanned.albums.clone());
+                    }
+                })?;
+                ticket.write(&tree)?;
+                Ok(ScanResult {
+                    folder_radio: Some(radio),
+                    removed_folder_tracks: removed,
+                    ..ScanResult::fresh(None)
+                })
+            })
+            .await?
         }
-        LibraryChoice::Navidrome { source, folder, .. } => {
+        LibraryChoice::Navidrome { source } => {
             let ticket = store.ticket("catalog");
             let analysis_ticket = analysis
                 .as_ref()
@@ -417,7 +476,7 @@ async fn rescan(
                 client: crate::navidrome::Client::new(
                     source,
                     crate::util::SecretString::from(password.as_str()),
-                    source.canonical_folder(folder.clone()),
+                    None,
                 )?,
                 extensions: Default::default(),
             };
@@ -431,6 +490,7 @@ async fn rescan(
             let save_catalog = crate::app::tasks::spawn_blocking(move || {
                 let timestamp = crate::library::cache::now();
                 ticket.write_at(&catalog, timestamp)?;
+                navidrome::observations::compact(&store, catalog.observed_before);
                 catalog.prepare().save_browse(Some(browse), timestamp);
                 Ok::<_, anyhow::Error>(())
             });
@@ -626,20 +686,24 @@ mod tests {
     #[tokio::test]
     async fn reading_a_fresh_tree_does_not_extend_its_weekly_refresh_deadline() {
         let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("music");
+        std::fs::create_dir(&music).unwrap();
         let source = FolderSource {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Offline".into(),
             location: FolderLocation::Local {
-                path: root.path().join("missing"),
+                path: music.clone(),
             },
         };
+        let tree = crate::library::tree::scan(&source).await.unwrap();
+        std::fs::remove_dir(music).unwrap();
         let choice = LibraryChoice::Folder(source);
         let stored = crate::library::cache::now() - 6 * 24 * 3600;
         choice
             .cache_store()
             .unwrap()
             .ticket(KEY)
-            .write_at(&Tree::default(), stored)
+            .write_at(&tree, stored)
             .unwrap();
         let result = rescan(&choice, None, false).await.unwrap();
         assert_eq!(result.updated, stored);

@@ -1,8 +1,10 @@
 //! Desktop composition: restrained native chrome around the column browser.
 use super::catalog::ControlTooltip as _;
 use super::*;
+use crate::app::sources::navidrome::{NavAction, commands::Command as FavoriteCommand};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{
     Collapsible, Disableable, Icon, Selectable, Sizable, TitleBar,
     avatar::Avatar,
@@ -142,10 +144,15 @@ fn playback_menu(
     if !control.has_next() {
         return button.into_any_element();
     }
-    let choices = [Variant::Primary, Variant::Next].map(|variant| {
-        let (label, actions) = control.resolve(variant);
-        (label.to_owned(), actions.to_vec())
-    });
+    let mut choices = [Variant::Primary, Variant::Next]
+        .map(|variant| {
+            let (label, actions) = control.resolve(variant);
+            (label.to_owned(), actions.to_vec())
+        })
+        .to_vec();
+    if let Some((label, actions)) = &control.alternate {
+        choices.insert(1, (label.clone(), actions.as_ref().clone()));
+    }
     button
         .context_menu(move |mut menu, _, _| {
             for (label, actions) in &choices {
@@ -172,6 +179,7 @@ struct ColumnViewport {
     page_scroll: Option<ScrollHandle>,
     owner: WeakEntity<Desktop>,
     column: usize,
+    grid: crate::app::view_options::AlbumGrid,
 }
 impl UniformListDecoration for ColumnViewport {
     fn compute(
@@ -191,14 +199,71 @@ impl UniformListDecoration for ColumnViewport {
             range.start = (to_row(viewport.top()).floor().max(0.) as usize).min(item_count);
             range.end = (to_row(viewport.bottom()).ceil().max(0.) as usize).min(item_count);
         }
+        let animate_grid = self.grid.columns > 1 && !cx.reduce_motion();
         let _ = self.owner.update(cx, |this, cx| {
             if let Some(column) = this.snapshot.columns.get(self.column) {
-                if this
-                    .grid_widths
-                    .insert(column.identity.clone(), bounds.size.width)
-                    != Some(bounds.size.width)
-                {
-                    cx.notify();
+                let header = super::filter::header_count(&this.snapshot, self.column);
+                let band = range.start.saturating_sub(header);
+                let anchor = self.grid.start(band);
+                let now = std::time::Instant::now();
+                let width = f32::from(bounds.size.width);
+                let columns = if column.grid_artwork_size == 0 {
+                    super::filter::columns_for_width(width)
+                } else {
+                    ((width / (64. + column.grid_cover_size())) as usize).max(1)
+                };
+                let layout = this.grid_layouts.entry(column.identity.clone());
+                let (changed, pending, columns) = match layout {
+                    std::collections::hash_map::Entry::Vacant(entry) => (
+                        true,
+                        false,
+                        entry
+                            .insert(super::motion::GridLayout::new(
+                                bounds.size.width,
+                                columns,
+                                now,
+                            ))
+                            .columns,
+                    ),
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let layout = entry.get_mut();
+                        let (changed, pending) = layout.observe(
+                            bounds.size.width,
+                            columns,
+                            self.grid,
+                            anchor,
+                            animate_grid,
+                            now,
+                        );
+                        (changed, pending, layout.columns)
+                    }
+                };
+                if changed || pending {
+                    // The measurement runs in prepaint. Invalidate the owner
+                    // on the next frame so this frame cannot consume the update.
+                    let owner = self.owner.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = owner.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                if self.grid.columns > 1 && columns != self.grid.columns {
+                    let new_grid = crate::app::view_options::AlbumGrid {
+                        columns,
+                        ..self.grid
+                    };
+                    let scroll = self.page_scroll.clone().or_else(|| {
+                        this.scroll_handles
+                            .get(&column.identity)
+                            .map(|handle| handle.0.borrow().base_handle.clone())
+                    });
+                    if let Some(scroll) = scroll {
+                        let diff = band as f32 - new_grid.band(anchor) as f32;
+                        let offset = scroll.offset();
+                        scroll.set_offset(point(
+                            offset.x,
+                            (offset.y + row_height * diff).min(px(0.)),
+                        ));
+                    }
                 }
             }
             if let Some(column) = this.snapshot.columns.get(self.column)
@@ -238,18 +303,25 @@ impl UniformListDecoration for ColumnViewport {
                 }
                 return;
             }
-            if super::filter::indices(&this.snapshot, self.column).is_some() {
-                return;
-            }
             if let Some(column) = this.snapshot.columns.get(self.column) {
                 let header = super::filter::header_count(&this.snapshot, self.column);
-                let grid = this.grid(&this.snapshot, self.column);
+                let grid = self.grid;
                 let range = grid.start(range.start.saturating_sub(header))
                     ..grid
                         .start(range.end.saturating_sub(header))
                         .min(column.rows.len());
+                let indices = super::filter::indices(&this.snapshot, self.column);
+                let rows: Vec<_> = range
+                    .filter_map(|display| {
+                        let index = match indices {
+                            Some(indices) => *indices.get(display)?,
+                            None => display,
+                        };
+                        Some((index, column.rows.get(index)?.key.clone()))
+                    })
+                    .collect();
                 let visible = (
-                    range.clone(),
+                    rows.clone(),
                     column.rows.len(),
                     this.snapshot.art_generation,
                 );
@@ -259,7 +331,7 @@ impl UniformListDecoration for ColumnViewport {
                         generation: this.snapshot.generation,
                         column: self.column,
                         identity: column.identity.clone(),
-                        range,
+                        rows,
                     });
                 }
             }
@@ -304,6 +376,15 @@ pub(super) fn breadcrumb_items(snapshot: &Snapshot) -> Vec<(String, Option<usize
 }
 
 impl Desktop {
+    fn drop_on_playlist(&mut self, drag: &PlaylistDrag, key: String, cx: &mut Context<Self>) {
+        if self.engine.commands.try_send(drag.add_to(key)).is_err() {
+            self.snapshot.status =
+                "Could not add to playlist. Restart Textamp and try again.".into();
+            self.snapshot.error = Some(self.snapshot.status.clone());
+            cx.notify();
+        }
+    }
+
     fn command_button(
         &self,
         id: String,
@@ -361,7 +442,7 @@ impl Desktop {
                     .size_full()
                     .pr_3()
                     .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                        if !this.snapshot.separate_player && this.overlay.id().is_some() {
+                        if this.overlay.id().is_some() {
                             window.close_dialog(cx);
                             cx.stop_propagation();
                         }
@@ -397,8 +478,7 @@ impl Desktop {
     }
 
     fn sidebar_expanded(&self) -> bool {
-        self.snapshot.sheet_browser
-            || (self.sidebar_visible && (!self.sheet_open() || self.snapshot.separate_player))
+        self.snapshot.sheet_browser || (self.sidebar_visible && (!self.sheet_open()))
     }
 
     fn sidebar(
@@ -479,14 +559,23 @@ impl Desktop {
                     SidebarMenu::new()
                         .collapsed(compact)
                         .child(item)
-                        .render(index, window, cx)
+                        .render(
+                            SharedString::from(format!("sidebar-header:{}", row.label)),
+                            window,
+                            cx,
+                        )
                         .into_any_element(),
                 );
                 continue;
             }
             let playlist = row.playlist_key.clone().map(|key| (key, row.label.clone()));
+            let drop_playlist = row.playlist_key.clone().filter(|key| {
+                self.snapshot.context_policy.server_playlists
+                    && self.snapshot.writable_playlists.contains(key)
+            });
             let item = SidebarMenuItem::new(row.label.clone())
-                .bg(cx.theme().sidebar)
+                .text_color(cx.theme().sidebar_foreground)
+                .when(drop_playlist.is_none(), |item| item.bg(cx.theme().sidebar))
                 .icon(super::sidebar::icon(row))
                 .active(self.snapshot.sidebar_cursor.map_or(row.active, |cursor| {
                     cursor == index && !self.rapid_navigation
@@ -528,12 +617,24 @@ impl Desktop {
                             row.h(px(28. * progress)).overflow_hidden()
                         })
                     })
-                    .child(
-                        SidebarMenu::new()
-                            .collapsed(compact)
-                            .child(item)
-                            .render(index, window, cx),
-                    )
+                    .when_some(drop_playlist, |row, key| {
+                        row.rounded_md()
+                            .drag_over::<PlaylistDrag>(|style, _, _, cx| {
+                                style.bg(cx.theme().primary.opacity(0.22))
+                            })
+                            .on_drop(cx.listener(move |this, drag: &PlaylistDrag, _, cx| {
+                                cx.stop_propagation();
+                                this.drop_on_playlist(drag, key.clone(), cx);
+                            }))
+                    })
+                    .child(SidebarMenu::new().collapsed(compact).child(item).render(
+                        SharedString::from(format!(
+                            "sidebar-destination:{}",
+                            row.playlist_key.as_deref().unwrap_or(&row.label)
+                        )),
+                        window,
+                        cx,
+                    ))
                     .into_any_element(),
             );
         }
@@ -694,16 +795,6 @@ impl Desktop {
                 });
             }))
             .into_any_element()
-    }
-    pub(super) fn workspace(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        if self.snapshot.player.active {
-            return self.now_playing(cx).into_any_element();
-        }
-        self.library_workspace(window, cx).0
     }
 
     pub(super) fn submit_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -882,7 +973,7 @@ impl Desktop {
             .bg(cx.theme().sidebar)
             .child(
                 div()
-                    .h(px(36.))
+                    .h(super::theme::COLUMN_HEADER_HEIGHT)
                     .flex_none()
                     .flex()
                     .items_center()
@@ -920,7 +1011,16 @@ impl Desktop {
                     .when(sidebar_progress > 0.6, |header| {
                         header
                             .pr(px(7.))
-                            .child(div().flex_1().overflow_hidden().text_sm().child("Library"))
+                            .child(
+                                div()
+                                    .debug_selector(|| "library-heading".into())
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_size(super::theme::COLUMN_HEADER_FONT_SIZE)
+                                    .line_height(super::theme::COLUMN_HEADER_LINE_HEIGHT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Library"),
+                            )
                             .when(self.sheet_open(), |header| {
                                 header.child(self.navigation_back_button(drilled, cx))
                             })
@@ -1206,7 +1306,7 @@ impl Desktop {
                     )
                     .width
             };
-            let full_width = measure(&title, px(12.));
+            let full_width = measure(&title, super::theme::COLUMN_HEADER_FONT_SIZE);
             let compact = available > px(0.) && full_width > available;
             let heading = if compact {
                 browser::compact_heading(&title)
@@ -1216,10 +1316,14 @@ impl Desktop {
             let width = if heading == title {
                 full_width
             } else {
-                measure(heading, px(12.))
+                measure(heading, super::theme::COLUMN_HEADER_FONT_SIZE)
             };
             let shrink = compact && column_snapshot.named_heading && width > available;
-            let font_size = if shrink { px(11.) } else { px(12.) };
+            let font_size = if shrink {
+                px(11.)
+            } else {
+                super::theme::COLUMN_HEADER_FONT_SIZE
+            };
             let width = if shrink {
                 measure(heading, font_size)
             } else {
@@ -1272,21 +1376,19 @@ impl Desktop {
             };
             let slots = (f32::from(viewport) / column_snapshot.row_height()).ceil() as usize;
             let grid = self.grid(&self.snapshot, index);
-            let reflow = window.use_keyed_state(
-                SharedString::from(format!(
-                    "grid-reflow-{}-{}",
-                    self.snapshot.generation, column_snapshot.identity
-                )),
-                cx,
-                |_, _| crate::ui::motion::GridReflow::default(),
-            );
-            let opacity = reflow.update(cx, |motion, _| {
-                motion.sample(grid.columns, std::time::Instant::now())
-            });
-            let opacity = if cx.reduce_motion() { 1. } else { opacity };
-            if opacity < 1. {
+            let reflow = self
+                .grid_layouts
+                .get(&column_snapshot.identity)
+                .filter(|_| !cx.reduce_motion() && grid.columns > 1)
+                .and_then(|layout| {
+                    layout
+                        .reflow(std::time::Instant::now())
+                        .map(|motion| (layout.width, motion))
+                });
+            if reflow.is_some() {
                 window.request_animation_frame();
             }
+            let grid_row_height = px(column_snapshot.row_height());
             let bands = if entry_count == 0 {
                 0
             } else {
@@ -1329,9 +1431,31 @@ impl Desktop {
                                                 .filter_map(|pos| {
                                                     super::filter::row(&this.snapshot, index, pos)
                                                         .map(|raw| {
-                                                            this.browser_row(
+                                                            let tile = this.browser_row(
                                                                 index, raw, None, window, cx,
-                                                            )
+                                                            );
+                                                            if let Some((
+                                                                width,
+                                                                (motion, remaining),
+                                                            )) = reflow
+                                                            {
+                                                                let (offset, opacity) = motion
+                                                                    .tile_offset(
+                                                                        pos,
+                                                                        width,
+                                                                        grid_row_height,
+                                                                        remaining,
+                                                                    );
+                                                                div()
+                                                                    .relative()
+                                                                    .left(offset.x)
+                                                                    .top(offset.y)
+                                                                    .opacity(opacity)
+                                                                    .child(tile)
+                                                                    .into_any_element()
+                                                            } else {
+                                                                tile
+                                                            }
                                                         })
                                                 }),
                                         )
@@ -1356,10 +1480,11 @@ impl Desktop {
                 page_scroll: shared_scroll.then(|| page_scroll.clone()),
                 owner: cx.entity().downgrade(),
                 column: index,
+                grid,
             })
             .h_full()
             .when(!shared_scroll, |list| list.track_scroll(&scroll));
-            let rail_height = scroll.viewport_bounds().size.height;
+            let rail_height = viewport;
             let rail_columns = if rail_height > px(0.) && rail_height < px(224.) {
                 4
             } else if rail_height > px(0.) && rail_height < px(448.) {
@@ -1367,19 +1492,14 @@ impl Desktop {
             } else {
                 1
             };
-            let rail_rows = 28_u16.div_ceil(rail_columns);
+            let rail_rows = (column_snapshot.alphabet.len() as u16)
+                .div_ceil(rail_columns)
+                .max(1);
             let letter_height = if rail_height > px(0.) {
                 ((rail_height - px(8.)) / rail_rows as f32).max(px(1.))
             } else {
                 px(22.)
             };
-            let show_index = !shared_scroll
-                && !self.snapshot.filter.active
-                && column_snapshot.alphabet_ascending.is_some()
-                && self
-                    .letter_shortcuts
-                    .as_ref()
-                    .is_some_and(|(key, _)| key == &column_snapshot.identity);
             let body = div()
                 .relative()
                 .flex()
@@ -1396,93 +1516,6 @@ impl Desktop {
                         .py_1()
                         .child(list),
                 )
-                .when(show_index, |body| {
-                    let generation = self.snapshot.generation;
-                    let identity = column_snapshot.identity.clone();
-                    let hover_identity = identity.clone();
-                    body.child(
-                        div()
-                            .id(SharedString::from(format!("alphabet-rail-{index}")))
-                            .debug_selector(move || format!("alphabet-rail-{index}"))
-                            .absolute()
-                            .top_0()
-                            .right(px(12.))
-                            .occlude()
-                            .w(px(8. + 24. * rail_columns as f32))
-                            .h_full()
-                            .flex_none()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().muted)
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
-                                if let Some((key, until)) = this
-                                    .letter_shortcuts
-                                    .as_mut()
-                                    .filter(|(key, _)| key == &hover_identity)
-                                {
-                                    let _ = key;
-                                    *until = std::time::Instant::now()
-                                        + if *hovered {
-                                            std::time::Duration::from_secs(3600)
-                                        } else {
-                                            std::time::Duration::from_millis(1400)
-                                        };
-                                }
-                            }))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .when(rail_columns > 1, |rail| {
-                                        rail.grid().grid_cols(rail_columns)
-                                    })
-                                    .items_start()
-                                    .py_1()
-                                    .pl_1()
-                                    .children(
-                                        (if column_snapshot.alphabet_ascending == Some(false) {
-                                            "ZYXWVUTSRQPONMLKJIHGFEDCBA#%"
-                                        } else {
-                                            "%#ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                        })
-                                        .chars()
-                                        .map(|letter| {
-                                            let identity = identity.clone();
-                                            Button::new(SharedString::from(format!(
-                                                "jump-{index}-{letter}"
-                                            )))
-                                            .debug_selector(move || {
-                                                format!("jump-{index}-{letter}")
-                                            })
-                                            .ghost()
-                                            .xsmall()
-                                            .label(letter.to_string())
-                                            .flex_1()
-                                            .min_h_0()
-                                            .h(letter_height)
-                                            .text_size(px(11.))
-                                            .line_height(px(12.))
-                                            .py_0()
-                                            .w(px(24.))
-                                            .tooltip(format!("Go to {letter}"))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                let _ = this.engine.commands.try_send(
-                                                    Command::JumpLetter {
-                                                        generation,
-                                                        column: index,
-                                                        identity: identity.clone(),
-                                                        letter,
-                                                        second: false,
-                                                    },
-                                                );
-                                            }))
-                                        }),
-                                    ),
-                            ),
-                    )
-                })
                 .child(div().relative().w(px(12.)).h_full().flex_none().when(
                     content_overflows && !shared_scroll,
                     |rail| {
@@ -1611,6 +1644,77 @@ impl Desktop {
             } else {
                 body.into_any_element()
             };
+            let body = if column_snapshot.alphabet.is_empty() {
+                body
+            } else {
+                let generation = self.snapshot.generation;
+                let identity = column_snapshot.identity.clone();
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("alphabet-rail-{index}")))
+                            .debug_selector(move || format!("alphabet-rail-{index}"))
+                            .occlude()
+                            .w(px(8. + 24. * rail_columns as f32))
+                            .h_full()
+                            .flex_none()
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .when(rail_columns > 1, |rail| {
+                                        rail.grid().grid_cols(rail_columns)
+                                    })
+                                    .items_start()
+                                    .py_1()
+                                    .pl_1()
+                                    .children(column_snapshot.alphabet.iter().copied().map(
+                                        |letter| {
+                                            let identity = identity.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "jump-{index}-{letter}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("jump-{index}-{letter}")
+                                            })
+                                            .ghost()
+                                            .xsmall()
+                                            .label(letter.to_string())
+                                            .flex_1()
+                                            .min_h_0()
+                                            .h(letter_height)
+                                            .text_size(px(11.))
+                                            .line_height(px(12.))
+                                            .py_0()
+                                            .w(px(24.))
+                                            .tooltip(format!("Go to {letter}"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.engine.commands.try_send(
+                                                    Command::JumpLetter {
+                                                        generation,
+                                                        column: index,
+                                                        identity: identity.clone(),
+                                                        letter,
+                                                        second: false,
+                                                    },
+                                                );
+                                            }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            };
             let column = div()
                 .debug_selector(move || format!("browser-column-{index}"))
                 .size_full()
@@ -1620,7 +1724,8 @@ impl Desktop {
                 .child(
                     div()
                         .flex_none()
-                        .h(super::theme::column_header_height(self.snapshot.theme))
+                        .h(super::theme::COLUMN_HEADER_HEIGHT)
+                        .relative()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1629,7 +1734,17 @@ impl Desktop {
                         .bg(cx.theme().muted.opacity(0.35))
                         .when(
                             self.snapshot.theme != crate::app::theme::ThemeName::BrushedAluminum,
-                            |header| header.border_b_1().border_color(cx.theme().border),
+                            |header| {
+                                header.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right(px(12.))
+                                        .h(px(1.))
+                                        .bg(cx.theme().border),
+                                )
+                            },
                         )
                         .child(
                             if self.snapshot.filter.active && self.snapshot.filter.column == index {
@@ -1659,6 +1774,7 @@ impl Desktop {
                                         )
                                     })
                                     .text_size(font_size)
+                                    .line_height(super::theme::COLUMN_HEADER_LINE_HEIGHT)
                                     .font_weight(heading_style.font_weight)
                                     .flex_1()
                                     .min_w_0()
@@ -1697,13 +1813,34 @@ impl Desktop {
                         .when(column_snapshot.album_page.is_none(), |header| {
                             header.children(self.column_action_buttons(index, column_snapshot, cx))
                         })
-                        .when_some(column_snapshot.album_page.as_ref(), |header, (_, page)| {
+                        .when_some(column_snapshot.album_page.as_ref(), |header, (key, page)| {
                             let mut header = header.children(
                                 self.column_action_buttons(index, column_snapshot, cx)
                                     .into_iter()
                                     .skip(1),
                             );
-                            if let Some(download) = page.controls.iter().find(|control| {
+                            let album = key.clone();
+                            let generation = self.snapshot.generation;
+                            let favorite = column_snapshot.album_favorite;
+                            header = header.child(Button::new(("album-favorite",index)).debug_selector(move||format!("album-favorite-{index}")).ghost().small().icon(Icon::new(Glyph::Heart))
+                                .selected(favorite == Some(true)).disabled(favorite.is_none())
+                                .tooltip(if favorite == Some(true) {"Unfavorite Album"} else {"Favorite Album"})
+                                .accessibility_label("Toggle Album Favorite")
+                                .on_click(cx.listener(move |this,_,_,_| {
+                                    let _ = this.engine.commands.try_send(Command::GuardedActions {generation,target:None, actions:vec![NavAction::Command(FavoriteCommand::StarAlbum {key:album.clone(),starred:favorite==Some(false)}).into()]});
+                                })));
+                            if column_snapshot.downloaded {
+                                let commands=self.engine.commands.clone();
+                                let key=key.clone();
+                                header=header.child(Button::new(("album-downloaded",index)).debug_selector(move||format!("album-downloaded-{index}")).ghost().small().icon(Icon::new(Glyph::CircleCheck))
+                                    .tooltip("Downloaded").accessibility_label("Downloaded Album")
+                                    .dropdown_menu_with_anchor(gpui::Anchor::BottomRight,move |menu,_,_| {
+                                        let commands=commands.clone(); let key=key.clone();
+                                        menu.item(PopupMenuItem::new("Remove Download").on_click(move |_,_,_|{
+                                            let _=commands.try_send(Command::GuardedActions{generation,target:None,actions:vec![crate::app::action::SystemAction::Downloads(crate::app::downloads::Command::RemoveAlbum(key.clone())).into()]});
+                                        }))
+                                    }));
+                            } else if let Some(download) = page.controls.iter().find(|control| {
                                 matches!(
                                     control.actions.first(),
                                     Some(crate::app::Action::System(
@@ -1788,15 +1925,7 @@ impl Desktop {
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .opacity(opacity)
-                        .child(body),
-                );
+                .child(div().flex_1().min_h_0().flex().flex_col().child(body));
             if single {
                 return column.into_any_element();
             }
@@ -2228,9 +2357,10 @@ impl Desktop {
             return div().into_any_element();
         };
         let caption = crate::app::view_options::album_caption(&item.title, item.year);
-        let below = data.artwork_visible && item.kind == browser::Kind::Album && data.album_grid;
-        let caption = if below && let Some(width) = self.grid_widths.get(&data.identity) {
-            let available = *width / self.grid_columns_for(&self.snapshot, column) as f32 - px(8.);
+        let below =
+            matches!(item.kind, browser::Kind::Album | browser::Kind::Artist) && data.album_grid;
+        let caption = if below && let Some(layout) = self.grid_layouts.get(&data.identity) {
+            let available = layout.width / layout.columns as f32 - px(8.);
             let mut style = window.text_style();
             style.font_family = cx.theme().font_family.clone();
             let fits = |line: &str| {
@@ -2262,9 +2392,14 @@ impl Desktop {
         let cover_size = if queue_row {
             32.
         } else if data.album_grid {
-            browser::GRID_COVER_SIZE
+            self.grid_layouts
+                .get(&data.identity)
+                .map_or(data.grid_cover_size(), |layout| {
+                    data.grid_cover_size()
+                        .min((f32::from(layout.width) / layout.columns as f32 - 8.).max(24.))
+                })
         } else {
-            crate::ui::layout::SMALL_ARTWORK
+            data.list_cover_size()
         };
         let row_image =
             if data.artwork_visible && !(data.album_grid && item.kind == browser::Kind::Folder) {
@@ -2276,13 +2411,17 @@ impl Desktop {
         let download_action = item.download_action;
         let cancel_target = target.clone();
         let cancel_sender = self.engine.commands.clone();
-        let subtitle = item.download_status.clone().unwrap_or_else(|| {
-            data.tracks
-                .get(row)
-                .filter(|_| item.kind == browser::Kind::Track)
-                .map(|t| format!("{} · {}", t.track_artist(), t.album_name()))
-                .unwrap_or_default()
-        });
+        let subtitle = item
+            .download_status
+            .clone()
+            .or_else(|| item.album_track_subtitle.clone())
+            .unwrap_or_else(|| {
+                data.tracks
+                    .get(row)
+                    .filter(|_| item.kind == browser::Kind::Track)
+                    .map(|t| format!("{} · {}", t.track_artist(), t.album_name()))
+                    .unwrap_or_default()
+            });
         let editable_playlist = data.editable_playlist;
         let editing = data.playlist_editing;
         let checked = data.selected_set.contains(&row);
@@ -2332,6 +2471,58 @@ impl Desktop {
         let focused = column == browser::PLAYER_QUEUE
             || (self.snapshot.sidebar_cursor.is_none() && column == self.snapshot.focused_column);
         let kind = item.kind;
+        let drag = if !queue
+            && !pending
+            && self.snapshot.context_policy.server_playlists
+            && matches!(kind, browser::Kind::Album | browser::Kind::Track)
+        {
+            use crate::app::sources::navidrome::playlist_edit::Addition;
+            let indices: Vec<_> = if data.selected_set.contains(&row) {
+                data.selected_set.iter().copied().collect()
+            } else {
+                vec![row]
+            };
+            let keys: Vec<_> = indices
+                .iter()
+                .filter_map(|index| {
+                    data.rows
+                        .get(*index)
+                        .filter(|entry| {
+                            entry.kind == kind
+                                && entry.download_id.is_none()
+                                && entry.key.starts_with("navidrome:")
+                        })
+                        .map(|entry| entry.key.clone())
+                })
+                .collect();
+            (keys.len() == indices.len()).then(|| {
+                let label = if keys.len() == 1 {
+                    item.title.clone()
+                } else if kind == browser::Kind::Album {
+                    format!("{} albums", keys.len())
+                } else {
+                    format!("{} tracks", keys.len())
+                };
+                let addition = match (kind, keys.as_slice()) {
+                    (browser::Kind::Album, [key]) => Addition::Album(key.clone()),
+                    (browser::Kind::Album, _) => Addition::Albums(keys.into()),
+                    (_, [key]) => Addition::Track(key.clone()),
+                    (_, _) => Addition::Tracks(keys.into()),
+                };
+                PlaylistDrag {
+                    generation: self.snapshot.generation,
+                    label,
+                    addition,
+                }
+            })
+        } else {
+            None
+        };
+        let drop_playlist = (kind == browser::Kind::Playlist
+            && self.snapshot.context_policy.server_playlists
+            && self.snapshot.writable_playlists.contains(&item.key))
+        .then(|| item.key.clone());
+
         let is_playing = data.playing == Some(row);
         let icon = if is_playing {
             Glyph::Play
@@ -2348,8 +2539,15 @@ impl Desktop {
             }
         };
         let background = display_row
-            .filter(|_| !below)
-            .and_then(|index| super::theme::aluminum_list_stripe(self.snapshot.theme, index))
+            .filter(|_| !below && !queue_row)
+            .map(|index| {
+                super::theme::library_row_background(
+                    self.snapshot.theme,
+                    index,
+                    cx.theme().background,
+                    cx.theme().foreground,
+                )
+            })
             .unwrap_or(cx.theme().background);
         ListItem::new(("item", row))
             .bg(background)
@@ -2371,7 +2569,9 @@ impl Desktop {
                 },
             )
             .selected(selected && focused && !self.rapid_navigation && !pending)
-            .secondary_selected(selected && (!focused || pending))
+            .when(selected && (!focused || pending), |item| {
+                item.bg(cx.theme().muted)
+            })
             .text_color(if pending {
                 cx.theme().muted_foreground
             } else if selected && focused && !self.rapid_navigation {
@@ -2424,32 +2624,45 @@ impl Desktop {
                     .gap_2()
                     .when(queue_row, |row| row.gap_1())
                     .min_w_0()
-                    .when(!queue_row || row_image.is_some() || is_playing, |card| {
-                        card.child(
-                            if data.artwork_visible && item.kind == browser::Kind::Album {
-                                Avatar::new()
-                                    .debug_selector(move || {
-                                        format!("browser-artwork-{column}-{row}")
-                                    })
-                                    .with_size(px(cover_size))
-                                    .rounded(px(4.))
-                                    .placeholder(
-                                        Icon::new(Glyph::Disc3)
-                                            .size(px(cover_size * 0.5))
-                                            .text_color(cx.theme().muted_foreground),
+                    .when(
+                        (data.album_page.is_none() && (!queue_row || row_image.is_some()))
+                            || is_playing,
+                        |card| {
+                            card.child(
+                                if data.artwork_visible
+                                    && matches!(
+                                        item.kind,
+                                        browser::Kind::Album
+                                            | browser::Kind::Artist
+                                            | browser::Kind::Track
                                     )
-                                    .when_some(row_image, |cover, image| cover.src(image))
-                                    .into_any_element()
-                            } else if let Some(image) = row_image {
-                                img(image)
-                                    .size(px(cover_size))
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(icon).size_4().into_any_element()
-                            },
-                        )
-                    })
+                                {
+                                    Avatar::new()
+                                        .debug_selector(move || {
+                                            format!("browser-artwork-{column}-{row}")
+                                        })
+                                        .with_size(px(cover_size))
+                                        .rounded(px(4.))
+                                        .placeholder(
+                                            Icon::new(icon)
+                                                .size(px(cover_size * 0.5))
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .when_some(row_image, |cover, image| cover.src(image))
+                                        .into_any_element()
+                                } else if let Some(image) = row_image {
+                                    img(image)
+                                        .size(px(cover_size))
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else if below {
+                                    div().into_any_element()
+                                } else {
+                                    Icon::new(icon).size_4().into_any_element()
+                                },
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .debug_selector({
@@ -2510,6 +2723,18 @@ impl Desktop {
             })
             .when(kind != browser::Kind::Track && !below, |item| {
                 item.suffix(|_, _| Icon::new(Glyph::ChevronRight).size_3())
+            })
+            .when_some(drag, |item, drag| {
+                item.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
+            .when_some(drop_playlist, |item, key| {
+                item.drag_over::<PlaylistDrag>(|style, _, _, cx| {
+                    style.bg(cx.theme().primary.opacity(0.22))
+                })
+                .on_drop(cx.listener(move |this, drag: &PlaylistDrag, _, cx| {
+                    cx.stop_propagation();
+                    this.drop_on_playlist(drag, key.clone(), cx);
+                }))
             })
             .when(queue, |item| {
                 item.drag_over::<QueueDrag>(move |style, _, _, cx| {
@@ -3005,7 +3230,7 @@ impl Desktop {
             .bg(cx.theme().background)
             .when(inline.is_none(), |pane| pane.child(
                 div()
-                    .h(super::theme::column_header_height(self.snapshot.theme))
+                    .h(super::theme::COLUMN_HEADER_HEIGHT)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -3125,7 +3350,7 @@ impl Desktop {
                         pane.child(div().flex().gap_2().justify_center().items_center()
                             .child(div().w_8().when_some(preview.artist_bio.clone(), |slot, bio| {
                                 let generation = self.snapshot.generation;
-                                slot.child(Button::new(("album-bio",index)).debug_selector(move || format!("album-bio-{index}")).ghost().large().map(|button| match bio.search_provider {Some(provider)=>button.child(super::provider_logo(provider)),None=>button.icon(Icon::new(Glyph::UserRound))})
+                                slot.child(Button::new(("album-bio",index)).debug_selector(move || format!("album-bio-{index}")).ghost().large().map(|button| match bio.search_provider {Some(provider)=>button.size_8().p_0().child(super::provider_logo(provider)),None=>button.icon(Icon::new(Glyph::UserRound))})
                                     .tooltip(bio.label.clone()).accessibility_label(bio.label.clone())
                                     .on_click(cx.listener(move |this,_,_,_| {let _ = this.engine.commands.try_send(Command::GuardedActions {
                                         generation,target:None,actions:bio.actions.as_ref().clone()
@@ -3196,7 +3421,7 @@ impl Desktop {
                                 let title=if albums {track.album_name().to_string()} else {track.title.clone()};
                                 let seed_key=seed_key.clone();
                                 let play=track.clone();let commands=self.engine.commands.clone();let generation=self.snapshot.generation;
-                                let item=ListItem::new(("preview-similar",index)).debug_selector(move||format!("similar-track-{index}")).role(Role::ListItem).accessibility_label(title.clone()).child(div().flex().flex_col().gap_1().when(albums,|tile|tile.child(self.recommendation_art(track.parent_rating_key.as_deref(),false).size(px(browser::GRID_COVER_SIZE)))).child(title).child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(track.track_artist().to_string())))
+                                let item=ListItem::new(("preview-similar",index)).when(!albums, |row| row.bg(super::theme::library_row_background(self.snapshot.theme, index, cx.theme().background, cx.theme().foreground))).debug_selector(move||format!("similar-track-{index}")).role(Role::ListItem).accessibility_label(title.clone()).child(div().flex().flex_col().gap_1().when(albums,|tile|tile.child(self.recommendation_art(track.parent_rating_key.as_deref(),false).size(px(browser::GRID_COVER_SIZE)))).child(title).child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(track.track_artist().to_string())))
                                     .suffix(move|_,_| {
                                         let play=play.clone();let commands=commands.clone();
                                         let menu_commands=commands.clone();
@@ -3534,7 +3759,6 @@ impl Desktop {
             .snapshot
             .surface
             .iter()
-            .chain(self.snapshot.surfaces.iter())
             .find(|surface| surface.title.starts_with("Lyrics · "))
             .map(|surface| surface.id.clone());
         let more = Button::new("now-playing-more")
@@ -3602,10 +3826,10 @@ impl Desktop {
                     .debug_selector(|| "transport-trailing".into())
                     .w(wing)
                     .flex_auto()
-                    .min_w(wing)
+                    .min_w(px(if dense_controls { 204. } else { 260. }))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_0()
                     .child(
                         div()
                             .id("transport-more-hit")
@@ -3624,64 +3848,80 @@ impl Desktop {
                                     .icon(Icon::new(Glyph::MessageSquareQuote))
                                     .selected(lyrics_surface.is_some())
                                     .when(lyrics_surface.is_some(), |button| button.primary())
-                                    .disabled(self.snapshot.player.track.is_none())
+                                    .disabled(
+                                        lyrics_surface.is_none()
+                                            && !self.snapshot.player.lyrics_available,
+                                    )
                                     .accessibility_label("Lyrics")
                                     .tooltip("Lyrics")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        if lyrics_surface.is_none() && !this.sheet_open() {
-                                            this.command(PaletteCommandKind::GotoNowPlaying);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.tool_windows.get("Lyrics").is_some_and(|w| {
+                                            w.update(cx, |_, window, _| window.activate_window())
+                                                .is_ok()
+                                        }) {
+                                            return;
                                         }
-                                        let command = lyrics_surface.as_ref().map_or_else(
-                                            || Command::Action(PlaybackAction::ShowLyrics.into()),
-                                            |id| Command::CloseSurface(id.clone()),
-                                        );
-                                        let _ = this.engine.commands.try_send(command);
+                                        this.detached_lyrics = true;
+                                        let _ = this.engine.commands.try_send(Command::Action(
+                                            PlaybackAction::ShowLyrics.into(),
+                                        ));
                                     })),
                             ),
                     )
-                    .when(docked, |row| {
-                        row.child(
-                            Button::new("toggle-visualizer")
-                                .debug_selector(|| "toggle-visualizer".into())
+                    .child(
+                        Button::new("transport-favorite")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Glyph::Heart))
+                            .selected(self.snapshot.player.favorite == Some(true))
+                            .disabled(self.snapshot.player.favorite.is_none())
+                            .tooltip(if self.snapshot.player.favorite == Some(true) {
+                                "Unfavorite Track"
+                            } else {
+                                "Favorite Track"
+                            })
+                            .accessibility_label("Toggle Track Favorite")
+                            .on_click({
+                                let media_id = self.snapshot.player.media_id;
+                                let starred = self.snapshot.player.favorite == Some(false);
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.engine.commands.try_send(Command::Action(
+                                        NavAction::Command(FavoriteCommand::StarPlaying {
+                                            media_id,
+                                            starred,
+                                        })
+                                        .into(),
+                                    ));
+                                })
+                            }),
+                    )
+                    .children(
+                        [
+                            ("toggle-visualizer", "Visualizer", Glyph::AudioWaveform),
+                            ("track-info", "Track Info", Glyph::Info),
+                            ("track-similar", "Show Similar", Glyph::Network),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, icon)| {
+                            Button::new(id)
+                                .debug_selector(move || id.into())
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(Glyph::AudioWaveform))
-                                .selected(
-                                    self.sheet_open()
-                                        && self.show_visualizer
-                                        && self.player_reader.is_none(),
+                                .icon(Icon::new(icon))
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .disabled(
+                                    self.snapshot.player.track.is_none()
+                                        || (id == "track-similar"
+                                            && !self.snapshot.player.similar_available),
                                 )
-                                .accessibility_label("Toggle Visualizer")
-                                .tooltip(
-                                    if self.sheet_open()
-                                        && self.show_visualizer
-                                        && self.player_reader.is_none()
-                                    {
-                                        "Hide Visualizer"
-                                    } else {
-                                        "Show Visualizer"
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(reader) =
-                                        this.snapshot.surface.as_ref().filter(|r| r.player_reader)
-                                    {
-                                        let _ = this
-                                            .engine
-                                            .commands
-                                            .try_send(Command::CloseSurface(reader.id.clone()));
-                                        this.show_visualizer = true;
-                                    } else if this.sheet_open() {
-                                        this.show_visualizer = !this.show_visualizer;
-                                    } else {
-                                        this.show_visualizer = true;
-                                        this.command(PaletteCommandKind::GotoNowPlaying);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                                    this.open_player_tool(label, cx);
+                                }))
+                        }),
+                    )
                     .child(
                         div()
                             .id("transport-volume")
@@ -3823,8 +4063,7 @@ impl Desktop {
             return;
         }
 
-        if !self.snapshot.separate_player
-            && window.has_active_dialog(cx)
+        if window.has_active_dialog(cx)
             && self
                 .snapshot
                 .surface
@@ -3839,15 +4078,7 @@ impl Desktop {
             }
             return;
         }
-        if self.snapshot.separate_player
-            && let Some(palette) = self.snapshot.surfaces.iter().find(|model| model.palette)
-        {
-            let _ = self
-                .engine
-                .commands
-                .try_send(Command::CloseSurface(palette.id.clone()));
-            return;
-        }
+
         cx.set_global(super::menu_catalog::Origin {
             window: window.window_handle(),
             focus: window.focused(cx),

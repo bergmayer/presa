@@ -4,6 +4,7 @@ use crate::app::state::{
     BrowseColumn, BrowseItem, ColumnSortMode, PaletteCommandKind, PaletteEntry, PlayAllRow,
 };
 use crate::library::models::Playlist;
+use futures::{StreamExt, TryStreamExt, stream};
 
 pub const PICKER: &str = "Add to Playlist";
 #[derive(Clone, Debug)]
@@ -11,6 +12,7 @@ pub enum Addition {
     Track(String),
     Tracks(std::sync::Arc<[String]>),
     Album(String),
+    Albums(std::sync::Arc<[String]>),
 }
 impl Addition {
     pub(super) async fn song_ids(self, session: &Session) -> anyhow::Result<Vec<String>> {
@@ -20,20 +22,33 @@ impl Addition {
                 .iter()
                 .map(|k| session.id(k))
                 .collect::<anyhow::Result<Vec<_>>>()?,
-            Addition::Album(key) => {
-                let tracks = session.fetch_album_tracks(&key).await?;
-                anyhow::ensure!(!tracks.is_empty(), "Album contains no tracks");
-                tracks
-                    .iter()
-                    .map(|t| session.id(&t.rating_key))
-                    .collect::<anyhow::Result<Vec<_>>>()?
-            }
+            Addition::Album(key) => Self::album_song_ids(session, &key).await?,
+            Addition::Albums(keys) => stream::iter(0..keys.len())
+                .map(|index| {
+                    let key = keys[index].clone();
+                    async move { Self::album_song_ids(session, &key).await }
+                })
+                .buffered(4)
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .flatten()
+                .collect(),
         })
     }
+    async fn album_song_ids(session: &Session, key: &str) -> anyhow::Result<Vec<String>> {
+        let tracks = session.fetch_album_tracks(key).await?;
+        anyhow::ensure!(!tracks.is_empty(), "Album contains no tracks");
+        tracks
+            .iter()
+            .map(|track| session.id(&track.rating_key))
+            .collect()
+    }
+
     pub(super) fn belongs_to(&self, session: &Session) -> bool {
         match self {
             Self::Track(k) | Self::Album(k) => session.id(k).is_ok(),
-            Self::Tracks(keys) => {
+            Self::Tracks(keys) | Self::Albums(keys) => {
                 !keys.is_empty() && keys.iter().all(|key| session.id(key).is_ok())
             }
         }
@@ -100,7 +115,7 @@ fn owner<'a>(state: &'a AppState, col: &'a BrowseColumn) -> Option<&'a BrowseCol
         .playlist_nav
         .columns
         .get(index.checked_sub(1)?)
-        .filter(|c| c.grouped_by_album)
+        .filter(|c| c.grouped_by_album())
 }
 
 pub fn editable<'a>(state: &'a AppState, col: &'a BrowseColumn) -> Option<&'a str> {
@@ -136,7 +151,7 @@ pub fn set_editing(state: &mut AppState, playlist: &str, editing: bool) {
             col.selected_set.clear();
             col.selection_anchor = None;
         }
-        if col.grouped_by_album {
+        if col.grouped_by_album() {
             project_group_marks(&mut nav.columns, i);
         }
         nav.focused_column = i;
@@ -195,7 +210,7 @@ pub fn mark_group_rows(
     }) else {
         return false;
     };
-    let parent = if column.grouped_by_album {
+    let parent = if column.grouped_by_album() {
         index
     } else if !column.playlist_positions.is_empty() && index > 0 {
         index - 1
@@ -260,7 +275,7 @@ pub fn controls(
             editing: !col.playlist_editing,
         },
     )];
-    let marks = if parent.grouped_by_album {
+    let marks = if parent.grouped_by_album() {
         &parent.grouped_playlist_marks
     } else {
         &col.selected_set
@@ -325,7 +340,7 @@ pub fn row_command(
 ) -> Option<Command> {
     let parent = owner(state, col)?;
     let playlist = playlist_id(state, parent)?;
-    if parent.grouped_by_album {
+    if parent.grouped_by_album() {
         if !parent.playlist_editing {
             return None;
         }
@@ -636,19 +651,15 @@ pub fn applied(
         col.play_all_row = old.play_all_row.clone();
         col.header_selection = old.header_selection;
         col.artwork_visible = old.artwork_visible;
-        col.lazy = old.lazy.clone();
-        if let Some(l) = &mut col.lazy {
-            l.total = Some(count as u32);
-            l.loading = false;
-        }
-        if old.grouped_by_album {
+        if old.grouped_by_album() {
             col.group_by_album();
         } else if old.sort_mode != ColumnSortMode::Default {
             col.apply_sort(old.sort_mode);
         }
         if col.sort_ascending != old.sort_ascending {
+            col.alphabet.take();
             col.items.reverse();
-            col.tracks.reverse();
+            std::sync::Arc::make_mut(&mut col.tracks).reverse();
             col.sort_ascending = old.sort_ascending;
         }
         col.playlist_editing = old.playlist_editing;
@@ -656,7 +667,7 @@ pub fn applied(
         if let Some((index, indices)) = selection
             .filter(|_| !conflict && col.sort_mode == ColumnSortMode::Default && col.sort_ascending)
         {
-            if col.grouped_by_album {
+            if col.grouped_by_album() {
                 col.grouped_playlist_marks = indices.into_iter().collect();
                 cursor = col
                     .album_groups

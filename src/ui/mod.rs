@@ -236,6 +236,68 @@ mod artwork_fallback_tests {
     use super::*;
     use crate::app::state::ArtworkMode;
     #[test]
+    fn terminal_view_options_keeps_cover_cells_outside_the_dialog() {
+        use crate::app::state::{ColumnSortMode, SortColumnType, SortPopupState, View};
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut state = AppState::new();
+        state.view = View::NowPlaying;
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        artwork::init_grid_renderer(picker.clone());
+        screens::now_playing::init_artwork_renderer(picker);
+        state.artwork.current_thumb = Some("cover".into());
+        state.artwork.current_data =
+            Some(include_bytes!("../../assets/artwork/album.png").to_vec());
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        let before = terminal
+            .draw(|frame| {
+                render(frame, &state);
+            })
+            .unwrap()
+            .buffer
+            .clone();
+        state.popups.set_sort(Some(SortPopupState::new(
+            0,
+            "Albums".into(),
+            SortColumnType::Album,
+            ColumnSortMode::Default,
+            true,
+            false,
+        )));
+        let mut popup = None;
+        let open = terminal
+            .draw(|frame| {
+                popup = render(frame, &state).hit_regions.popup_outer;
+            })
+            .unwrap()
+            .buffer
+            .clone();
+        let popup = popup.unwrap();
+        let is_art = |cell: &ratatui::buffer::Cell| matches!(cell.symbol(), "▀" | "▄");
+        assert!(popup.positions().any(|position| is_art(&before[position])));
+        assert!(popup.positions().all(|position| !is_art(&open[position])));
+        assert!(
+            before
+                .area
+                .positions()
+                .any(|position| !popup.contains(position)
+                    && is_art(&before[position])
+                    && before[position] == open[position])
+        );
+        state.popups.set_sort(None);
+        let after = terminal
+            .draw(|frame| {
+                render(frame, &state);
+            })
+            .unwrap();
+        assert!(
+            popup
+                .positions()
+                .filter(|position| is_art(&before[*position]))
+                .all(|position| before[position] == after.buffer[position])
+        );
+    }
+
+    #[test]
     fn image_preference_falls_back_for_the_terminal_without_being_modified() {
         artwork::init_grid_renderer(ratatui_image::picker::Picker::halfblocks());
         let mut state = AppState::new();

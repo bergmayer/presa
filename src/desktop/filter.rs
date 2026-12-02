@@ -49,15 +49,23 @@ pub fn grid(
     let data = &snapshot.columns[column];
     let first = if data.album_grid {
         let is_album = |index: usize| {
-            data.rows
-                .get(index)
-                .is_some_and(|row| row.kind == super::browser::Kind::Album)
+            data.rows.get(index).is_some_and(|row| {
+                matches!(
+                    row.kind,
+                    super::browser::Kind::Album | super::browser::Kind::Artist
+                )
+            })
         };
         indices(snapshot, column).map_or_else(
             || {
                 data.rows
                     .iter()
-                    .take_while(|r| r.kind != super::browser::Kind::Album)
+                    .take_while(|r| {
+                        !matches!(
+                            r.kind,
+                            super::browser::Kind::Album | super::browser::Kind::Artist
+                        )
+                    })
                     .count()
             },
             |indices| indices.iter().take_while(|i| !is_album(**i)).count(),

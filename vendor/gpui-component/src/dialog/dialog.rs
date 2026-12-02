@@ -339,20 +339,20 @@ pub(crate) fn overlay_color(overlay: bool, cx: &App) -> Hsla {
     cx.theme().overlay
 }
 
-fn dialog_shadow(delta: f32) -> Vec<BoxShadow> {
+fn dialog_shadow(visibility: f32, dark: bool) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: hsla(0., 0., 0., 0.1 * delta),
-            offset: point(px(0.), px(20.)),
-            blur_radius: px(25.),
-            spread_radius: px(-5.),
+            color: hsla(0., 0., 0., if dark { 0.94 } else { 0.69 } * visibility),
+            offset: point(px(0.), px(30.)),
+            blur_radius: px(30.),
+            spread_radius: px(0.),
             inset: false,
         },
         BoxShadow {
-            color: hsla(0., 0., 0., 0.1 * delta),
-            offset: point(px(0.), px(8.)),
-            blur_radius: px(10.),
-            spread_radius: px(-6.),
+            color: hsla(0., 0., 0., if dark { 0.87 } else { 0.52 } * visibility),
+            offset: point(px(0.), px(9.)),
+            blur_radius: px(13.),
+            spread_radius: px(0.),
             inset: false,
         },
     ]
@@ -889,7 +889,7 @@ impl RenderOnce for Dialog {
                                         // Base paints its popup in a deferred pass; the
                                         // surface must apply opacity itself.
                                         .opacity(visibility)
-                                        .shadow(dialog_shadow(visibility))
+                                        .shadow(dialog_shadow(visibility, cx.theme().is_dark()))
                                         .text_selection_scope(selection_scope)
                                         .map(|surface| {
                                             if entrance == DialogEntrance::FadeSlide {

@@ -10,9 +10,15 @@
 //! - Common navigation keys for BrowseNavigationState
 
 use crate::app::action::*;
+use crate::app::browse_drill::{
+    drill_actions_for_focused_artist_item, drill_actions_for_focused_genre_item,
+    drill_actions_for_focused_playlist_item,
+};
+pub use crate::app::browse_drill::{
+    get_filter_drilldown_actions, truncate_filter_right_columns, update_filter_column_selection,
+};
 use crossterm::event::{self, KeyCode, KeyModifiers};
 
-use super::super::helpers;
 use crate::app::Action;
 use crate::app::AppState;
 use crate::app::state::{BrowseCategory, Focus, RightPanelMode, View};
@@ -71,7 +77,12 @@ fn handle_column_header(key: event::KeyEvent, state: &mut AppState) -> Option<Ve
             .unwrap_or(0);
         match key.code {
             KeyCode::Left | KeyCode::Right => {
-                let next = if key.code == KeyCode::Left {
+                let backwards = key.code == KeyCode::Left;
+                if (backwards && index == 0) || (!backwards && index + 1 >= controls.len()) {
+                    crate::app::tui_navigation::library_step(state, backwards);
+                    return Some(vec![]);
+                }
+                let next = if backwards {
                     index.saturating_sub(1)
                 } else {
                     (index + 1).min(controls.len() - 1)
@@ -173,16 +184,23 @@ fn album_page_key(key: KeyCode, state: &mut AppState) -> Option<Vec<Action>> {
         .columns
         .iter()
         .find(|r| r.col_idx == index)?;
-    let width = view_options::terminal_grid_columns(region.inner.width);
-    let first = if view_options::album_grid(state, index) {
+    let width = if view_options::library_grid(state, index) {
+        view_options::terminal_album_grid_columns(
+            region.inner.width,
+            crate::app::view_options::artwork_size(state, index),
+        )
+    } else {
+        view_options::terminal_grid_columns(region.inner.width)
+    };
+    let first = if view_options::library_grid(state, index) {
         col.items
             .iter()
-            .take_while(|item| !matches!(item, BrowseItem::Album { .. }))
+            .take_while(|item| !view_options::grid_item(item))
             .count()
     } else {
         0
     };
-    let grid = view_options::album_grid(state, index)
+    let grid = view_options::library_grid(state, index)
         && region.inner.width >= 12
         && region.inner.height >= 2;
     let pos = col.selected_index;
@@ -215,6 +233,28 @@ fn album_page_key(key: KeyCode, state: &mut AppState) -> Option<Vec<Action>> {
         };
         if let Some(next) = next {
             let nav = state.browse_nav_mut()?;
+            if nav
+                .columns
+                .get(index + 1)
+                .is_some_and(|child| child.has_album_details())
+                && matches!(
+                    nav.focused()?.items.get(next),
+                    Some(BrowseItem::Album { .. })
+                )
+            {
+                note_motion_for_lazy_art(state);
+                let actions = crate::app::browse_drill::plan_drill(
+                    state,
+                    crate::app::browse_drill::ClickContext {
+                        column_index: index,
+                        item_index: next,
+                        activate: false,
+                    },
+                );
+                state.browse_nav_mut()?.focused_column = index;
+                state.scroll.browse = None;
+                return Some(actions);
+            }
             nav.truncate_right();
             nav.focused_mut()?.selected_index = next;
             state.scroll.browse = None;
@@ -339,8 +379,7 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
                 return vec![sync::Command::ReportFilter(query).into()];
             }
             if key.code == KeyCode::Char('/') {
-                state.player_sync.report_filter_focused = true;
-                return vec![];
+                return vec![sync::Command::FocusFilter.into()];
             }
         }
         if !reporting && let Some(query) = sync::webdav_filter(state).map(str::to_owned) {
@@ -370,8 +409,7 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
                 return vec![sync::Command::FilterWebdav(query).into()];
             }
             if key.code == KeyCode::Char('/') {
-                state.player_sync.webdav_filter_focused = true;
-                return vec![];
+                return vec![sync::Command::FocusFilter.into()];
             }
             if matches!(key.code, KeyCode::Left | KeyCode::Backspace)
                 && let Some(parent) = sync::webdav_parent(state)
@@ -380,8 +418,14 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
             }
         }
         let rows = crate::app::player_sync::column_rows(state);
+        if key.code == KeyCode::Char('/')
+            && rows
+                .iter()
+                .any(|(_, cmd)| matches!(cmd, Some(sync::Command::EditPlaylistFilter)))
+        {
+            return vec![sync::Command::EditPlaylistFilter.into()];
+        }
         let last = rows.len().saturating_sub(1);
-        let webdav = sync::webdav_filter(state).is_some();
         let cursor = &mut state.player_sync.column_cursor;
         *cursor = (*cursor).min(last);
         return match key.code {
@@ -405,24 +449,27 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
                 state.category_column_focused = true;
                 vec![]
             }
-            KeyCode::Char(' ') if webdav => rows
+            KeyCode::Char(' ') => rows
                 .get(*cursor)
                 .and_then(|(_, command)| match command {
                     Some(sync::Command::BrowseWebdav(path)) => {
                         sync::webdav_toggle(state, path.clone())
                     }
-                    Some(command @ sync::Command::ChooseWebdavFolder { .. }) => {
-                        Some(command.clone())
-                    }
+                    Some(
+                        command @ (sync::Command::ChoosePlaylist { .. }
+                        | sync::Command::ToggleAuto
+                        | sync::Command::SetWebdavNomedia { .. }
+                        | sync::Command::ChooseWebdavFolder { .. }),
+                    ) => Some(command.clone()),
                     _ => None,
                 })
                 .map(|command| vec![command.into()])
                 .unwrap_or_default(),
-            KeyCode::Enter
-                if !webdav
-                    || !matches!(
+            KeyCode::Enter | KeyCode::Right
+                if key.code == KeyCode::Enter
+                    || matches!(
                         rows.get(*cursor),
-                        Some((_, Some(sync::Command::ChooseWebdavFolder { .. })))
+                        Some((_, Some(sync::Command::BrowseWebdav(_))))
                     ) =>
             {
                 rows.get(*cursor)
@@ -624,6 +671,37 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
         return handle_category_column_keys(key, state);
     }
 
+    let cancel_download = state.tui_cancel_download.take();
+    let selected_download = state
+        .browse_nav()
+        .and_then(|nav| nav.focused())
+        .and_then(|col| col.selected_item())
+        .and_then(|item| item.pending_download());
+    if let Some(id) = cancel_download {
+        if key.code == KeyCode::Enter {
+            return if selected_download == Some(id.as_str()) {
+                vec![crate::app::downloads::Command::Cancel(id).into()]
+            } else {
+                vec![]
+            };
+        }
+        if matches!(key.code, KeyCode::Left | KeyCode::Esc) {
+            return vec![];
+        }
+    }
+    if key.code == KeyCode::Right
+        && !state.desktop_frontend
+        && let Some(id) = selected_download
+        && state
+            .hit_regions
+            .download_cancel
+            .iter()
+            .any(|(_, key)| key == id)
+    {
+        state.tui_cancel_download = Some(id.to_owned());
+        return vec![];
+    }
+
     if key.code == KeyCode::Right {
         if state.browse_category == BrowseCategory::Folders {
             if let Some(nav) = state.folder_state.as_mut()
@@ -640,6 +718,23 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
             nav.focused_column += 1;
         } else if state.pane_track().is_some() {
             state.track_pane_focused = true;
+        }
+        return vec![];
+    }
+
+    if let KeyCode::Char(letter) = key.code
+        && letter.is_alphabetic()
+        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        && state.alphabet_strip_visible()
+    {
+        let column = crate::app::alphabet::focused_column(state);
+        if let Some(position) = crate::app::alphabet::letter_position(
+            state,
+            column,
+            letter,
+            key.modifiers == KeyModifiers::SHIFT,
+        ) {
+            state.scroll.browse = Some((column, position));
         }
         return vec![];
     }
@@ -1049,84 +1144,45 @@ fn drill_section_row(state: &mut AppState) -> Vec<Action> {
 /// in the visual direction, so they flip relative to the natural
 /// alphabet index.
 fn handle_alphabet_strip_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
-    use crate::app::handlers::helpers::{ALPHABET_STRIP_LETTERS, alphabet_jump};
-    let n = ALPHABET_STRIP_LETTERS.len();
-    let descending = state
-        .artist_nav
-        .columns
-        .first()
-        .is_some_and(|c| !c.sort_ascending);
-
-    let mut moved = false;
-    match key.code {
+    let sections =
+        crate::app::alphabet::sections(state, crate::app::alphabet::focused_column(state));
+    let Some(last) = sections.len().checked_sub(1) else {
+        state.alphabet_strip_focused = false;
+        return vec![];
+    };
+    let index = state.alphabet_strip_index.min(last);
+    let index = match key.code {
         KeyCode::F(1) => return vec![NavigationAction::SetView(View::Help).into()],
         KeyCode::F(2) => return vec![SettingsAction::OpenSettings.into()],
-
-        KeyCode::Up => {
-            if descending {
-                state.alphabet_strip_index = (state.alphabet_strip_index + 1).min(n - 1);
-            } else {
-                state.alphabet_strip_index = state.alphabet_strip_index.saturating_sub(1);
-            }
-            moved = true;
+        KeyCode::Up => index.saturating_sub(1),
+        KeyCode::Down => (index + 1).min(last),
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        KeyCode::Right => {
+            crate::app::tui_navigation::library_step(state, false);
+            return vec![];
         }
-        KeyCode::Down => {
-            if descending {
-                state.alphabet_strip_index = state.alphabet_strip_index.saturating_sub(1);
-            } else {
-                state.alphabet_strip_index = (state.alphabet_strip_index + 1).min(n - 1);
-            }
-            moved = true;
-        }
-        KeyCode::Home => {
-            // Visual top of the strip.
-            state.alphabet_strip_index = if descending { n - 1 } else { 0 };
-            moved = true;
-        }
-        KeyCode::End => {
-            // Visual bottom of the strip.
-            state.alphabet_strip_index = if descending { 0 } else { n - 1 };
-            moved = true;
-        }
-
-        KeyCode::Enter | KeyCode::Right => {
-            // Select the first matching item and move focus into its column.
-            if let Some(&ch) = ALPHABET_STRIP_LETTERS.get(state.alphabet_strip_index)
-                && let Some(target) =
-                    crate::app::handlers::helpers::alphabet_target_index(state, ch)
-                && let Some(nav) = state.browse_nav_mut()
-                && let Some(col) = nav.columns.get_mut(0)
-            {
-                col.selected_index = target;
-            }
+        KeyCode::Enter => {
+            let pos = sections[index].position;
+            state.scroll.browse = Some((crate::app::alphabet::focused_column(state), pos));
             state.alphabet_strip_focused = false;
-            state.artist_nav.focused_column = 0;
+            return vec![];
         }
         KeyCode::Left | KeyCode::Esc | KeyCode::Backspace => {
             state.alphabet_strip_focused = false;
-            state.artist_nav.focused_column = 0;
+            return vec![];
         }
-
-        // Letter typed while on the strip = quick jump to that letter
-        // (matches type-ahead muscle memory from any other column).
-        KeyCode::Char(c)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT) =>
-        {
-            let target = c.to_ascii_lowercase();
-            if let Some(idx) = ALPHABET_STRIP_LETTERS.iter().position(|&x| x == target) {
-                state.alphabet_strip_index = idx;
-                moved = true;
-            }
+        KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+            sections
+                .iter()
+                .position(|s| s.letter == c.to_ascii_uppercase())
+                .unwrap_or(index)
         }
-
-        _ => {}
-    }
-
-    // Scroll the artist column to track the highlighted letter.
-    if moved && let Some(&ch) = ALPHABET_STRIP_LETTERS.get(state.alphabet_strip_index) {
-        let _ = alphabet_jump(state, ch);
-    }
+        _ => return vec![],
+    };
+    let position = sections[index].position;
+    state.alphabet_strip_index = index;
+    state.scroll.browse = Some((crate::app::alphabet::focused_column(state), position));
     vec![]
 }
 
@@ -1198,6 +1254,8 @@ fn handle_track_pane_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Act
         KeyCode::Right => {
             if let Some(child) = state.sonic_details.as_mut() {
                 child.details.focused = true;
+            } else if !state.desktop_frontend {
+                crate::app::tui_navigation::library_step(state, false);
             }
         }
         KeyCode::Enter => {
@@ -1225,8 +1283,6 @@ fn handle_track_pane_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Act
 
 /// Handle folder browsing mode keys (Miller columns style).
 pub(super) fn handle_folder_browse_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
-    use crate::services::FolderItemType;
-
     if state.sources.active.folder().is_some()
         && matches!(
             key.code,
@@ -1241,12 +1297,7 @@ pub(super) fn handle_folder_browse_keys(key: event::KeyEvent, state: &mut AppSta
                 | KeyCode::PageDown
         )
     {
-        state.sources.listing = None;
-        state.sources.list_id = state.sources.list_id.wrapping_add(1);
-        state.library_loading = false;
-        if let Some(nav) = &mut state.folder_state {
-            nav.loading = false;
-        }
+        crate::app::browse_drill::cancel_folder_listing_from(state, 0);
     }
 
     match key.code {
@@ -1312,39 +1363,7 @@ pub(super) fn handle_folder_browse_keys(key: event::KeyEvent, state: &mut AppSta
             vec![]
         }
 
-        KeyCode::Enter => {
-            if let Some(ref mut folder_state) = state.folder_state {
-                // Check if there's a non-empty column to the right we can move to.
-                // Skip empty placeholder columns — they exist only for visual layout
-                // and shouldn't intercept navigation.
-                let next_col_has_items = folder_state
-                    .columns
-                    .get(folder_state.focused_column + 1)
-                    .is_some_and(|col| !col.items.is_empty());
-                if next_col_has_items && folder_state.focus_right() {
-                    return vec![];
-                }
-
-                // Otherwise, load the selected item
-                if let Some(item) = folder_state.selected_item().cloned() {
-                    match item.item_type {
-                        FolderItemType::Folder => {
-                            return vec![
-                                FolderAction::NavigateIntoFolder {
-                                    folder_key: item.key,
-                                    replace_child: false,
-                                }
-                                .into(),
-                            ];
-                        }
-                        FolderItemType::Track => {
-                            return vec![BrowseAction::OpenTrackDetails.into()];
-                        }
-                    }
-                }
-            }
-            vec![]
-        }
+        KeyCode::Enter => crate::app::browse_drill::enter_folder(state),
 
         // Left/Backspace - move focus to previous column or category column
         KeyCode::Left | KeyCode::Backspace => {
@@ -1519,155 +1538,6 @@ fn had_open_dependent(_state: &AppState, nav: &crate::app::state::BrowseNavigati
     nav.columns.len() > nav.focused_column + 1
 }
 
-/// Action(s) that drilling into the currently-selected artist_nav row
-/// should produce. Used by both the Enter/Right handler AND the
-/// auto-drill-on-selection-change path that fires when a child column
-/// or the track-details pane is already open. `allow_radio` is true
-/// only for the Enter key; selection alone does not open Artist Info.
-pub(super) fn drill_actions_for_focused_artist_item(
-    state: &mut AppState,
-    allow_radio: bool,
-    replace_child: bool,
-) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.artist_nav.selected_item().cloned() else {
-        return vec![];
-    };
-    match item {
-        BrowseItem::Description { query } => vec![
-            crate::app::sources::audiomuse::Command::RestoreDescription {
-                query,
-                replace_child,
-            }
-            .into(),
-        ],
-        BrowseItem::Genre { key, .. } => vec![
-            MillerAction::LoadGenreAlbumsForMiller {
-                genre_key: key,
-                replace_child,
-            }
-            .into(),
-        ],
-        BrowseItem::Artist { key, title, .. } => {
-            state.library.selected_artist_name = title;
-            vec![
-                MillerAction::LoadArtistAlbumsForMiller {
-                    artist_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            state.library.selected_album_title = title;
-            vec![
-                MillerAction::LoadAlbumTracksForMiller {
-                    album_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::AllArtists => {
-            vec![MillerAction::LoadAllAlbumsForMiller { replace_child }.into()]
-        }
-        BrowseItem::ArtistInfo {
-            artist_key,
-            artist_name,
-            ..
-        } if allow_radio => {
-            vec![
-                crate::app::action::SearchAction::ShowArtistInfo {
-                    artist_key,
-                    artist_name,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::ArtistInfo { .. } => vec![],
-        BrowseItem::AllTracks { scope, .. } => {
-            use crate::app::state::AllTracksScope;
-            match scope {
-                AllTracksScope::Library => {
-                    state.library.selected_album_title = "All Tracks".to_string();
-                    vec![MillerAction::LoadAllLibraryTracksForMiller { replace_child }.into()]
-                }
-                AllTracksScope::AllCompilations => {
-                    state.library.selected_album_title = "All Tracks".to_string();
-                    vec![MillerAction::LoadAllCompilationTracksForMiller { replace_child }.into()]
-                }
-                AllTracksScope::CompilationsByArtist {
-                    artist_key,
-                    artist_name,
-                } => {
-                    vec![
-                        MillerAction::LoadCompilationAllTracksForMiller {
-                            artist_key,
-                            artist_name,
-                            replace_child,
-                        }
-                        .into(),
-                    ]
-                }
-                AllTracksScope::Artist {
-                    artist_key,
-                    artist_name,
-                } => {
-                    state.library.selected_album_title = format!("All tracks by {}", artist_name);
-                    vec![
-                        MillerAction::LoadArtistAllTracksForMiller {
-                            artist_key,
-                            replace_child,
-                        }
-                        .into(),
-                    ]
-                }
-            }
-        }
-        BrowseItem::Compilations => {
-            vec![MillerAction::LoadCompilationsForMiller { replace_child }.into()]
-        }
-        BrowseItem::CompilationTracks {
-            artist_key,
-            artist_name,
-        } => {
-            vec![
-                MillerAction::LoadCompilationAlbumsForMiller {
-                    artist_key,
-                    artist_name,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Track { .. } => {
-            // The pane is a passive viewer that follows the focused
-            // track automatically. Auto-drill is a no-op (just keep
-            // sweeping). On explicit Right/Enter:
-            //   - pane closed → open it (focus stays on the tracks
-            //     column; pane is just a side viewer)
-            //   - pane already open → move focus *into* the pane so
-            //     the user can use Up/Down to navigate similar
-            //     tracks / Play. Right is the explicit "cross to
-            //     the next column" gesture; with the pane already
-            //     visible, that next column is the pane itself.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
-            } else {
-                vec![]
-            }
-        }
-        _ => vec![],
-    }
-}
-
 /// Handle Genre browsing with dynamic Miller columns
 pub(super) fn handle_genre_browse_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
     if let Some(actions) = intercept_play_row(
@@ -1710,62 +1580,6 @@ pub(super) fn handle_genre_browse_keys(key: event::KeyEvent, state: &mut AppStat
     }
 
     vec![]
-}
-
-/// Drill action for the currently-selected genre_nav row.
-pub(super) fn drill_actions_for_focused_genre_item(
-    state: &mut AppState,
-    replace_child: bool,
-) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.tag_nav.selected_item().cloned() else {
-        return vec![];
-    };
-    match item {
-        BrowseItem::Genre { key, .. } => {
-            vec![
-                MillerAction::LoadGenreAlbumsForMiller {
-                    genre_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            if let Some(col) = state.tag_nav.focused()
-                && col.grouped_by_album
-                && let Some(new_col) = helpers::drill_grouped_album(col, col.selected_index)
-            {
-                state.tag_nav.push_column(new_col);
-                return vec![];
-            }
-            state.library.selected_album_title = title;
-            vec![
-                MillerAction::LoadGenreTracksForMiller {
-                    album_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Track { .. } => {
-            // See artist drill helper — passive viewer; opens
-            // without taking focus, second drill enters the pane.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
-            } else {
-                vec![]
-            }
-        }
-        _ => vec![],
-    }
 }
 
 /// Handle Playlist browsing with dynamic Miller columns
@@ -1813,62 +1627,6 @@ pub(super) fn handle_playlist_browse_keys(
     }
 
     vec![]
-}
-
-/// Drill action for the currently-selected playlist_nav row.
-pub(super) fn drill_actions_for_focused_playlist_item(
-    state: &mut AppState,
-    replace_child: bool,
-) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.playlist_nav.selected_item().cloned() else {
-        return vec![];
-    };
-    match item {
-        BrowseItem::Playlist { key, .. } => {
-            vec![
-                MillerAction::LoadPlaylistTracksForMiller {
-                    playlist_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            if let Some(col) = state.playlist_nav.focused()
-                && col.grouped_by_album
-                && let Some(new_col) = helpers::drill_grouped_album(col, col.selected_index)
-            {
-                state.playlist_nav.push_column(new_col);
-                return vec![];
-            }
-            state.library.selected_album_title = title;
-            vec![
-                MillerAction::LoadAlbumTracksForMiller {
-                    album_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Track { .. } => {
-            // See artist drill helper — passive viewer; opens
-            // without taking focus, second drill enters the pane.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
-            } else {
-                vec![]
-            }
-        }
-        _ => vec![],
-    }
 }
 
 /// Scroll detail content independently of its explicit playback controls.
@@ -2059,100 +1817,6 @@ pub fn handle_browse_nav_keys(
 
         // Not handled by common navigation
         _ => None,
-    }
-}
-
-/// Update the column's selected_index for the filter's target category/column.
-pub fn update_filter_column_selection(state: &mut AppState, item_idx: usize) {
-    let category = state.list_filter.category;
-    let column = state.list_filter.column;
-
-    match category {
-        BrowseCategory::Library => {
-            if let Some(col) = state.artist_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
-        }
-        BrowseCategory::Playlists => {
-            if let Some(col) = state.playlist_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
-        }
-        BrowseCategory::Folders => {
-            if let Some(ref mut folder_state) = state.folder_state
-                && let Some(col) = folder_state.columns.get_mut(column)
-            {
-                col.selected_index = item_idx;
-            }
-        }
-        cat if cat.is_tag_section() => {
-            if let Some(col) = state.tag_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Truncate columns to the right of the filter's target column and move focus there.
-/// Call this when the filter query or selection changes to remove stale drill-down columns.
-pub fn truncate_filter_right_columns(state: &mut AppState) {
-    let column = state.list_filter.column;
-
-    match state.list_filter.category {
-        BrowseCategory::Library => {
-            state.artist_nav.columns.truncate(column + 1);
-            state.artist_nav.focused_column = column;
-        }
-        BrowseCategory::Playlists => {
-            state.playlist_nav.columns.truncate(column + 1);
-            state.playlist_nav.focused_column = column;
-        }
-        BrowseCategory::Folders => {
-            if let Some(ref mut fs) = state.folder_state {
-                fs.columns.truncate(column + 1);
-                fs.focused_column = column;
-            }
-        }
-        cat if cat.is_tag_section() => {
-            state.tag_nav.columns.truncate(column + 1);
-            state.tag_nav.focused_column = column;
-        }
-        _ => {}
-    }
-}
-
-/// Get the drill-down actions for the selected filtered item.
-/// This simulates pressing Enter on the selected item to drill into it.
-pub fn get_filter_drilldown_actions(state: &mut AppState) -> Vec<Action> {
-    let category = state.list_filter.category;
-
-    // Bypass `handle_*_browse_keys` and call the per-category drill
-    // helpers directly. The wrapping `handle_*_browse_keys` paths
-    // run extra logic — `intercept_play_row` (so a synthetic
-    // play-row column absorbs Enter as "play whole album"),
-    // `had_open_dependent` (auto-drill bookkeeping for active
-    // child columns), Backspace/Left back-out, alphabet jumps —
-    // none of which apply to "the user just confirmed a filter
-    // match". Skipping the wrapper guarantees Filter + Enter
-    // produces exactly the drill action the highlighted row's
-    // type calls for, regardless of cursor state.
-    //
-    // Folders still routes through `handle_folder_browse_keys`
-    // because its drill logic lives inline in that function
-    // rather than in a standalone helper.
-    match category {
-        BrowseCategory::Library => drill_actions_for_focused_artist_item(state, true, false),
-        BrowseCategory::Playlists => drill_actions_for_focused_playlist_item(state, false),
-        cat if cat.is_tag_section() => drill_actions_for_focused_genre_item(state, false),
-        BrowseCategory::Folders => handle_folder_browse_keys(
-            crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Enter,
-                crossterm::event::KeyModifiers::NONE,
-            ),
-            state,
-        ),
-        _ => vec![],
     }
 }
 

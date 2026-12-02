@@ -105,6 +105,24 @@ impl Store {
             revision: REVISION.fetch_add(1, Ordering::SeqCst),
         }
     }
+    pub fn observed_radio(&self) -> Result<super::radio::FolderRadio> {
+        Ok(self
+            .ticket("observed-radio-v1")
+            .read::<super::radio::FolderRadio>(REFRESH_INTERVAL)?
+            .map(|hit| hit.value)
+            .unwrap_or_default())
+    }
+
+    /// Serialize read-modify-write operations on observed albums across app instances.
+    pub fn update_radio(
+        &self,
+        merge: impl FnOnce(&mut super::radio::FolderRadio),
+    ) -> Result<super::radio::FolderRadio> {
+        self.ticket("observed-radio-v1").update("radio", |radio| {
+            merge(radio);
+            true
+        })
+    }
     pub fn scope_key(&self) -> &str {
         &self.scope
     }
@@ -150,6 +168,51 @@ impl Store {
     }
 }
 impl Ticket {
+    /// Lock the whole read/modify/write across instances sharing this library.
+    pub(crate) fn update<T: Default + Serialize + DeserializeOwned>(
+        &self,
+        lock_name: &str,
+        merge: impl FnOnce(&mut T) -> bool,
+    ) -> Result<T> {
+        std::fs::create_dir_all(&self.store.root)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(
+                self.store
+                    .root
+                    .join(format!(".{}-{lock_name}.lock", self.store.scope)),
+            )?;
+        fs4::fs_std::FileExt::lock_exclusive(&lock)?;
+        let ticket = self.store.ticket(&self.key);
+        // The request may predate a clear. The fresh write ticket also
+        // prevents a clear during this transaction from being undone.
+        let cleared = {
+            let guard = WRITES.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().is_some_and(|writes| {
+                writes
+                    .cleared
+                    .get(&self.store.root)
+                    .is_some_and(|r| *r >= self.revision)
+                    || writes
+                        .scopes
+                        .get(&(self.store.root.clone(), self.store.scope.clone()))
+                        .is_some_and(|r| *r >= self.revision)
+            })
+        };
+        if cleared {
+            return Ok(T::default());
+        }
+        let mut value = ticket
+            .read::<T>(REFRESH_INTERVAL)?
+            .map(|hit| hit.value)
+            .unwrap_or_default();
+        if merge(&mut value) {
+            ticket.write(&value)?;
+        }
+        Ok(value)
+    }
     fn path(&self) -> PathBuf {
         self.path_for(self.checkpoint)
     }
@@ -282,7 +345,7 @@ impl Ticket {
                 flate2::Compression::fast(),
             );
             let mut writer = BoundedWriter {
-                inner: encoder,
+                inner: std::io::BufWriter::with_capacity(64 * 1024, encoder),
                 remaining: MAX_EXPANDED,
             };
             serde_json::to_writer(
@@ -295,7 +358,11 @@ impl Ticket {
                     value,
                 },
             )?;
-            writer.inner.finish()?.flush()?;
+            let encoder = writer
+                .inner
+                .into_inner()
+                .map_err(|error| error.into_error())?;
+            encoder.finish()?.flush()?;
         }
         temporary.as_file().sync_all()?;
         anyhow::ensure!(
@@ -394,6 +461,7 @@ fn files(root: &Path) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
     }
     Ok(files)
 }
+#[cfg(not(target_os = "android"))]
 fn decode<T: DeserializeOwned>(reader: impl Read, limit: u64) -> Result<T> {
     let mut reader = reader.take(limit + 1);
     let mut bytes = Vec::new();
@@ -402,6 +470,19 @@ fn decode<T: DeserializeOwned>(reader: impl Read, limit: u64) -> Result<T> {
         .context("Read expanded library cache")?;
     anyhow::ensure!(reader.limit() > 0, "Expanded cache exceeds safety limit");
     serde_json::from_slice(&bytes).context("Invalid library cache")
+}
+
+#[cfg(target_os = "android")]
+use self::decode_streaming as decode;
+
+#[cfg(any(test, target_os = "android"))]
+fn decode_streaming<T: DeserializeOwned>(reader: impl Read, limit: u64) -> Result<T> {
+    // Large libraries can exceed available memory if the expanded JSON and
+    // the decoded catalog are resident together.
+    let mut reader = reader.take(limit + 1);
+    let snapshot = serde_json::from_reader(&mut reader);
+    anyhow::ensure!(reader.limit() > 0, "Expanded cache exceeds safety limit");
+    snapshot.context("Invalid library cache")
 }
 struct BoundedWriter<W> {
     inner: W,
@@ -422,9 +503,7 @@ impl<W: Write> Write for BoundedWriter<W> {
         self.inner.flush()
     }
 }
-pub fn clear_all() -> Result<usize> {
-    clear_at(&root())
-}
+#[cfg(test)]
 fn clear_at(root: &Path) -> Result<usize> {
     let mut guard = WRITES.lock().unwrap_or_else(|p| p.into_inner());
     let writes = guard.get_or_insert_with(Writes::default);
@@ -442,6 +521,17 @@ fn clear_at(root: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_cache_checks_the_expanded_limit_and_trailing_data() {
+        assert_eq!(
+            decode_streaming::<Vec<u32>>(&b"[1,2]"[..], 5).unwrap(),
+            [1, 2]
+        );
+        let error = decode_streaming::<Vec<u32>>(&b"[1,2] "[..], 5).unwrap_err();
+        assert!(error.to_string().contains("exceeds safety limit"));
+        assert!(decode_streaming::<Vec<u32>>(&b"[1,2]x"[..], 8).is_err());
+    }
 
     #[test]
     fn pressure_evicts_item_snapshots_before_an_older_library_index() {

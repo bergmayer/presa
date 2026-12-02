@@ -100,6 +100,11 @@ fn field(state: &AppState) -> Option<(&super::sources::dialogs::Field, Target, b
     ))
 }
 fn raw_document(state: &AppState) -> Option<Document> {
+    if state.tui_overlay_close.is_some()
+        && state.tui_overlay_close == super::tui_navigation::Overlay::current(state)
+    {
+        return None;
+    }
     let (target, text, cursor, selected, secret) = if state.palette.open {
         (
             Target::Palette,

@@ -486,6 +486,7 @@ mod performance_tests {
             &[],
             &[],
             &state.library.all_tracks,
+            &state.library.compilations,
         );
         let picked = local_candidates(
             &state,
@@ -520,6 +521,7 @@ mod performance_tests {
             &[],
             &[],
             &state.library.all_tracks,
+            &state.library.compilations,
         );
         let seeds: Vec<_> = state
             .library

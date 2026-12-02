@@ -46,6 +46,19 @@ fn fixture() -> AppState {
     state.playback_mode = PlaybackMode::Queue;
     state
 }
+fn long_artist_column() -> BrowseColumn {
+    BrowseColumn::new(
+        "Artists",
+        (0..128)
+            .map(|index| BrowseItem::Artist {
+                key: index.to_string(),
+                title: format!("{} {index}", if index < 64 { "Air" } else { "東京" }),
+                thumb: None,
+                is_placeholder: false,
+            })
+            .collect(),
+    )
+}
 fn draw(state: &mut AppState, width: u16, height: u16) -> Buffer {
     state.terminal_width = width;
     state.terminal_height = height;
@@ -190,6 +203,7 @@ fn compact_sidebar_opens_groups_and_restores_expanded_children() {
 #[test]
 fn queue_stays_on_the_right_and_tools_and_artist_labels_are_operable() {
     let mut state = fixture();
+    state.docked_queue = DockedQueue::Next;
     for view in [View::Browse, View::NowPlaying] {
         state.view = view;
         for (width, height) in [(160, 48), (100, 30), (60, 16)] {
@@ -250,13 +264,14 @@ fn pipe_toggles_queue_without_replacing_the_library_or_now_playing() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     for view in [View::Browse, View::NowPlaying] {
         let mut state = fixture();
+        state.docked_queue = DockedQueue::Next;
         state.view = view;
         assert!(matches!(
             key(&mut state, KeyCode::Char('|')).as_slice(),
             [Action::Navigation(NavigationAction::ToggleQueuePanel)]
         ));
         dispatch_navigation::dispatch(&tx, NavigationAction::ToggleQueuePanel, &mut state).unwrap();
-        assert!(!state.tui_queue_visible);
+        assert!(!state.docked_queue.visible());
         assert_eq!(state.view, view);
         draw(&mut state, 100, 30);
         assert!(state.hit_regions.queue_content.is_none());
@@ -268,6 +283,7 @@ fn pipe_toggles_queue_without_replacing_the_library_or_now_playing() {
 #[test]
 fn queue_focus_returns_to_the_visible_library_when_clicking_its_sidebar() {
     let mut state = fixture();
+    state.docked_queue = DockedQueue::Next;
     state.view = View::Browse;
     draw(&mut state, 120, 35);
     let queue = state
@@ -333,6 +349,7 @@ fn library_roots_share_source_actions_and_preserve_playback() {
 #[test]
 fn now_playing_multi_artist_fields_link_names_without_linking_the_track_title() {
     let mut state = fixture();
+    state.docked_queue = DockedQueue::Next;
     state.library.track_artists = vec![Artist {
         rating_key: "b".into(),
         title: "Artist B".into(),
@@ -367,7 +384,7 @@ fn headers_filter_and_commands_have_keyboard_and_pointer_targets() {
         column_controls::{ColumnControl, ColumnHeaderFocus},
     };
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     state.artist_nav.focused_column = 0;
     draw(&mut state, 120, 32);
@@ -469,7 +486,8 @@ fn headers_filter_and_commands_have_keyboard_and_pointer_targets() {
 #[test]
 fn columns_overflow_with_fixed_sidebar_and_scroll_back_to_parents() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.artist_nav.columns[0] = long_artist_column();
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     for index in 1..5 {
         state.artist_nav.columns.push(BrowseColumn::new(
@@ -520,6 +538,8 @@ fn columns_overflow_with_fixed_sidebar_and_scroll_back_to_parents() {
         state.hit_regions.category_column.as_ref().unwrap().area,
         sidebar
     );
+    state.artist_nav.focused_column = 0;
+    draw(&mut state, 100, 30);
     let artist = &state.hit_regions.miller_columns.as_ref().unwrap().columns[0];
     let alphabet = state.hit_regions.alphabet_strip.as_ref().unwrap();
     assert!(alphabet.area.x > artist.inner.x);
@@ -688,13 +708,13 @@ async fn journey_endpoint_fields_and_buttons_are_keyboard_and_mouse_operable() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     dispatch_search::dispatch(&tx, SearchAction::OpenAdventureLauncher, &mut state).unwrap();
     for (code, control) in [
-        (KeyCode::Tab, JourneyControl::End),
-        (KeyCode::Tab, JourneyControl::Count),
-        (KeyCode::Tab, JourneyControl::Types),
-        (KeyCode::Tab, JourneyControl::Results),
-        (KeyCode::Tab, JourneyControl::Swap),
-        (KeyCode::Tab, JourneyControl::Cancel),
-        (KeyCode::Tab, JourneyControl::Preview),
+        (KeyCode::Down, JourneyControl::End),
+        (KeyCode::Down, JourneyControl::Count),
+        (KeyCode::Down, JourneyControl::Types),
+        (KeyCode::Down, JourneyControl::Results),
+        (KeyCode::Right, JourneyControl::Swap),
+        (KeyCode::Down, JourneyControl::Cancel),
+        (KeyCode::Down, JourneyControl::Preview),
     ] {
         let actions = key_input::handle_key(
             KeyEvent::new(code, KeyModifiers::NONE),
@@ -876,7 +896,7 @@ fn terminal_header_and_transport_focus_do_not_intercept_desktop_navigation() {
 fn closing_a_filter_reveals_the_retained_selection_in_the_unfiltered_column() {
     use textamp::app::{action::SearchAction, handlers::dispatch_search};
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     state.artist_nav.columns[0].items = (0..100)
         .map(|index| BrowseItem::Artist {
@@ -909,18 +929,39 @@ fn closing_a_filter_reveals_the_retained_selection_in_the_unfiltered_column() {
 }
 
 #[test]
-fn tab_reaches_the_right_hand_alphabet_strip_without_changing_workspace() {
+fn column_header_arrows_reach_the_alphabet_strip_without_changing_workspace() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.artist_nav.columns[0] = long_artist_column();
+    state.artist_grid = true;
+    state
+        .artist_nav
+        .columns
+        .push(BrowseColumn::new("Open album detail", vec![]));
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
-    for _ in 0..8 {
-        key(&mut state, KeyCode::Tab);
+    key(&mut state, KeyCode::Up);
+    for _ in 0..12 {
+        key(&mut state, KeyCode::Right);
         if state.alphabet_strip_focused {
             break;
         }
     }
     assert!(state.alphabet_strip_focused);
     assert_eq!(state.view, View::Browse);
+    let selected = state.artist_nav.columns[0].selected_index;
+    key(&mut state, KeyCode::End);
+    assert_eq!(state.scroll.browse, Some((0, 64)));
+    assert_eq!(state.artist_nav.columns[0].selected_index, selected);
+    draw(&mut state, 160, 32);
+    assert!(
+        state
+            .hit_regions
+            .miller_item_rows
+            .iter()
+            .any(|(column, _, index)| *column == 0 && *index == 64)
+    );
+    assert_eq!(state.artist_nav.columns[1].title, "Open album detail");
+    assert_eq!(state.queue.index, Some(0));
     key(&mut state, KeyCode::Left);
     assert!(!state.alphabet_strip_focused);
     assert!(!state.category_column_focused);
@@ -929,7 +970,7 @@ fn tab_reaches_the_right_hand_alphabet_strip_without_changing_workspace() {
 #[test]
 fn opening_a_child_after_manual_pan_reveals_it_and_keeps_it_visible() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     for index in 1..4 {
         state.artist_nav.columns.push(BrowseColumn::new(
@@ -1046,7 +1087,7 @@ fn description_field_submits_without_losing_history_or_opening_a_dialog() {
 fn closing_the_decades_root_leaves_zero_columns() {
     use textamp::app::column_controls::ColumnControl;
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.browse_category = BrowseCategory::Decades;
     state.tag_nav.reset(
         "Decades",
@@ -1135,7 +1176,7 @@ fn closing_the_folder_root_removes_its_header_until_reopened_from_the_sidebar() 
 
     let mut state = fixture();
     state.browse_category = BrowseCategory::Folders;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     let mut folders = FolderNavigationState::for_library("fixture".into());
     folders
         .columns
@@ -1171,7 +1212,7 @@ fn closing_the_folder_root_removes_its_header_until_reopened_from_the_sidebar() 
 #[test]
 fn shift_click_next_in_track_details_queues_the_selected_track_and_following() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     let mut tracks = state.queue.tracks.clone();
     let mut second = tracks[0].clone();
@@ -1179,7 +1220,7 @@ fn shift_click_next_in_track_details_queues_the_selected_track_and_following() {
     second.title = "Song B".into();
     tracks.push(second);
     let mut column = BrowseColumn::new("Tracks", BrowseItem::from_tracks(&tracks));
-    column.tracks = tracks;
+    column.tracks = tracks.into();
     state.artist_nav.columns.push(column);
     state.artist_nav.focused_column = 1;
     state.track_pane_open = true;
@@ -1205,6 +1246,7 @@ fn shift_click_next_in_track_details_queues_the_selected_track_and_following() {
 #[test]
 fn tab_traversal_preserves_workspace_and_operates_queue_tools() {
     let mut state = fixture();
+    state.docked_queue = DockedQueue::Next;
     state.category_column_focused = true;
     draw(&mut state, 120, 32);
     for _ in 0..32 {
@@ -1222,7 +1264,7 @@ fn tab_traversal_preserves_workspace_and_operates_queue_tools() {
     state.palette.open = false;
     key(&mut state, KeyCode::BackTab);
     assert_eq!(state.view, View::Browse);
-    assert!(state.tui_artist_focus.is_some());
+    assert!(state.category_column_focused);
     assert_eq!(state.queue.tracks[0].rating_key, "track");
 }
 
@@ -1329,7 +1371,7 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
         }
         state.view = view;
         state.tui_sidebar_visible = sidebar;
-        state.tui_queue_visible = queue;
+        state.docked_queue.set_visible(queue);
         let mut track = state.queue.tracks[0].clone();
         track.parent_rating_key = Some("album".into());
         track.parent_title = Some("Night Signals".into());
@@ -1423,7 +1465,7 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
     state.tui_motion.initialize(true, false, false, start);
     state.tui_motion.sync(false, true, true, start);
     state.tui_sidebar_visible = false;
-    state.tui_queue_visible = true;
+    state.docked_queue.set_visible(true);
     state.view = View::NowPlaying;
     draw(&mut state, 120, 32);
     assert!(state.hit_regions.player_overlay.is_some());
@@ -1441,7 +1483,7 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
 #[test]
 fn inline_filter_leaves_adjacent_columns_and_their_keyboard_navigation_intact() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.category_column_focused = false;
     state.artist_nav.columns.push(BrowseColumn::new(
         "Albums",
@@ -1622,6 +1664,25 @@ fn settings_is_a_bounded_popover_and_close_exits_from_the_content_pane() {
 }
 
 #[test]
+fn up_from_settings_categories_selects_close_and_down_returns_without_dismissing() {
+    let mut state = fixture();
+    state.set_view(View::Settings);
+    state.settings_state.select_category(0);
+    state.settings_state.focus = SettingsFocus::Sections;
+    draw(&mut state, 120, 40);
+    key(&mut state, KeyCode::Up);
+    assert!(state.tui_overlay_close.is_some());
+    key(&mut state, KeyCode::Down);
+    assert!(state.tui_overlay_close.is_none());
+    assert_eq!(state.settings_state.category_index(), 0);
+    key(&mut state, KeyCode::Up);
+    assert!(matches!(
+        key(&mut state, KeyCode::Enter).as_slice(),
+        [Action::Navigation(NavigationAction::SetView(View::Browse))]
+    ));
+}
+
+#[test]
 fn shift_status_changes_only_on_modifier_events_and_releases_do_not_activate() {
     use crossterm::event::{KeyEventKind, ModifierKeyCode};
     let mut state = fixture();
@@ -1679,7 +1740,7 @@ fn reversed_player_transitions_do_not_include_library_cells_inside_the_player() 
     use std::time::{Duration, Instant};
     let mut state = fixture();
     state.tui_sidebar_visible = false;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.artist_nav.columns = vec![BrowseColumn::new(
         "Library Marker",
         (0..80)
@@ -1725,7 +1786,7 @@ fn reversed_player_transitions_do_not_include_library_cells_inside_the_player() 
 #[test]
 fn artist_artwork_uses_the_library_artwork_preference_and_reclaims_hidden_space() {
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.tui_sidebar_visible = false;
     let mut detail = BrowseColumn::new("Artist Details", vec![]);
     detail.details = Some(BrowseDetails::Artist(ArtistInfoDetails {
@@ -1771,7 +1832,7 @@ fn artist_artwork_uses_the_library_artwork_preference_and_reclaims_hidden_space(
 fn album_artwork_captions_move_below_large_covers_and_keep_the_year() {
     let mut state = fixture();
     state.tui_sidebar_visible = false;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.queue.tracks.clear();
     state.queue.index = None;
     let mut column = BrowseColumn::new(
@@ -1831,7 +1892,7 @@ fn album_artwork_captions_move_below_large_covers_and_keep_the_year() {
 fn filtered_artwork_clicks_select_the_visible_original_item() {
     let mut state = fixture();
     state.tui_sidebar_visible = false;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     state.album_grid = true;
     let mut column = BrowseColumn::new(
         "Albums",
@@ -1883,7 +1944,7 @@ fn filtered_artwork_clicks_select_the_visible_original_item() {
 }
 
 #[test]
-fn tab_moves_between_columns_without_changing_their_selected_items() {
+fn arrows_move_between_library_columns_and_tab_leaves_the_whole_library() {
     let mut state = fixture();
     state.view = View::Browse;
     state.category_column_focused = false;
@@ -1905,40 +1966,91 @@ fn tab_moves_between_columns_without_changing_their_selected_items() {
     state.artist_nav.focused_column = 0;
     state.artist_nav.columns[0].selected_index = 1;
     state.artist_nav.columns[1].selected_index = 2;
+    state.docked_queue = DockedQueue::Next;
     draw(&mut state, 160, 40);
-    key(&mut state, KeyCode::Tab);
+    key(&mut state, KeyCode::Right);
     assert_eq!(state.artist_nav.focused_column, 1);
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(state.view, View::Queue);
+    assert_eq!(state.artist_nav.focused_column, 1);
+    key(&mut state, KeyCode::BackTab);
+    assert!(state.category_column_focused);
     assert_eq!(state.artist_nav.columns[0].selected_index, 1);
     assert_eq!(state.artist_nav.columns[1].selected_index, 2);
-    key(&mut state, KeyCode::Tab);
-    assert_eq!(state.artist_nav.focused_column, 2);
-    key(&mut state, KeyCode::BackTab);
-    assert_eq!(state.artist_nav.focused_column, 1);
-    assert_eq!(state.artist_nav.columns[1].selected_index, 2);
+}
+
+#[test]
+fn up_from_first_sidebar_row_focuses_the_library_button() {
+    use textamp::app::tui_navigation::{SidebarButton, status};
+    let mut state = fixture();
+    state.category_column_focused = true;
+    state.category_column_index = 0;
+    draw(&mut state, 120, 32);
+    key(&mut state, KeyCode::Up);
+    assert_eq!(state.tui_sidebar_header, Some(SidebarButton::Toggle));
+    assert_eq!(status(&state).as_deref(), Some("Hide Library"));
+    let (tx, _) = tokio::sync::mpsc::channel(8);
+    assert!(matches!(
+        key(&mut state, KeyCode::Enter).as_slice(),
+        [Action::Navigation(NavigationAction::ToggleSidebar)]
+    ));
+    dispatch_navigation::dispatch(&tx, NavigationAction::ToggleSidebar, &mut state).unwrap();
+    assert!(!state.tui_sidebar_visible);
+    if cfg!(target_os = "macos") {
+        draw(&mut state, 120, 32);
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter).as_slice(),
+            [Action::Navigation(NavigationAction::ToggleSidebar)]
+        ));
+        dispatch_navigation::dispatch(&tx, NavigationAction::ToggleSidebar, &mut state).unwrap();
+        key(&mut state, KeyCode::Down);
+        assert_eq!(state.tui_sidebar_header, None);
+        assert_eq!(state.category_column_index, 0);
+    }
 }
 
 #[test]
 fn workspace_keyboard_reaches_history_on_the_queue_rail() {
     use textamp::app::{action::QueueAction, tui_navigation::RailControl};
     let mut state = fixture();
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     draw(&mut state, 120, 32);
-    for _ in 0..12 {
-        key(&mut state, KeyCode::Tab);
-        if state.tui_rail_focus.is_some() {
-            break;
-        }
-    }
+    let (tx, _) = tokio::sync::mpsc::channel(8);
+    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    key(&mut state, KeyCode::Tab);
     assert_eq!(state.tui_rail_focus, Some(RailControl::Next));
-    key(&mut state, KeyCode::Down);
-    assert_eq!(state.tui_rail_focus, Some(RailControl::History));
-    assert!(matches!(
-        key(&mut state, KeyCode::Enter).as_slice(),
-        [
-            Action::Queue(QueueAction::ShowHistory(true)),
-            Action::Navigation(NavigationAction::ToggleQueuePanel),
-        ]
-    ));
+    for history in [false, true] {
+        if history {
+            key(&mut state, KeyCode::Down);
+            assert_eq!(state.tui_rail_focus, Some(RailControl::History));
+        }
+        let actions = key(&mut state, KeyCode::Enter);
+        let [Action::Queue(QueueAction::ShowHistory(show))] = actions.as_slice() else {
+            panic!("expected the queue tab to open");
+        };
+        assert_eq!(*show, history);
+        textamp::app::handlers::dispatch_queue::dispatch(
+            &tx,
+            QueueAction::ShowHistory(*show),
+            &mut state,
+            &mut audio,
+        )
+        .unwrap();
+        draw(&mut state, 120, 32);
+        assert_eq!(state.docked_queue.history(), history);
+        if !history {
+            assert!(state.hit_regions.queue_content.is_some());
+        }
+        assert!(state.docked_queue.visible());
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter).as_slice(),
+            [Action::Navigation(NavigationAction::ToggleQueuePanel)]
+        ));
+        dispatch_navigation::dispatch(&tx, NavigationAction::ToggleQueuePanel, &mut state).unwrap();
+        draw(&mut state, 120, 32);
+        assert!(!state.docked_queue.visible());
+        assert!(state.hit_regions.queue_content.is_none());
+    }
     key(&mut state, KeyCode::BackTab);
     assert!(state.tui_rail_focus.is_none());
     assert_eq!(state.view, View::Browse);
@@ -1952,7 +2064,7 @@ fn workspace_empty_library_keeps_the_queue_divider_in_each_theme() {
     for theme in textamp::app::theme::ThemeName::all() {
         state.theme = *theme;
         for open in [true, false] {
-            state.tui_queue_visible = open;
+            state.docked_queue.set_visible(open);
             let buffer = draw(&mut state, 120, 32);
             let divider = if let Some(queue) = &state.hit_regions.queue_content {
                 queue.track_list.x - 1
@@ -1978,7 +2090,7 @@ fn workspace_artwork_tick_requests_visible_grid_tiles_past_the_first_band() {
     let mut state = fixture();
     state.album_grid = true;
     state.tui_sidebar_visible = false;
-    state.tui_queue_visible = false;
+    state.docked_queue.set_visible(false);
     let mut column = BrowseColumn::new(
         "Random Albums",
         (0..40)

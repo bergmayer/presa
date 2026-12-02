@@ -31,7 +31,7 @@ fn unknown_settings_sections_are_ignored_and_saved_sources_round_trip() {
     assert!(manager::startup_choice(&config).is_none());
     config.navidrome_sources.push(server());
     assert!(
-        matches!(manager::startup_choice(&config), Some(LibraryChoice::Navidrome { folder: Some(id), .. }) if id == "one")
+        matches!(manager::startup_choice(&config), Some(LibraryChoice::Navidrome { source }) if source.id == "server")
     );
     let saved = toml::to_string(&config).unwrap();
     assert!(!saved.contains("[plex]"));
@@ -88,34 +88,4 @@ async fn switching_accounts_cancels_connection_work() {
     state.advance_connection_generation();
     assert!(state.sources.nav_connection_task.is_none());
     assert!(task.await.unwrap_err().is_cancelled());
-}
-
-#[tokio::test]
-async fn clearing_cache_without_a_library_does_not_request_a_reload() {
-    let mut state = AppState::new();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    textamp::app::dispatch::dispatch_action(
-        textamp::app::action::SettingsAction::LibraryCacheCleared(Ok(0)).into(),
-        &mut state,
-        &mut audio,
-        &mut Config::default(),
-        &tx,
-    )
-    .await
-    .unwrap();
-    tokio::task::yield_now().await;
-    while let Ok(event) = rx.try_recv() {
-        assert!(
-            matches!(
-                event,
-                textamp::app::Event::Effect(Action::Settings(
-                    textamp::app::action::SettingsAction::CacheSizes { .. }
-                )) | textamp::app::Event::Artwork(_)
-            ),
-            "Only disk statistics may be refreshed: {event:?}"
-        );
-    }
-    assert!(state.notifications.last_error.is_none());
-    assert!(!state.library_loading);
 }

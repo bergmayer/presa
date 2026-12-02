@@ -24,10 +24,16 @@ impl Kind {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerSheet {
+    TrackInfo,
+    Related,
+}
+
 /// Metadata in display order, omitting unavailable values.
-pub fn track_rows(track: &Track) -> Vec<(String, String)> {
+pub fn track_rows(track: &Track, artist_label: &str) -> Vec<(String, String)> {
     let mut rows = vec![
-        ("Artist".into(), track.track_artist().into()),
+        ("Artist".into(), artist_label.into()),
         ("Album".into(), track.album_name().into()),
     ];
     if let Some(year) = track.year.or(track.parent_year) {
@@ -105,7 +111,7 @@ fn album_navigation_track(state: &AppState, key: &str) -> Option<Track> {
         && let Some(entry) = state
             .downloads
             .store
-            .entries
+            .entries()
             .values()
             .find(|entry| super::downloads::album_key(&entry.track) == key)
     {
@@ -134,12 +140,12 @@ fn album_navigation_track(state: &AppState, key: &str) -> Option<Track> {
         .browse_nav()?
         .columns
         .iter()
-        .flat_map(|column| &column.tracks)
+        .flat_map(|column| column.tracks.iter())
         .find(|track| track.parent_rating_key.as_deref() == Some(key))
         .cloned()
 }
 
-/// Related music with its loading or failure message.
+/// Related music with its loading message.
 #[derive(Clone, Default)]
 pub struct Similar {
     pub albums: bool,
@@ -235,7 +241,7 @@ pub fn similar_seed(state: &AppState) -> Option<(Track, bool)> {
     if !crate::app::sources::navidrome::recommendations::available(state) {
         return None;
     }
-    if state.view == View::NowPlaying && state.now_playing_details_visible {
+    if state.view == View::NowPlaying && state.player_sheet == Some(PlayerSheet::Related) {
         return state.current_track().cloned().map(|track| (track, false));
     }
     if state.view != View::Browse || state.desktop_player_visible {
@@ -271,25 +277,6 @@ pub fn similar_seed(state: &AppState) -> Option<(Track, bool)> {
     }
     None
 }
-/// Related content distinguishes an owned request, a completed result and a retryable failure.
-pub fn related_message(
-    result: Option<&Result<Vec<Track>, String>>,
-    pending: bool,
-) -> Option<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
-    if pending {
-        return Some(Cow::Borrowed("Loading similar music…"));
-    }
-    match result {
-        Some(Ok(tracks)) if !tracks.is_empty() => None,
-        Some(Ok(_)) => Some(Cow::Borrowed("No similar music found.")),
-        Some(Err(error)) => Some(Cow::Owned(format!(
-            "{error} · Choose Refresh Library to retry."
-        ))),
-        None => Some(Cow::Borrowed("Similar music is unavailable.")),
-    }
-}
-
 /// Keep a cached biography readable while its owned refresh is pending.
 impl ArtistInfoDetails {
     pub fn needs_web_search(&self) -> bool {
@@ -350,17 +337,16 @@ pub fn project(state: &AppState) -> Option<Document> {
     Some(with_related(state, preview, similar_seed(state)))
 }
 
-/// Metadata, inline lyrics and recommendations for the current playback item.
+/// Metadata and recommendations for the current playback item.
 pub fn now_playing_details(state: &AppState) -> Option<Document> {
-    if state.view != View::NowPlaying || !state.now_playing_details_visible {
+    if state.view != View::NowPlaying || state.player_sheet.is_none() {
         return None;
     }
     let track = state.current_track()?;
     let doc = Document {
         title: track.title.clone(),
-        subtitle: track.track_artist().into(),
-        rows: now_playing_rows(track),
-        lyrics: super::lyrics::inline_text(state, track).map(str::to_owned),
+        subtitle: state.library.compilations.artist_label(track).into_owned(),
+        rows: now_playing_rows(track, &state.library.compilations.artist_label(track)),
         track: Some(track.clone()),
         ..Default::default()
     };
@@ -377,7 +363,7 @@ pub fn album_artist(state: &AppState, column: &BrowseColumn) -> Option<(String, 
     let name = track
         .grandparent_title
         .as_deref()
-        .filter(|name| !name.trim().is_empty())?;
+        .filter(|name| crate::services::biography::identifies_artist(name))?;
     let artist_key = track.grandparent_rating_key.clone().or_else(|| {
         state
             .library
@@ -530,13 +516,6 @@ pub(crate) fn recommendation_tracks<'a>(
 
 fn with_related(state: &AppState, mut preview: Document, seed: Option<(Track, bool)>) -> Document {
     if state.downloads.is_offline() {
-        if preview.kind == Kind::Artist {
-            return preview;
-        }
-        preview.similar = Some(Similar {
-            message: "Unavailable offline".into(),
-            ..Default::default()
-        });
         return preview;
     }
     if crate::app::sources::navidrome::recommendations::available(state)
@@ -546,26 +525,17 @@ fn with_related(state: &AppState, mut preview: Document, seed: Option<(Track, bo
             albums,
             ..Default::default()
         };
-        match state.track_pane_similar.get(&seed.rating_key) {
-            Some(Ok(tracks)) if !state.track_pane_similar_loading.contains(&seed.rating_key) => {
-                similar.tracks = recommendation_tracks(&seed, tracks, albums)
-                    .cloned()
-                    .collect();
-                if similar.tracks.is_empty() {
-                    similar.message = "No similar music from other artists found.".into();
-                }
+        if state.track_pane_similar_loading.contains(&seed.rating_key) {
+            similar.message = "Loading similar music…".into();
+        } else if let Some(Ok(tracks)) = state.track_pane_similar.get(&seed.rating_key) {
+            similar.tracks = recommendation_tracks(&seed, tracks, albums)
+                .cloned()
+                .collect();
+            if similar.tracks.is_empty() {
+                return preview;
             }
-            result => {
-                similar.message = related_message(
-                    result,
-                    state.track_pane_similar_loading.contains(&seed.rating_key)
-                        || (result.is_none()
-                            && similar_seed(state)
-                                .is_some_and(|(visible, _)| visible.rating_key == seed.rating_key)),
-                )
-                .map(|message| message.into_owned())
-                .unwrap_or_default()
-            }
+        } else {
+            return preview;
         }
         preview.similar = Some(similar);
     }
@@ -647,11 +617,29 @@ fn preview_details(state: &AppState) -> Option<Document> {
                 .and_then(|n| n.focused())
                 .map(|c| &c.tracks[c.selected_index.min(c.tracks.len())..])
         };
-        let controls = track_controls(track, following);
+        let mut controls = track_controls(track, following);
+        for artist in state
+            .library
+            .compilations
+            .track_credits
+            .get(&track.rating_key)
+            .into_iter()
+            .flatten()
+        {
+            controls.push(Control::new(
+                format!("Show {}", artist.title),
+                BrowseAction::OpenInLibrary {
+                    artist_key: artist.rating_key.clone(),
+                    artist_name: artist.title.clone(),
+                    album_key: None,
+                    album_title: None,
+                },
+            ));
+        }
         return Some(Document {
             title: track.title.clone(),
-            subtitle: track.track_artist().into(),
-            rows: track_rows(track),
+            subtitle: state.library.compilations.artist_label(track).into_owned(),
+            rows: track_rows(track, &state.library.compilations.artist_label(track)),
             track: Some(track.clone()),
             genres: track.genres.clone(),
             controls,
@@ -707,8 +695,8 @@ fn preview_details(state: &AppState) -> Option<Document> {
             })?;
         return Some(Document {
             title: item.title.clone(),
-            rows: track_rows(&track),
-            subtitle: track.track_artist().into(),
+            rows: track_rows(&track, &state.library.compilations.artist_label(&track)),
+            subtitle: state.library.compilations.artist_label(&track).into_owned(),
             genres: track.genres.clone(),
             controls: vec![
                 Control::new(
@@ -717,12 +705,12 @@ fn preview_details(state: &AppState) -> Option<Document> {
                         track_index: nav.focused().map_or(0, |c| c.selected_index),
                     },
                 )
-                .with_following("Play Track and Following", FolderAction::PlayFolderTracks),
+                .with_alternate("Play Track and Following", FolderAction::PlayFolderTracks),
                 Control::new(
                     "Play Next",
                     QueueAction::EnqueueTracksNext(vec![track.clone()]),
                 )
-                .with_following(
+                .with_alternate(
                     "Play Track and Following Next",
                     QueueAction::EnqueueSelectionNext,
                 ),
@@ -730,7 +718,7 @@ fn preview_details(state: &AppState) -> Option<Document> {
                     "Add to Queue",
                     QueueAction::EnqueueTrack(Box::new(track.clone())),
                 )
-                .with_following(
+                .with_alternate(
                     "Add Track and Following to Queue",
                     QueueAction::EnqueueSelection,
                 ),
@@ -809,13 +797,6 @@ mod tests {
             task: Some(crate::app::tasks::TaskLease::new(&work)),
         };
         assert_eq!(artist_text(&info), "Cached biography");
-        assert!(!related_message(None, false).unwrap().contains("Loading"));
-        assert!(related_message(None, true).unwrap().contains("Loading"));
-        assert!(
-            related_message(Some(&Ok(vec![])), true)
-                .unwrap()
-                .contains("Loading")
-        );
         work.abort();
     }
     #[test]
@@ -838,8 +819,8 @@ mod tests {
 }
 
 /// Canonical metadata order for the Now Playing workspace.
-pub fn now_playing_rows(track: &Track) -> Vec<(String, String)> {
-    let mut rows = track_rows(track);
+pub fn now_playing_rows(track: &Track, artist_label: &str) -> Vec<(String, String)> {
+    let mut rows = track_rows(track, artist_label);
     if let Some(artist) = track.distinct_album_artist() {
         rows.push(("Album Artist".into(), artist.into()));
     }
@@ -858,19 +839,41 @@ mod now_playing_tests {
     use super::*;
 
     #[test]
+    fn scrolling_now_playing_keeps_lyrics_in_the_reader() {
+        let mut state = AppState::new();
+        state.view = View::NowPlaying;
+        state.player_sheet = Some(PlayerSheet::TrackInfo);
+        state.queue.tracks.push(Track {
+            rating_key: "song".into(),
+            title: "Song".into(),
+            lyrics: Some("A lyric".into()),
+            ..Default::default()
+        });
+        state.queue.index = Some(0);
+
+        let detail = now_playing_details(&state).unwrap();
+        assert_eq!(detail.title, "Song");
+        assert!(detail.lyrics.is_none());
+        assert_eq!(
+            crate::app::lyrics::inline_text(&state, state.current_track().unwrap()),
+            Some("A lyric")
+        );
+    }
+
+    #[test]
     fn album_artist_is_shown_only_when_the_recording_has_a_distinct_credit() {
         let mut track = Track {
             original_title: Some("Guest".into()),
             grandparent_title: Some("Ensemble".into()),
             ..Default::default()
         };
-        let rows = now_playing_rows(&track);
+        let rows = now_playing_rows(&track, track.track_artist());
         assert_eq!(rows[0], ("Artist".into(), "Guest".into()));
         assert_eq!(rows[1], ("Album Artist".into(), "Ensemble".into()));
         for artist in [Some(" GUEST "), Some(""), None] {
             track.grandparent_title = artist.map(String::from);
             assert!(
-                !now_playing_rows(&track)
+                !now_playing_rows(&track, track.track_artist())
                     .iter()
                     .any(|(label, _)| label == "Album Artist")
             );

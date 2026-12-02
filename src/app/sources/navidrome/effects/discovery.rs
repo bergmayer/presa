@@ -43,18 +43,33 @@ pub fn intercept(
     tx: &mpsc::Sender<Event>,
     session: &Session,
 ) -> Option<Vec<Action>> {
-    match action.clone() {
-        Action::Data(DataAction::LoadSimilarTracks { rating_key, title }) => {
-            load_similar(state, tx, session, rating_key, title, SimilarMode::Tracks)
-        }
-        Action::Data(DataAction::LoadSimilarAlbums { rating_key, title }) => {
-            load_similar(state, tx, session, rating_key, title, SimilarMode::Albums)
-        }
-        Action::Data(DataAction::LoadSimilarArtists { artist_key, title }) => {
-            load_similar(state, tx, session, artist_key, title, SimilarMode::Artists)
-        }
+    match action {
+        Action::Data(DataAction::LoadSimilarTracks { rating_key, title }) => load_similar(
+            state,
+            tx,
+            session,
+            rating_key.clone(),
+            title.clone(),
+            SimilarMode::Tracks,
+        ),
+        Action::Data(DataAction::LoadSimilarAlbums { rating_key, title }) => load_similar(
+            state,
+            tx,
+            session,
+            rating_key.clone(),
+            title.clone(),
+            SimilarMode::Albums,
+        ),
+        Action::Data(DataAction::LoadSimilarArtists { artist_key, title }) => load_similar(
+            state,
+            tx,
+            session,
+            artist_key.clone(),
+            title.clone(),
+            SimilarMode::Artists,
+        ),
         Action::Data(DataAction::LoadRelated { artist_key, title }) => {
-            state.related.source_title = title;
+            state.related.source_title = title.clone();
             state.related.source_key = artist_key.clone();
             state.related.loading = true;
             state.related.groups.clear();
@@ -62,6 +77,7 @@ pub fn intercept(
             let albums = state.library.albums.clone();
             let artists = state.library.artists.clone();
             let session = session.clone();
+            let artist_key = artist_key.clone();
             spawn(state, tx, "related", async move {
                 let result: anyhow::Result<_> = async {
                     let id = session.id(&artist_key)?;
@@ -113,8 +129,8 @@ pub fn intercept(
             });
         }
         Action::Data(DataAction::LoadTrackPaneSimilar { rating_key }) => {
-            if state.track_pane_similar.contains_key(&rating_key)
-                || state.track_pane_similar_loading.contains(&rating_key)
+            if state.track_pane_similar.contains_key(rating_key)
+                || state.track_pane_similar_loading.contains(rating_key)
             {
                 return Some(vec![]);
             }
@@ -133,8 +149,9 @@ pub fn intercept(
                         .into_iter()
                         .flat_map(|nav| nav.columns.iter().flat_map(|col| col.tracks.iter())),
                 )
-                .find(|track| track.rating_key == rating_key)
+                .find(|track| &track.rating_key == rating_key)
                 .cloned();
+            let rating_key = rating_key.clone();
             spawn(state, tx, "similar-pane", async move {
                 let result = async {
                     Ok(api
@@ -201,13 +218,13 @@ pub fn intercept(
                 .library
                 .albums
                 .iter()
-                .filter(|a| a.parent_rating_key.as_deref() == Some(&key))
+                .filter(|a| a.parent_rating_key.as_deref() == Some(key))
                 .cloned()
                 .collect();
             if let Some(l) = state.popups.adventure_launcher_mut() {
                 l.drill = AdventureDrillLevel::ArtistAlbums {
-                    artist_key: key,
-                    artist_name: name,
+                    artist_key: key.clone(),
+                    artist_name: name.clone(),
                     albums,
                 };
                 l.item_index = 0;
@@ -219,12 +236,12 @@ pub fn intercept(
             title,
             artist_name,
         }) => {
-            let tracks = browse::album_tracks(state, &key);
+            let tracks = browse::album_tracks(state, key);
             if let Some(l) = state.popups.adventure_launcher_mut() {
                 l.drill = AdventureDrillLevel::AlbumTracks {
-                    album_key: key,
-                    album_title: title,
-                    artist_name,
+                    album_key: key.clone(),
+                    album_title: title.clone(),
+                    artist_name: artist_name.clone(),
                     tracks,
                 };
                 l.item_index = 0;

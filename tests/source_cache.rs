@@ -240,9 +240,9 @@ async fn root_f5_forces_a_read_and_successful_empty_refresh_replaces_cache() {
             .value
             .is_empty()
     );
-    // Clear completion must reload this provider, not send its identity to Plex.
+    let choice = textamp::app::sources::LibraryChoice::Folder(state.sources.folders[0].clone());
     dispatch_action(
-        SettingsAction::LibraryCacheCleared(Ok(1)).into(),
+        SettingsAction::ClearSourceCache(choice).into(),
         &mut state,
         &mut audio,
         &mut Config::default(),
@@ -250,12 +250,20 @@ async fn root_f5_forces_a_read_and_successful_empty_refresh_replaces_cache() {
     )
     .await
     .unwrap();
-    while state.sources.listing.is_none() {
+    while cache
+        .listings()
+        .ticket("")
+        .read::<Vec<FolderEntry>>(Duration::ZERO)
+        .unwrap()
+        .is_some()
+    {
         receive(&mut state, &mut audio, &tx, &mut rx).await;
     }
-    while state.sources.listing.is_some() {
-        receive(&mut state, &mut audio, &tx, &mut rx).await;
-    }
+    assert!(
+        state.folder_state.as_ref().unwrap().columns[0]
+            .items
+            .is_empty()
+    );
     assert!(!state.library_loading);
 }
 

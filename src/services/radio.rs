@@ -12,6 +12,35 @@ pub const MIN_RANDOM_ARTIST_TRACKS: usize = 25;
 pub const MIN_STATION_ARTISTS: usize = 20;
 pub const SPARSE_STATION: &str = "Radio requires 20 playable albums by 20 distinct album artists";
 
+enum ArtistDiversity {
+    Collecting(HashSet<String>),
+    Eligible,
+}
+
+impl Default for ArtistDiversity {
+    fn default() -> Self {
+        Self::Collecting(HashSet::new())
+    }
+}
+
+impl ArtistDiversity {
+    fn add(&mut self, artist: &str) {
+        if let Self::Collecting(artists) = self {
+            if artists.contains(artist) {
+                return;
+            }
+            artists.insert(artist.to_owned());
+            if artists.len() == MIN_STATION_ARTISTS {
+                *self = Self::Eligible;
+            }
+        }
+    }
+
+    fn eligible(&self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Availability {
     pub moods: BTreeSet<String>,
@@ -55,12 +84,13 @@ impl Availability {
                 *artist_counts.entry(artist).or_insert(0usize) += 1;
             }
         }
-        let mut genres = HashMap::new();
-        let mut moods = HashMap::new();
-        let mut decades = HashMap::new();
-        let mut days = HashMap::new();
-        let mut distinct = HashSet::new();
-        let mut deep = HashSet::new();
+        drop(seen);
+        let mut genres: HashMap<&str, ArtistDiversity> = HashMap::new();
+        let mut moods: HashMap<&str, ArtistDiversity> = HashMap::new();
+        let mut decades: HashMap<u16, ArtistDiversity> = HashMap::new();
+        let mut days: HashMap<&str, ArtistDiversity> = HashMap::new();
+        let mut distinct = ArtistDiversity::default();
+        let mut deep = ArtistDiversity::default();
         let mut named_ids = HashMap::new();
         for a in albums {
             if let (Some(name), Some(id)) = (
@@ -96,45 +126,37 @@ impl Availability {
                         })
                 });
             let Some(owner) = owner else { continue };
-            distinct.insert(owner.clone());
+            distinct.add(&owner);
             if low.contains(album.rating_key.as_str()) {
-                deep.insert(owner.clone());
+                deep.add(&owner);
             }
             for (tags, groups) in [(&album.genre, &mut genres), (&album.mood, &mut moods)] {
                 for tag in tags.iter().filter(|g| !g.tag.trim().is_empty()) {
-                    groups
-                        .entry(tag.tag.clone())
-                        .or_insert_with(HashSet::new)
-                        .insert(owner.clone());
+                    groups.entry(tag.tag.as_str()).or_default().add(&owner);
                 }
             }
             if let Some(y) = album.year.filter(|y| *y > 0) {
-                decades
-                    .entry(y / 10 * 10)
-                    .or_insert_with(HashSet::new)
-                    .insert(owner.clone());
+                decades.entry(y / 10 * 10).or_default().add(&owner);
             }
             if let Some(d) = album
                 .originally_available_at
                 .as_deref()
                 .and_then(|s| s.get(s.len().checked_sub(5)?..))
             {
-                days.entry(d.to_owned())
-                    .or_insert_with(HashSet::new)
-                    .insert(owner.clone());
+                days.entry(d).or_default().add(&owner);
             }
             owners.insert(album.rating_key.clone(), owner);
         }
-        fn enough<K>(sets: HashMap<K, HashSet<String>>) -> impl Iterator<Item = K> {
+        fn enough<K>(sets: HashMap<K, ArtistDiversity>) -> impl Iterator<Item = K> {
             sets.into_iter()
-                .filter_map(|(k, v)| (v.len() >= MIN_STATION_ARTISTS).then_some(k))
+                .filter_map(|(k, v)| v.eligible().then_some(k))
         }
-        result.moods = enough(moods).collect();
-        result.genres = enough(genres).collect();
+        result.moods = enough(moods).map(str::to_owned).collect();
+        result.genres = enough(genres).map(str::to_owned).collect();
         result.decades = enough(decades).collect();
-        result.anniversaries = enough(days).collect();
-        result.library = distinct.len() >= MIN_STATION_ARTISTS;
-        result.deep_cuts = deep.len() >= MIN_STATION_ARTISTS;
+        result.anniversaries = enough(days).map(str::to_owned).collect();
+        result.library = distinct.eligible();
+        result.deep_cuts = deep.eligible();
         result.random_artists = result.supports(tracks.iter().filter(|t| {
             t.grandparent_rating_key
                 .as_ref()
@@ -162,9 +184,14 @@ impl Availability {
         })
     }
 
+    pub fn offers_artist_mix(&self) -> bool {
+        self.library
+    }
+
     pub fn offers(&self, id: &str, day: time::Date, sonic: bool, audio_moods: bool) -> bool {
         match id {
-            "randomAlbum" | "library" | "artist-picker" => self.library,
+            "randomAlbum" | "library" => self.library,
+            "artist-picker" => self.offers_artist_mix(),
             "randomArtist" => self.random_artists,
             "deepCuts" => self.deep_cuts,
             "timeTravel" | "decade" => !self.decades.is_empty(),

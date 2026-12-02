@@ -1,6 +1,8 @@
 //! Library navigation and inline configuration for radio stations.
 use super::{Action, AppState, action::*, state::*};
 
+#[cfg(any(feature = "terminal-ui", test))]
+#[cfg(feature = "terminal-ui")]
 pub(crate) fn shortcut_station<'a>(
     stations: &'a [crate::library::station::Station],
     preferred: Option<&str>,
@@ -140,6 +142,7 @@ pub fn configure(state: &mut AppState, key: &str) -> Vec<Action> {
     select(state, column, key)
 }
 
+#[cfg(feature = "terminal-ui")]
 pub fn key(state: &mut AppState, key: crossterm::event::KeyCode) -> Option<Vec<Action>> {
     use crossterm::event::KeyCode;
     let column = state.station_nav.focused_column;
@@ -168,6 +171,13 @@ pub fn key(state: &mut AppState, key: crossterm::event::KeyCode) -> Option<Vec<A
             }
             Some(vec![])
         }
+        KeyCode::Enter | KeyCode::Char('p') if state.track_pane_focused => {
+            let station = current.stations().get(index)?;
+            if station.requires_input() {
+                return Some(select(state, column, &station.key.clone()));
+            }
+            Some(vec![RadioAction::PlayStation(station.key.clone()).into()])
+        }
         KeyCode::Enter => {
             let station = current.stations().get(index)?.clone();
             state.track_pane_focused = !station.is_category();
@@ -177,9 +187,7 @@ pub fn key(state: &mut AppState, key: crossterm::event::KeyCode) -> Option<Vec<A
             }
             Some(actions)
         }
-        KeyCode::Char('p') if state.track_pane_focused => Some(vec![
-            RadioAction::PlayStation(current.stations().get(index)?.key.clone()).into(),
-        ]),
+
         _ => None,
     }
 }

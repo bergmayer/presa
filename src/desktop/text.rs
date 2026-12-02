@@ -1011,6 +1011,17 @@ impl Render for TextSurface {
                 this.repeat = event.is_held;
                 let modifiers = event.keystroke.modifiers;
                 if let Some(code) = key_code(&event.keystroke.key, modifiers) {
+                    if code == KeyCode::Enter
+                        && modifiers == Modifiers::default()
+                        && this.frame.as_ref().is_some_and(|frame| {
+                            frame.artwork_focused && !frame.mini_artwork.is_empty()
+                        })
+                    {
+                        window.dispatch_action(Box::new(super::EnterMiniPlayer), cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     let key = KeyEvent::new(code, key_modifiers(modifiers));
                     if let Some(command) = crate::app::shortcuts::navigation(key) {
                         let _ = this.commands.try_send(Command::Palette(command));
@@ -1579,9 +1590,12 @@ mod tests {
     }
     #[gpui_test_support::test]
     fn embedded_artwork_opens_the_shared_mini_player(cx: &mut TestAppContext) {
-        use super::super::{Desktop, WindowRegistry, WindowRole};
+        use super::super::{Desktop, MainWindow, PlayerPage};
         use gpui_kit::{AppContext, Context, Entity};
-        cx.update(super::super::init);
+        cx.update(|cx| {
+            super::super::init(cx);
+            super::super::keyboard::init(cx);
+        });
         let mut initial = super::super::engine::Snapshot::default();
         initial.presentation = crate::app::windowed_presentation::Presentation::windowed();
         let preparation = initial
@@ -1593,8 +1607,8 @@ mod tests {
         let (host, cx) = cx.add_window_view(move |window, cx: &mut Context<Desktop>| {
             let mut desktop = Desktop::new(
                 Arc::new(engine),
-                WindowRole::Library,
-                WindowRegistry::default(),
+                PlayerPage::Library,
+                MainWindow::default(),
                 window,
                 cx,
             );
@@ -1623,6 +1637,7 @@ mod tests {
                             frame: vt.frame().unwrap(),
                             breadcrumbs: vec![],
                             editor: None,
+                            artwork_focused: true,
                             mini_artwork: vec![ratatui::layout::Rect::new(2, 2, 3, 2)],
                             sidebar_symbols: vec![],
                             graphical_visualizer: None,
@@ -1646,6 +1661,16 @@ mod tests {
             .debug_bounds("mini-artwork-return")
             .expect("shared mini player");
         cx.simulate_click(cover.center(), Default::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("mini-artwork-return").is_none());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("mini-artwork-return").is_some());
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| assert!(!host.read(cx).mini_return_focus.is_focused(window)));
+        cx.simulate_keystrokes("left");
+        cx.update(|window, cx| assert!(host.read(cx).mini_return_focus.is_focused(window)));
+        cx.simulate_keystrokes("enter");
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("mini-artwork-return").is_none());
         assert!(host.read_with(cx, |host, _| host.text_surface.is_some()
@@ -1682,6 +1707,7 @@ mod tests {
             frame: vt.frame().unwrap(),
             breadcrumbs: Vec::new(),
             editor: None,
+            artwork_focused: false,
             mini_artwork: vec![],
             sidebar_symbols: Vec::new(),
             graphical_visualizer: None,
@@ -1757,6 +1783,7 @@ mod tests {
             frame: vt.frame().unwrap(),
             breadcrumbs: Vec::new(),
             editor: Some(document),
+            artwork_focused: false,
             mini_artwork: vec![],
             sidebar_symbols: Vec::new(),
             graphical_visualizer: None,

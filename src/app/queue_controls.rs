@@ -10,7 +10,7 @@ pub fn clear_tab(history: bool) -> QueueAction {
 }
 
 pub fn can_clear_tab(state: &AppState) -> bool {
-    if state.showing_queue_history {
+    if state.docked_queue.history() {
         !state.listening_history.is_empty()
     } else {
         definition(state, Tool::ClearQueue)

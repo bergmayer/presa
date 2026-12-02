@@ -12,3 +12,6 @@ pub use spectrogram::{
 pub use waveform::{
     WaveformCache, WaveformData, WaveformError, generate_waveform, generate_waveform_from_pcm,
 };
+
+#[cfg(any(feature = "terminal-ui", feature = "mobile"))]
+pub(crate) mod character_art;

@@ -23,12 +23,13 @@ pub enum TransportControl {
 impl TransportControl {
     pub fn enabled(self, state: &AppState) -> bool {
         match self {
-            Self::Track | Self::Menu | Self::Lyrics => state.current_track().is_some(),
+            Self::Lyrics => super::lyrics::available(state),
+            Self::Track | Self::Menu => state.current_track().is_some(),
             Self::Seek => {
                 state.playback.duration_ms > 0 && state.playback.status != PlayStatus::Stopped
             }
             Self::Clear => {
-                (state.tui_queue_visible || state.view == View::Queue)
+                (state.docked_queue.visible() || state.view == View::Queue)
                     && super::queue_controls::can_clear_tab(state)
             }
             _ => true,
@@ -94,7 +95,7 @@ pub fn activate(state: &mut AppState, control: TransportControl) -> Vec<Action> 
         ],
         Lyrics => vec![PlaybackAction::ShowLyrics.into()],
         Mute => vec![PlaybackAction::ToggleMute.into()],
-        Clear => vec![super::queue_controls::clear_tab(state.showing_queue_history).into()],
+        Clear => vec![super::queue_controls::clear_tab(state.docked_queue.history()).into()],
         Volume | Seek => vec![],
         Menu => {
             state.palette.player_context = true;
@@ -136,6 +137,7 @@ pub fn activate(state: &mut AppState, control: TransportControl) -> Vec<Action> 
 }
 
 /// Rendered controls in keyboard order; compact layouts skip hidden targets.
+#[cfg(feature = "terminal-ui")]
 pub fn visible(state: &AppState) -> Vec<TransportControl> {
     state.hit_regions.transport.as_ref().map_or_else(
         || TransportControl::ALL.to_vec(),

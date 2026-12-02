@@ -65,7 +65,10 @@ class Handler(BaseHTTPRequestHandler):
                     if endpoint == 'download' and self.server.download_delay: time.sleep(self.server.download_delay)
                     data = self.server.catalog.audio()
                     self.send_response(200); self.send_header('Content-Type', 'audio/wav'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data); return
-                self.server.catalog.EVENTS.append({'endpoint': endpoint, 'ids': query.get('id', query.get('songId', []))})
+                event = {'endpoint': endpoint, 'ids': query.get('id', query.get('songId', []))}
+                if endpoint == 'scrobble':
+                    event['submission'] = query.get('submission', ['true'])[0]
+                self.server.catalog.EVENTS.append(event)
                 body.update(self.server.catalog.response(endpoint, query))
                 if self.server.sonic and endpoint == 'findSonicPath':
                     songs = self.server.catalog.SONGS

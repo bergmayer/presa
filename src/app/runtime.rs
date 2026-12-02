@@ -51,7 +51,6 @@ impl Session {
     pub fn with_audio(config: Config, mut audio: AudioPlayer) -> Self {
         let mut state = AppState::new();
         state.audio_available = audio.has_audio();
-        state.gui_multiple_windows = config.ui.desktop_separate_player;
         state.playback.volume = config.playback.default_volume;
         state.transcode_kbps = config.playback.transcode_kbps;
         audio.set_volume(state.playback.volume);
@@ -110,7 +109,13 @@ impl Session {
     pub async fn shutdown(&mut self) -> bool {
         self.tasks.close();
         self.audio.stop();
-        crate::app::tasks::finish_blocking(Duration::from_secs(3)).await
+        self.completions.close();
+        let (history, downloads, files) = tokio::join!(
+            self.state.history_writer.finish(),
+            self.state.downloads.finish_storage(),
+            crate::app::tasks::finish_blocking(Duration::from_secs(3))
+        );
+        history && downloads && files
     }
 }
 
@@ -121,24 +126,17 @@ pub fn reduce(
     config: &Config,
     events: &mpsc::Sender<Event>,
 ) -> Vec<crate::app::Action> {
+    let tick = matches!(event, Event::Tick);
     let actions = match event {
-        Event::Key(key) => {
-            state.cache_mgmt.last_input_time = Instant::now();
-            crate::app::handlers::key_input::handle_key(key, state, config)
-        }
-        Event::Paste(text) => super::terminal_text::insert(&text, state, config),
-        Event::Resize(width, height) => {
-            state.terminal_width = width;
-            state.terminal_height = height;
-            state.seek_drag = None;
-            state.volume_drag = false;
-            vec![]
-        }
+        #[cfg(feature = "terminal-ui")]
+        Event::Terminal(input) => crate::tui::reduce_input(input, state, config, events),
         other => crate::app::dispatch::handle_core_event(other, state, events),
     };
     super::lyrics::reconcile(state, events);
     let mut actions = actions;
-    actions.extend(super::player_sync::poll(state, config));
+    if tick {
+        actions.extend(super::player_sync::poll(state, config));
+    }
     actions
 }
 
@@ -198,6 +196,11 @@ pub async fn initialize(
         .player_sync
         .history
         .clone_from(&config.player_sync_history);
+    state.artist_grid = config.ui.artist_grid;
+    state.column_grids.clone_from(&config.ui.column_grids);
+    state
+        .column_artwork_sizes
+        .clone_from(&config.ui.column_artwork_sizes);
     state.album_grid = config.ui.album_layout == crate::config::AlbumLayout::Grid;
     state.singles_track_limit = config
         .ui
@@ -257,6 +260,8 @@ enum PlaybackPhase {
 }
 impl PlaybackClock {
     pub fn poll(&mut self, state: &mut AppState, audio: &mut AudioPlayer) -> Vec<Event> {
+        // Deferred output can attach or replace its backend after startup.
+        state.vectorscope_tap = audio.sample_tap();
         let mut events = Vec::new();
         let next = state.next_track().map(|track| track.rating_key.clone());
         if next.as_deref() != state.sources.next_waveform.key() {
@@ -309,7 +314,7 @@ impl PlaybackClock {
             if attempt.phase == PlaybackPhase::Monitoring
                 && state.playback.auto_mix
                 && !audio.is_seeking()
-                && state.seek_drag.is_none()
+                && !state.seek_dragging()
                 && state.playback.duration_ms >= 20_000
                 && state.playback.position_ms >= state.playback.duration_ms.saturating_sub(4_000)
                 && state.playback.position_ms < state.playback.duration_ms
@@ -499,6 +504,31 @@ mod tests {
         assert!(state.studio_meters.available);
         assert!((state.studio_meters.rms[0] - 0.5).abs() < 0.0001);
         assert!((state.studio_meters.rms[1] - 0.25).abs() < 0.0001);
+    }
+
+    #[test]
+    fn clock_follows_pcm_when_deferred_output_changes_backend() {
+        let mut state = AppState::new();
+        let mut clock = PlaybackClock::default();
+        clock.poll(&mut state, &mut AudioPlayer::new_without_audio());
+        assert!(state.vectorscope_tap.is_none());
+
+        let mut audio = AudioPlayer::with_test_samples(&[(0.5, 0.25)]);
+        let (tx, _rx) = mpsc::channel(16);
+        state.playback.status = PlayStatus::Playing;
+        for event in clock.poll(&mut state, &mut audio) {
+            crate::app::dispatch::handle_core_event(event, &mut state, &tx);
+        }
+        assert_eq!(state.vectorscope_buffer.front(), Some(&(0.5, 0.25)));
+        assert!(state.studio_meters.available);
+
+        clock.poll(&mut state, &mut AudioPlayer::new_without_audio());
+        assert!(state.vectorscope_tap.is_none());
+        let mut replacement = AudioPlayer::with_test_samples(&[(-0.5, -0.25)]);
+        for event in clock.poll(&mut state, &mut replacement) {
+            crate::app::dispatch::handle_core_event(event, &mut state, &tx);
+        }
+        assert_eq!(state.vectorscope_buffer.back(), Some(&(-0.5, -0.25)));
     }
 
     #[test]

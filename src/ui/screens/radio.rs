@@ -9,7 +9,8 @@ pub fn render(frame: &mut Frame, state: &RenderState<'_>, single: bool, area: Re
     if area.is_empty() {
         return;
     }
-    let colors = &theme().colors;
+    let theme = theme();
+    let colors = &theme.colors;
     let count = state.station_nav.columns.len();
     let total = (count + usize::from(state.station_detail.is_some())).max(1);
     let visible = if single {
@@ -73,7 +74,10 @@ pub fn render(frame: &mut Frame, state: &RenderState<'_>, single: bool, area: Re
             let rows = column
                 .stations()
                 .iter()
-                .map(|station| ListItem::new(station.title.as_str()))
+                .enumerate()
+                .map(|(index, station)| {
+                    ListItem::new(station.title.as_str()).style(theme.library_row(index))
+                })
                 .collect::<Vec<_>>();
             frame.render_stateful_widget(
                 List::new(rows).highlight_style(if focused {

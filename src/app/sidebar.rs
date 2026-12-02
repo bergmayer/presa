@@ -93,6 +93,15 @@ pub fn collection_row(kind: super::sources::navidrome::commands::CollectionKind)
 }
 
 pub fn sidebar(state: &AppState) -> Vec<SidebarRow> {
+    sidebar_rows(state, false)
+}
+
+#[cfg(feature = "mobile")]
+pub fn mobile_sidebar(state: &AppState) -> Vec<SidebarRow> {
+    sidebar_rows(state, state.sources.active.navidrome().is_some())
+}
+
+fn sidebar_rows(state: &AppState, show_empty_radio: bool) -> Vec<SidebarRow> {
     let mut rows: Vec<_> = state
         .raw_category_rows()
         .into_iter()
@@ -339,7 +348,7 @@ pub fn sidebar(state: &AppState) -> Vec<SidebarRow> {
                     .is_some_and(|item| item.key() == key);
         }
     }
-    if !state.station_nav.columns.is_empty()
+    if (show_empty_radio || !state.station_nav.columns.is_empty())
         && !state
             .desktop_hidden_library_roots
             .contains(&LibraryRoot::Radio)
@@ -537,7 +546,7 @@ pub fn open_root(root: LibraryRoot, state: &mut AppState) -> Vec<Action> {
         LibraryRoot::Downloads => vec![super::downloads::Command::Open.into()],
         LibraryRoot::Mp3Players => {
             state.player_sync.column_cursor = 0;
-            state.player_sync.choosing_playlist = false;
+            state.player_sync.playlist_query.clear();
             state.player_sync.webdav_filter_focused = false;
             let mut actions = vec![super::player_sync::Command::Discover { quiet: false }.into()];
             if super::player_sync::webdav_filter(state).is_some() {

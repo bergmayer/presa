@@ -20,7 +20,7 @@ fn modal_replacement_and_confirmation_dismissal_preserve_only_library_parent() {
         title: "Clear?".into(),
         message: "Fixture".into(),
         selected_yes: false,
-        on_confirm: ConfirmAction::ClearLibraryCache,
+        on_confirm: ConfirmAction::RemoveFolder("fixture".into()),
     };
     state.popups.set_search_active(true);
     state

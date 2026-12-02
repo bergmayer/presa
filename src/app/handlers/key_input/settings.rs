@@ -79,6 +79,9 @@ pub(super) fn handle_settings_keys(
         };
         return vec![];
     }
+    if matches!(key.code, KeyCode::Esc | KeyCode::Left) && state.settings_state.close_activity() {
+        return vec![];
+    }
     if key.code == KeyCode::Esc {
         if focus == Focus::Sections {
             return vec![
@@ -164,7 +167,17 @@ pub(super) fn handle_settings_keys(
         }
         return vec![];
     }
-    let last = state.textamp_settings().len().saturating_sub(1);
+    if state.settings_state.page == crate::app::state::SettingsPage::Themes
+        && matches!(key.code, KeyCode::Char('r' | 'R'))
+    {
+        return vec![SettingsAction::ResetViewPreferences.into()];
+    }
+    let count = if state.settings_state.page == crate::app::state::SettingsPage::Caches {
+        crate::app::sources::library_choices(state).len()
+    } else {
+        state.textamp_settings().len()
+    };
+    let last = count.saturating_sub(1);
     let visible = state
         .hit_regions
         .settings_textamp

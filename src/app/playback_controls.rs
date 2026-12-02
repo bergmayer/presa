@@ -24,8 +24,8 @@ impl Control {
             next_following: None,
         }
     }
-    /// Attach the selected-track-and-following variant.
-    pub fn with_following(mut self, label: &str, action: impl Into<Action>) -> Self {
+    /// Attach an alternate action to the same control.
+    pub fn with_alternate(mut self, label: &str, action: impl Into<Action>) -> Self {
         self.alternate = Some((label.into(), std::sync::Arc::new(vec![action.into()])));
         self
     }
@@ -73,7 +73,7 @@ pub fn track_controls(track: &Track, following: Option<&[Track]>) -> Vec<Control
                 track_operation(track, following, TrackRange::Single, operation.placement()),
             );
             if following.is_some_and(|tracks| !tracks.is_empty()) {
-                control.with_following(
+                control.with_alternate(
                     operation.label_for(TrackRange::Following),
                     track_operation(
                         track,
@@ -106,6 +106,12 @@ pub fn album_controls(key: &str, title: &str) -> Vec<Control> {
                 rating_key: key.into(),
                 title: title.into(),
             },
+        )
+        .with_alternate(
+            "Play Shuffled",
+            QueueAction::PlayAlbumShuffled {
+                rating_key: key.into(),
+            },
         ),
         Control::new(
             "Add Album to Queue",
@@ -126,6 +132,14 @@ pub fn album_controls(key: &str, title: &str) -> Vec<Control> {
     controls
 }
 /// Commands for the selected collection and its ordered tracks.
+pub fn for_column(row: &PlayAllRow, column: &crate::app::state::BrowseColumn) -> Vec<Control> {
+    match row {
+        PlayAllRow::Album { rating_key, title } => album_controls(rating_key, title),
+        PlayAllRow::ArtistRadio { .. } => vec![play_all(row, &[])],
+        _ => collection_controls(row, &column.ready_tracks()),
+    }
+}
+
 pub fn collection_controls(row: &PlayAllRow, tracks: &[Track]) -> Vec<Control> {
     if let PlayAllRow::Album { rating_key, title } = row {
         return album_controls(rating_key, title);

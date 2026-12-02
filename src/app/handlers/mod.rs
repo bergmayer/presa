@@ -2,18 +2,18 @@
 //!
 //! Dispatch functions receive state and the resources needed for their actions.
 //!
-//! `key_input` holds the crossterm-fed dispatcher plus pure action-builder
-//! helpers (e.g. `navigate_to_album`,
-//! `truncate_filter_right_columns`) that the `dispatch_*` modules call.
-//!
-//! `mouse_input` handles ratatui-layout hit regions stored on `AppState`.
+//! The terminal-ui feature enables keyboard and pointer adapters for the
+//! standalone and embedded terminals. Shared navigation operations live in
+//! browse_drill and view_options.
 
 pub mod events;
 mod events_playlist;
 mod events_radio;
 pub mod helpers;
+#[cfg(feature = "terminal-ui")]
 pub mod key_input;
 pub mod lazy_art;
+#[cfg(feature = "terminal-ui")]
 pub mod mouse_input;
 
 pub mod dispatch_browse;

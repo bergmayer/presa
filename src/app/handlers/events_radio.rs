@@ -90,7 +90,7 @@ pub fn handle(event: RadioEvent, state: &mut AppState) -> Vec<Action> {
                 }
 
                 state.list_state.queue_index = 0;
-                state.set_view(View::Queue);
+                state.show_library_playback(Some(View::Queue));
                 state.set_status(if preserve_current {
                     "Sonic Mix ready".into()
                 } else {

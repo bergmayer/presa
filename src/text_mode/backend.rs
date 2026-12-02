@@ -208,7 +208,7 @@ impl Renderer {
         if !self.motion_initialized {
             state.tui_motion.initialize(
                 state.tui_sidebar_visible,
-                state.tui_queue_visible,
+                state.docked_queue.visible(),
                 player,
                 now,
             );
@@ -216,7 +216,7 @@ impl Renderer {
         }
         state.tui_motion.sync(
             state.tui_sidebar_visible,
-            state.tui_queue_visible,
+            state.docked_queue.visible(),
             player,
             now,
         );
@@ -309,7 +309,7 @@ mod tests {
         use crate::app::state::{AllTracksScope, BrowseColumn, BrowseItem};
         let mut state = AppState::new();
         state.tui_sidebar_visible = false;
-        state.tui_queue_visible = false;
+        state.docked_queue.set_visible(false);
         state.category_column_focused = false;
         state.artist_nav.columns = vec![BrowseColumn::new(
             "Artists",
@@ -345,9 +345,10 @@ mod tests {
                 is_placeholder: false,
             });
         }
-        state
-            .artist_nav
-            .push_column(BrowseColumn::new("Albums", items));
+        let mut albums = BrowseColumn::new("Albums", items);
+        state.initialize_column_artwork(&mut albums);
+        assert!(albums.artwork_visible);
+        state.artist_nav.push_column(albums);
         renderer.draw(&mut state).unwrap();
         renderer.settle_motion();
         let frame = renderer.draw(&mut state).unwrap();
@@ -397,27 +398,59 @@ mod tests {
             true,
             false,
         )));
-        let open = renderer.draw(&mut state).unwrap();
-        assert!(
-            !open.images.is_empty(),
-            "opening View Options must retain image encoding"
-        );
-        let popup = state.hit_regions.popup_outer.unwrap();
-        for image in &open.images {
-            let area = Rect::new(
+        let placement = |image: &vt::Image, metrics: Metrics| {
+            Rect::new(
                 image.column.max(0) as u16,
                 image.row.max(0) as u16,
                 image.size[0].div_ceil(u32::from(metrics.cell_width)) as u16,
                 image.size[1].div_ceil(u32::from(metrics.cell_height)) as u16,
-            );
-            assert!(
-                area.intersection(popup).is_empty(),
-                "image placement must be clipped behind the popover: {area:?}, {popup:?}"
-            );
-        }
+            )
+        };
+        let check = |frame: &vt::Frame, state: &AppState, metrics| {
+            let popup = state.hit_regions.popup_outer.unwrap();
+            assert!(!frame.images.is_empty());
+            for image in &frame.images {
+                let overlap = placement(image, metrics).intersection(popup);
+                for y in overlap.y..overlap.bottom() {
+                    for x in overlap.x..overlap.right() {
+                        assert!(
+                            state
+                                .hit_regions
+                                .motion_hidden
+                                .iter()
+                                .any(|area| area.contains((x, y).into())),
+                            "artwork covers a painted dialog cell at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        };
+        check(&renderer.draw(&mut state).unwrap(), &state, metrics);
+        renderer.settle_motion();
+        check(&renderer.draw(&mut state).unwrap(), &state, metrics);
+        assert!(state.hit_regions.motion_hidden.is_empty());
+        state.artwork.current_thumb = Some("cover".into());
+        state.artwork.current_data =
+            Some(include_bytes!("../../assets/artwork/album.png").to_vec());
+        check(&renderer.draw(&mut state).unwrap(), &state, metrics);
+        let resized = Metrics {
+            columns: 110,
+            rows: 32,
+            ..metrics
+        };
+        renderer.resize(resized).unwrap();
+        renderer.settle_motion();
+        check(&renderer.draw(&mut state).unwrap(), &state, resized);
+        let popup = state.hit_regions.popup_outer.unwrap();
         state.popups.set_sort(None);
+        renderer.settle_motion();
         let after = renderer.draw(&mut state).unwrap();
-        assert!(!after.images.is_empty());
+        assert!(
+            after
+                .images
+                .iter()
+                .any(|image| !placement(image, resized).intersection(popup).is_empty())
+        );
     }
 
     #[test]
@@ -462,17 +495,17 @@ mod tests {
         })
         .unwrap();
         let mut state = AppState::new();
-        state.tui_queue_visible = false;
+        state.docked_queue.set_visible(false);
         renderer.draw(&mut state).unwrap();
         state.view = View::NowPlaying;
-        state.tui_queue_visible = true;
+        state.docked_queue.set_visible(true);
         renderer.settle_motion();
         renderer.draw(&mut state).unwrap();
         assert!(!renderer.animating());
         let now = Instant::now();
         assert_eq!(state.tui_motion.player(true, now), 1.);
         assert_eq!(state.tui_motion.queue(true, now), 1.);
-        state.tui_queue_visible = false;
+        state.docked_queue.set_visible(false);
         renderer.draw(&mut state).unwrap();
         assert!(renderer.animating());
     }

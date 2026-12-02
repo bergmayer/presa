@@ -184,6 +184,30 @@ pub(in crate::app::sources::navidrome) async fn cover(
     let cache = crate::media::ArtworkCache::for_library(library_key);
     let cache_key = key.to_owned();
     let read = cache.clone();
+    let legacy_keys: Vec<_> = session
+        .source
+        .libraries
+        .iter()
+        .map(|folder| format!("navidrome:{}:{}", session.source.id, folder.id))
+        .filter(|key| key != library_key)
+        .collect();
+    if let Some(data) = crate::app::tasks::spawn_blocking(move || {
+        read.load(&cache_key, 32 * 86400).or_else(|| {
+            legacy_keys.iter().find_map(|key| {
+                crate::media::ArtworkCache::for_library(key).load(&cache_key, 32 * 86400)
+            })
+        })
+    })
+    .await?
+    {
+        return Ok(data);
+    }
+    let store = session.cache_store()?;
+    let permit = super::super::playlists::gate(&store, &format!("artwork:{key}"))
+        .lock_owned()
+        .await;
+    let cache_key = key.to_owned();
+    let read = cache.clone();
     if let Some(data) =
         crate::app::tasks::spawn_blocking(move || read.load(&cache_key, 32 * 86400)).await?
     {
@@ -193,6 +217,7 @@ pub(in crate::app::sources::navidrome) async fn cover(
     let cache_key = key.to_owned();
     let cached = data.clone();
     crate::app::tasks::spawn_blocking(move || {
+        let _permit = permit;
         if !cache.save(&cache_key, &cached) {
             tracing::warn!("Artwork cache write failed or was invalidated");
         }
@@ -494,30 +519,25 @@ pub fn prefetch_waveform(state: &mut AppState, tx: &mpsc::Sender<Event>) {
             {
                 return Ok(());
             }
-            let bytes = if let Some(path) = saved {
-                use tokio::io::AsyncReadExt;
-                let file = tokio::fs::File::open(path).await?;
-                let mut bytes = Vec::new();
-                file.take(128 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .await?;
-                anyhow::ensure!(
-                    bytes.len() <= 128 * 1024 * 1024,
-                    "Audio exceeds analysis limit"
-                );
-                bytes
+            let input = if let Some(path) = saved {
+                crate::media::analysis::AnalysisAudio::File(crate::library::MediaFile::local(path))
             } else {
                 let id = session.id(&key)?;
                 let url = session.client.stream_url(&id, 0)?;
-                session.client.bytes(url, 128 * 1024 * 1024).await?
+                crate::app::analysis_download::prepare_analysis_audio(
+                    None,
+                    url.as_str(),
+                    session.client.http(),
+                    crate::app::analysis_download::ANALYSIS_DOWNLOAD_TIMEOUT,
+                    None,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?
             };
             let analysis_key = key.clone();
             crate::app::tasks::analyze(move || -> anyhow::Result<()> {
-                let waveform = crate::media::generate_waveform(
-                    analysis_key,
-                    track.duration_ms(),
-                    std::sync::Arc::from(bytes),
-                )?;
+                let waveform =
+                    crate::media::generate_waveform(analysis_key, track.duration_ms(), input)?;
                 anyhow::ensure!(
                     crate::media::WaveformCache::default().save_scoped(&scope, &waveform),
                     "Could not save next waveform"

@@ -13,11 +13,12 @@ pub(super) struct PlaylistMark {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Command {
     Shutdown,
+    FavoritePlaying {
+        media_id: u64,
+        starred: bool,
+    },
     LyricsLanguage {
         index: usize,
-    },
-    NowPlayingDetails {
-        visible: bool,
     },
     LyricsFollow,
     LyricsSearch,
@@ -36,6 +37,7 @@ pub(super) enum Command {
     },
     Pop {
         depth: usize,
+        owner: Option<String>,
     },
     Tab {
         tab: Tab,
@@ -45,8 +47,10 @@ pub(super) enum Command {
     },
     Dismiss {
         sheet: Sheet,
+        instance: Option<u64>,
     },
     EditInput {
+        instance: u64,
         text: String,
     },
     ArtistRadioQuery {
@@ -55,9 +59,6 @@ pub(super) enum Command {
     RefreshCacheSizes,
     DismissNotice {
         message: String,
-    },
-    MoreRows {
-        owner: String,
     },
     ToggleTrackSelection {
         owner: String,
@@ -101,6 +102,7 @@ pub(super) enum Command {
         operation: Transport,
     },
     Seek {
+        media_id: u64,
         milliseconds: u64,
     },
     Volume {
@@ -119,6 +121,12 @@ pub(super) enum Command {
     QueueRemove {
         index: usize,
         key: String,
+    },
+    Visualizer {
+        mode: Option<String>,
+    },
+    DockQueue {
+        history: Option<bool>,
     },
     ClearHistory,
     HistoryTrack {
@@ -149,6 +157,9 @@ pub(super) enum Command {
     Connectivity {
         available: bool,
     },
+    HostVisibility {
+        foreground: bool,
+    },
     Describe {
         query: String,
     },
@@ -164,13 +175,16 @@ pub(super) enum Command {
         count: String,
     },
     PlaylistFilePicked {
+        instance: u64,
         generation: u64,
         path: Option<std::path::PathBuf>,
     },
     SubmitInput {
+        instance: u64,
         text: String,
     },
     Confirm {
+        instance: u64,
         accept: bool,
     },
     SetSingles {
@@ -191,6 +205,8 @@ pub(super) enum Sheet {
     Settings,
     Search,
     Palette,
+    TrackInfo,
+    Related,
     Lyrics,
     SavePlaylist,
     Downloads,
@@ -304,6 +320,7 @@ pub(super) use crate::app::navigation_history::LibraryNavigation;
 #[derive(Default)]
 pub(super) struct Adapter {
     pending_home_action: Option<(HomeAction, u64)>,
+    pub visualizer_open: bool,
     pub tab: Tab,
     pub sheet: Option<Sheet>,
     next_token: u64,
@@ -415,6 +432,9 @@ impl Adapter {
         state.playlist_nav.focused_column = ci;
         state.category_column_focused = false;
         state.track_pane_focused = false;
+    }
+    pub(super) fn retain_tokens(&mut self, tokens: &[u64]) {
+        self.visible_tokens.extend(tokens.iter().copied());
     }
     pub fn finish_projection(&mut self) {
         self.bindings
@@ -549,6 +569,12 @@ impl Adapter {
             })
         } else {
             match state.view {
+                View::NowPlaying if state.current_track().is_some() => {
+                    state.player_sheet.map(|sheet| match sheet {
+                        app::details::PlayerSheet::TrackInfo => Sheet::TrackInfo,
+                        app::details::PlayerSheet::Related => Sheet::Related,
+                    })
+                }
                 View::Settings => Some(Sheet::Settings),
                 _ => None,
             }
@@ -560,14 +586,9 @@ impl Adapter {
             _ => self.tab,
         };
     }
-    pub fn handle(
-        &mut self,
-        command: Command,
-        state: &mut AppState,
-        config: &crate::config::Config,
-    ) -> Vec<Action> {
+    pub fn handle(&mut self, command: Command, state: &mut AppState) -> Vec<Action> {
         match command {
-            Command::Shutdown => vec![],
+            Command::Shutdown | Command::HostVisibility { .. } => vec![],
             Command::RefreshCacheSizes => vec![SettingsAction::RefreshCacheStats.into()],
             Command::DismissNotice { message } => {
                 if state.notifications.last_error.as_deref() == Some(message.as_str()) {
@@ -582,17 +603,33 @@ impl Adapter {
                 }
                 vec![]
             }
-            Command::Dismiss { sheet } => {
+            Command::Dismiss { sheet, instance } => {
                 self.sync(state);
                 if self.sheet != Some(sheet) {
                     return vec![];
                 }
-                let actions = if sheet == Sheet::Palette {
+                let actions = if matches!(sheet, Sheet::TrackInfo | Sheet::Related) {
+                    state.player_sheet = None;
+                    vec![]
+                } else if sheet == Sheet::Palette {
                     state.palette.close();
                     vec![]
                 } else if sheet == Sheet::Confirm {
-                    return self.handle(Command::Confirm { accept: false }, state, config);
+                    return instance.map_or_else(Vec::new, |instance| {
+                        self.handle(
+                            Command::Confirm {
+                                instance,
+                                accept: false,
+                            },
+                            state,
+                        )
+                    });
                 } else {
+                    if matches!(sheet, Sheet::Input | Sheet::SavePlaylist)
+                        && (instance.is_none() || state.popups.input_instance() != instance)
+                    {
+                        return vec![];
+                    }
                     state.popups.close_all();
                     state.sources.nav_tasks.remove("lyrics");
                     let mut actions = vec![SearchAction::CloseSearchPopup.into()];
@@ -605,7 +642,10 @@ impl Adapter {
                 self.sync(state);
                 actions
             }
-            Command::EditInput { text } => {
+            Command::EditInput { instance, text } => {
+                if state.popups.input_instance() != Some(instance) {
+                    return vec![];
+                }
                 if let Some(input) = state.popups.input_dialog_mut() {
                     input.input = text.into();
                 }
@@ -636,10 +676,6 @@ impl Adapter {
                 let actions = app::navigation_history::back(state);
                 self.tab = Tab::Library;
                 actions
-            }
-            Command::NowPlayingDetails { visible } => {
-                state.now_playing_details_visible = visible && state.view == View::NowPlaying;
-                vec![]
             }
             Command::Tab { tab } => {
                 self.tab = tab;
@@ -680,11 +716,29 @@ impl Adapter {
                     state.palette.open = false;
                     vec![SettingsAction::OpenSettings.into()]
                 }
+                Some(sheet @ (Sheet::TrackInfo | Sheet::Related)) => {
+                    if state.view == View::NowPlaying && state.current_track().is_some() {
+                        state.player_sheet = Some(if sheet == Sheet::Related {
+                            app::details::PlayerSheet::Related
+                        } else {
+                            app::details::PlayerSheet::TrackInfo
+                        });
+                    }
+                    vec![]
+                }
                 Some(Sheet::Lyrics) => vec![PlaybackAction::ShowLyrics.into()],
                 _ => {
                     self.sync(state);
                     self.sheet
-                        .map(|sheet| self.handle(Command::Dismiss { sheet }, state, config))
+                        .map(|sheet| {
+                            self.handle(
+                                Command::Dismiss {
+                                    sheet,
+                                    instance: None,
+                                },
+                                state,
+                            )
+                        })
                         .unwrap_or_default()
                 }
             },
@@ -716,17 +770,23 @@ impl Adapter {
             Command::JourneyCount { count } => {
                 vec![SearchAction::AdventureLauncherSetTrackCount(count).into()]
             }
-            Command::PlaylistFilePicked { generation, path } => {
-                if !state
-                    .popups
-                    .input_dialog()
-                    .is_some_and(|input| match input.action_type {
-                        InputDialogAction::ImportPlaylist { generation: owner }
-                        | InputDialogAction::ExportPlaylist {
-                            generation: owner, ..
-                        } => owner == generation,
-                        _ => false,
-                    })
+            Command::PlaylistFilePicked {
+                instance,
+                generation,
+                path,
+            } => {
+                if state.popups.input_instance() != Some(instance)
+                    || generation != state.library_generation
+                    || !state
+                        .popups
+                        .input_dialog()
+                        .is_some_and(|input| match input.action_type {
+                            InputDialogAction::ImportPlaylist { generation: owner }
+                            | InputDialogAction::ExportPlaylist {
+                                generation: owner, ..
+                            } => owner == generation,
+                            _ => false,
+                        })
                 {
                     return vec![];
                 }
@@ -742,36 +802,18 @@ impl Adapter {
                 }
                 vec![]
             }
-            Command::SubmitInput { text } => {
+            Command::SubmitInput { instance, text } => {
+                if state.popups.input_instance() != Some(instance) {
+                    return vec![];
+                }
                 if let Some(dialog) = state.popups.input_dialog_mut() {
                     dialog.input = text.into();
                 } else {
                     return vec![];
                 }
-                app::handlers::key_input::handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Enter,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    state,
-                    config,
-                )
+                app::dialogs::submit_input(state)
             }
-            Command::Confirm { accept } => {
-                if let Some(dialog) = state.popups.confirm_dialog_mut() {
-                    dialog.selected_yes = accept;
-                } else {
-                    return vec![];
-                }
-                app::handlers::key_input::handle_key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Enter,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    state,
-                    config,
-                )
-            }
+            Command::Confirm { instance, accept } => app::dialogs::answer(state, instance, accept),
             Command::Select { owner, index, key } => {
                 let Some(column) = column_index(state, &owner) else {
                     return vec![];
@@ -836,22 +878,26 @@ impl Adapter {
                         activate: !has_child,
                     },
                 )
-                .actions
             }
-            Command::Pop { depth } => {
-                let group = usize::from(state.library_navigation.group().is_some());
+            Command::Pop { depth, owner } => {
+                if owner.is_some_and(|owner| owner != navigation_owner(state)) {
+                    return vec![];
+                }
                 let hidden = hidden_root_columns(state);
-                let count = state
-                    .browse_nav()
-                    .map_or(0, |nav| nav.columns.len())
-                    .saturating_sub(hidden)
-                    + group;
+                let count = navigation_columns(state).len();
                 if state.track_pane_open && depth >= count {
                     state.track_pane_open = false;
                     state.track_pane_focused = false;
                     return vec![];
                 }
                 let depth = state.library_navigation.pop(depth) + hidden;
+                if state.browse_category == BrowseCategory::Folders {
+                    app::browse_drill::cancel_folder_listing_from(state, depth);
+                }
+                if state.browse_category.is_tag_section() {
+                    state.tag_nav_request_id = state.tag_nav_request_id.wrapping_add(1);
+                    state.tag_nav.loading = false;
+                }
                 state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
                 state.playlist_nav_request_id = state.playlist_nav_request_id.wrapping_add(1);
                 state.playlist_nav.loading = false;
@@ -951,27 +997,6 @@ impl Adapter {
                 }
                 vec![]
             }
-            Command::MoreRows { owner } => {
-                let Some(index) = column_index(state, &owner) else {
-                    return vec![];
-                };
-                if let Some(column) = state.browse_nav().and_then(|nav| nav.columns.get(index))
-                    && let Some(lazy) = &column.lazy
-                    && !lazy.loading
-                    && lazy
-                        .total
-                        .is_none_or(|total| column.tracks.len() < total as usize)
-                {
-                    return vec![
-                        MillerAction::LoadMorePlaylistTracks {
-                            playlist_key: lazy.key.clone(),
-                            offset: column.tracks.len() as u32,
-                        }
-                        .into(),
-                    ];
-                }
-                vec![]
-            }
             Command::Filter { owner, query } => {
                 self.windows.remove(&owner);
                 if state
@@ -1014,17 +1039,17 @@ impl Adapter {
                 vec![]
             }
             Command::Palette { query } => app::command_palette::open_with_query(state, &query),
+            Command::FavoritePlaying { media_id, starred } => vec![
+                app::sources::navidrome::NavAction::Command(
+                    app::sources::navidrome::commands::Command::StarPlaying { media_id, starred },
+                )
+                .into(),
+            ],
             Command::Transport { operation } => vec![
                 match operation {
-                    Transport::Play if state.playback.status == PlayStatus::Playing => {
-                        return vec![];
-                    }
-                    Transport::Pause if state.playback.status != PlayStatus::Playing => {
-                        return vec![];
-                    }
-                    Transport::PlayPause | Transport::Play | Transport::Pause => {
-                        PlaybackAction::TogglePlayPause
-                    }
+                    Transport::Play => PlaybackAction::Play,
+                    Transport::Pause => PlaybackAction::Pause,
+                    Transport::PlayPause => PlaybackAction::TogglePlayPause,
                     Transport::OutputInterrupted => PlaybackAction::OutputInterrupted,
                     Transport::Previous => PlaybackAction::Previous,
                     Transport::Next => PlaybackAction::Next,
@@ -1033,7 +1058,15 @@ impl Adapter {
                 }
                 .into(),
             ],
-            Command::Seek { milliseconds } => vec![PlaybackAction::Seek(milliseconds).into()],
+            Command::Seek {
+                media_id,
+                milliseconds,
+            } => {
+                if media_id != state.playback.preparation_id {
+                    return vec![];
+                }
+                vec![PlaybackAction::Seek(milliseconds).into()]
+            }
             Command::Volume { value } => {
                 vec![PlaybackAction::SetVolume(value.clamp(0., 1.)).into()]
             }
@@ -1085,6 +1118,33 @@ impl Adapter {
                 };
                 vec![app::listening_history::track_action(&id, kind)]
             }
+            Command::Visualizer { mode } => {
+                let tab = mode.as_deref().and_then(|mode| {
+                    VisualizerTab::ALL
+                        .into_iter()
+                        .find(|tab| tab.name() == mode)
+                });
+                self.visualizer_open = tab.is_some();
+                state.visualizers_available = matches!(
+                    tab,
+                    Some(
+                        VisualizerTab::Spectrum
+                            | VisualizerTab::Spectrogram
+                            | VisualizerTab::Landscape
+                    )
+                );
+                if let Some(tab) = tab {
+                    state.visualizer_tab = tab;
+                }
+                vec![]
+            }
+            Command::DockQueue { history } => match history {
+                Some(history) => vec![QueueAction::ShowHistory(history).into()],
+                None if state.docked_queue != DockedQueue::Closed => {
+                    vec![NavigationAction::ToggleQueuePanel.into()]
+                }
+                None => Vec::new(),
+            },
             Command::ClearHistory => vec![QueueAction::ClearHistory.into()],
             Command::QueuePlay { index, key } => {
                 if queue_matches(state, index, &key) {
@@ -1140,9 +1200,8 @@ impl Adapter {
                             .find(|track| track.rating_key == item.key())
                             .and_then(|track| {
                                 track
-                                    .parent_rating_key
-                                    .clone()
-                                    .zip(track.parent_thumb.clone().or(track.thumb.clone()))
+                                    .best_thumb()
+                                    .map(|thumb| (track.rating_key.clone(), thumb.to_owned()))
                             }),
                         _ => None,
                     })
@@ -1221,13 +1280,7 @@ impl Adapter {
                     }
                 };
                 state.popups.set_library_dialog(Some(dialog));
-                app::sources::dialogs::key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Enter,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    state,
-                )
+                app::sources::dialogs::submit(state)
             }
             Command::CancelConnection { owner } => {
                 if owner.as_deref().is_some_and(|owner| {
@@ -1235,13 +1288,8 @@ impl Adapter {
                 }) {
                     return vec![];
                 }
-                app::sources::dialogs::key(
-                    crossterm::event::KeyEvent::new(
-                        crossterm::event::KeyCode::Esc,
-                        crossterm::event::KeyModifiers::NONE,
-                    ),
-                    state,
-                )
+                app::sources::dialogs::cancel(state);
+                vec![]
             }
             Command::SetSingles { count } => {
                 vec![SettingsAction::SetSinglesTrackLimit(count).into()]
@@ -1442,7 +1490,7 @@ impl Adapter {
                     if root == LibraryRoot::Radio {
                         return self.open_radio(state);
                     }
-                    app::sidebar::open_root(root, state)
+                    vec![NavigationAction::OpenLibraryRoot(root).into()]
                 } else if let Some(key) = row.playlist_key {
                     state.set_browse_category(BrowseCategory::Playlists, false);
                     state.category_column_focused = false;
@@ -1534,34 +1582,7 @@ impl Adapter {
                 if let Some(nav) = state.browse_nav_mut() {
                     nav.focused_column = column;
                 }
-                let mut actions = Vec::new();
-                match option {
-                    SortPopupOption::SortMode(mode) => actions.extend(
-                        app::handlers::key_input::sort_popup::apply_sort_mode(state, column, mode),
-                    ),
-                    SortPopupOption::Direction => actions.extend(
-                        app::handlers::key_input::sort_popup::toggle_sort_direction(state, column),
-                    ),
-                    SortPopupOption::Artwork => actions.extend(
-                        app::handlers::key_input::sort_popup::toggle_artwork(state, column),
-                    ),
-                    SortPopupOption::AlbumGrid => {
-                        actions.push(SettingsAction::SetAlbumGrid(true).into())
-                    }
-                    SortPopupOption::AlbumList => {
-                        actions.push(SettingsAction::SetAlbumGrid(false).into())
-                    }
-                    SortPopupOption::CompilationOnlyArtists => actions.push(
-                        SettingsAction::SetShowCompilationOnlyArtists(
-                            !state.show_compilation_only_artists,
-                        )
-                        .into(),
-                    ),
-                    SortPopupOption::GroupByAlbum => actions.extend(
-                        app::handlers::key_input::sort_popup::toggle_group_by_album(state, column),
-                    ),
-                }
-                actions
+                app::view_options::apply(state, column, option)
             }
         }
     }
@@ -1584,6 +1605,67 @@ impl Adapter {
         }
     }
 }
+fn navigation_columns(state: &AppState) -> Vec<String> {
+    let mut columns = state
+        .library_navigation
+        .group()
+        .map(|group| group_owner(state, group))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if !state.library_navigation.has_columns() {
+        return columns;
+    }
+    if state.browse_category == BrowseCategory::Folders {
+        if let Some(nav) = &state.folder_state {
+            columns.extend((0..nav.columns.len()).map(|index| owner(state, index)));
+        }
+    } else if state.desktop_library_root == LibraryRoot::Radio {
+        columns.extend(
+            state
+                .station_nav
+                .columns
+                .iter()
+                .map(|column| station_owner(state.library_generation, column)),
+        );
+        if let Some(key) = &state.station_detail {
+            columns.push(key.clone());
+        }
+    } else if let Some(nav) = state.browse_nav() {
+        columns.extend(
+            (hidden_root_columns(state)..nav.columns.len()).map(|index| owner(state, index)),
+        );
+    }
+    columns
+}
+
+pub(super) fn navigation_owner(state: &AppState) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    state.library_generation.hash(&mut hash);
+    state.jump_history.head().hash(&mut hash);
+    navigation_columns(state).hash(&mut hash);
+    state.track_pane_open.hash(&mut hash);
+    if state.track_pane_open {
+        if state.browse_category == BrowseCategory::Folders {
+            state
+                .folder_state
+                .as_ref()
+                .and_then(|nav| nav.selected_item())
+                .map(|item| &item.key)
+                .hash(&mut hash);
+        } else {
+            state
+                .browse_nav()
+                .and_then(|nav| nav.focused())
+                .and_then(|column| column.selected_item())
+                .map(BrowseItem::key)
+                .hash(&mut hash);
+        }
+    }
+    format!("{:x}", hash.finish())
+}
+
 pub(super) fn station_owner(generation: u64, column: &StationColumn) -> String {
     format!(
         "radio:{generation}:{}",
@@ -1722,7 +1804,6 @@ mod tests {
                 action: HomeAction::RandomAlbumRadio,
             },
             &mut state,
-            &Default::default(),
         );
         assert!(actions.is_empty());
         with_catalog_source(&mut state);
@@ -1744,31 +1825,104 @@ mod tests {
         assert!(adapter.pending_home_action.is_none());
     }
 
-    #[test]
-    fn remote_play_and_pause_are_idempotent() {
-        let mut state = AppState::new();
+    #[tokio::test]
+    async fn remote_play_and_pause_are_idempotent() {
+        let mut session = app::runtime::Session::with_audio(
+            Default::default(),
+            crate::audio::AudioPlayer::new_without_audio(),
+        );
         let mut adapter = Adapter::default();
-        for (status, operation, changes) in [
-            (PlayStatus::Playing, "play", false),
-            (PlayStatus::Paused, "pause", false),
-            (PlayStatus::Stopped, "pause", false),
-            (PlayStatus::Paused, "play", true),
-            (PlayStatus::Playing, "pause", true),
-        ] {
-            state.playback.status = status;
-            let command = serde_json::from_value(serde_json::json!({
-                "type": "transport", "operation": operation
-            }))
-            .unwrap();
-            let actions = adapter.handle(command, &mut state, &Default::default());
-            assert_eq!(actions.len(), usize::from(changes));
-            if changes {
-                assert!(matches!(
-                    actions.as_slice(),
-                    [Action::Playback(PlaybackAction::TogglePlayPause)]
-                ));
+        session.state.playback.status = PlayStatus::Buffering;
+        for _ in 0..2 {
+            let actions = adapter.handle(
+                Command::Transport {
+                    operation: Transport::Pause,
+                },
+                &mut session.state,
+            );
+            for action in actions {
+                session.dispatch(action).await.unwrap();
             }
         }
+        let event = app::Event::Playback(app::event::PlaybackEvent::BufferingEnd {
+            playback_id: session.state.playback.request_id,
+        });
+        app::dispatch::handle_core_event(event, &mut session.state, &session.events);
+        assert_eq!(session.state.playback.status, PlayStatus::Paused);
+    }
+
+    #[test]
+    fn stale_dialog_and_seek_commands_leave_current_targets_untouched() {
+        let mut state = AppState::new();
+        let mut adapter = Adapter::default();
+        for name in ["A", "B"] {
+            state.popups.set_confirm_dialog(Some(ConfirmDialog {
+                title: name.into(),
+                message: String::new(),
+                selected_yes: false,
+                on_confirm: ConfirmAction::RemoveFolder(name.into()),
+            }));
+        }
+        assert!(
+            adapter
+                .handle(
+                    Command::Confirm {
+                        instance: 1,
+                        accept: true
+                    },
+                    &mut state
+                )
+                .is_empty()
+        );
+        assert_eq!(state.popups.confirm_dialog().unwrap().title, "B");
+        assert!(matches!(
+            adapter.handle(Command::Confirm { instance: 2, accept: true }, &mut state).as_slice(),
+            [Action::Source(app::sources::SourceAction::Remove(id))] if id == "B"
+        ));
+        for _ in 0..2 {
+            state.popups.set_input_dialog(Some(InputDialog {
+                title: "Import".into(),
+                input: Default::default(),
+                action_type: InputDialogAction::ImportPlaylist { generation: 0 },
+            }));
+        }
+        assert!(
+            adapter
+                .handle(
+                    Command::PlaylistFilePicked {
+                        instance: 1,
+                        generation: 0,
+                        path: Some("old.m3u".into()),
+                    },
+                    &mut state
+                )
+                .is_empty()
+        );
+        assert_eq!(state.popups.input_instance(), Some(2));
+        state.playback.preparation_id = 2;
+        assert!(
+            adapter
+                .handle(
+                    Command::Seek {
+                        media_id: 1,
+                        milliseconds: 500
+                    },
+                    &mut state
+                )
+                .is_empty()
+        );
+        assert!(matches!(
+            adapter
+                .handle(
+                    Command::Seek {
+                        media_id: 2,
+                        milliseconds: 500
+                    },
+                    &mut state
+                )
+                .as_slice(),
+            [Action::Playback(PlaybackAction::Seek(500))]
+        ));
     }
 
     #[test]
@@ -1785,7 +1939,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into();
-        let config = crate::config::Config::default();
         let mut adapter = Adapter::default();
         let mut assets = super::super::projection::Assets::default();
         let snapshot = super::super::projection::model(&state, &mut adapter, &mut assets);
@@ -1801,7 +1954,6 @@ mod tests {
                 token: playlists[1]["token"].as_u64().unwrap(),
             },
             &mut state,
-            &config,
         );
         assert!(
             matches!(actions.as_slice(), [Action::Miller(MillerAction::LoadPlaylistTracksForMiller { playlist_key, .. })] if playlist_key == "second")
@@ -1811,30 +1963,34 @@ mod tests {
             "second"
         );
         state.playlist_nav_request_id = 10;
-        let completion = app::event::PlaylistEvent::PlaylistFirstPageLoaded {
+        let completion = app::event::PlaylistEvent {
             library_key: state.active_library.clone().unwrap(),
             request_id: 10,
             playlist_key: "second".into(),
-            tracks: vec![],
-            total: Some(0),
+            tracks: Ok(vec![]),
         };
         let (tx, _) = tokio::sync::mpsc::channel(32);
         app::dispatch::handle_core_event(app::Event::Playlist(completion), &mut state, &tx);
         let snapshot = super::super::projection::model(&state, &mut adapter, &mut assets);
         assert_eq!(snapshot["columns"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["columns"][0]["title"], "Playlists");
-        adapter.handle(Command::Pop { depth: 1 }, &mut state, &config);
+        adapter.handle(
+            Command::Pop {
+                depth: 1,
+                owner: None,
+            },
+            &mut state,
+        );
         assert!(matches!(
             state.library_navigation,
             LibraryNavigation::Group(app::sidebar::SidebarGroup::Playlists)
         ));
         app::dispatch::handle_core_event(
-            app::Event::Playlist(app::event::PlaylistEvent::PlaylistFirstPageLoaded {
+            app::Event::Playlist(app::event::PlaylistEvent {
                 library_key: state.active_library.clone().unwrap(),
                 request_id: 10,
                 playlist_key: "second".into(),
-                tracks: vec![],
-                total: Some(0),
+                tracks: Ok(vec![]),
             }),
             &mut state,
             &tx,
@@ -1850,16 +2006,20 @@ mod tests {
         state.library_navigation = LibraryNavigation::Columns(None);
         let mut adapter = Adapter::default();
         adapter.handle(
-            Command::Pop { depth: 1 },
+            Command::Pop {
+                depth: 1,
+                owner: None,
+            },
             &mut state,
-            &crate::config::Config::default(),
         );
         assert!(!state.track_pane_open);
         assert_eq!(state.artist_nav.columns.len(), 1);
         adapter.handle(
-            Command::Pop { depth: 0 },
+            Command::Pop {
+                depth: 0,
+                owner: None,
+            },
             &mut state,
-            &crate::config::Config::default(),
         );
         assert!(matches!(state.library_navigation, LibraryNavigation::Home));
         assert!(state.artist_nav.columns.is_empty());
@@ -1870,7 +2030,7 @@ mod tests {
         session: &mut app::runtime::Session,
         command: Command,
     ) {
-        for action in adapter.handle(command, &mut session.state, &session.config) {
+        for action in adapter.handle(command, &mut session.state) {
             adapter.observe(&action, &mut session.state);
             session.dispatch(action).await.unwrap();
         }
@@ -1946,10 +2106,35 @@ mod tests {
                     &mut session,
                     Command::Dismiss {
                         sheet: Sheet::LibraryPicker,
+                        instance: None,
                     },
                 )
                 .await;
                 assert_eq!(adapter.sheet, None);
+                assert!(
+                    app::command_catalog::disabled_reason(
+                        &session.state,
+                        &PaletteCommandKind::ArtistRadio
+                    )
+                    .is_some()
+                );
+                let albums: Vec<_> = (0..crate::services::radio::MIN_STATION_ARTISTS)
+                    .map(|i| crate::library::catalog::Album {
+                        rating_key: format!("album-{i}"),
+                        parent_rating_key: Some(format!("artist-{i}")),
+                        ..Default::default()
+                    })
+                    .collect();
+                let tracks: Vec<_> = albums
+                    .iter()
+                    .map(|album| crate::library::track::Track {
+                        rating_key: format!("track-{}", album.rating_key),
+                        parent_rating_key: Some(album.rating_key.clone()),
+                        ..Default::default()
+                    })
+                    .collect();
+                session.state.library.radio_availability =
+                    crate::services::radio::Availability::build(&tracks, &albums).into();
                 palette(&mut adapter, &mut session, PaletteCommandKind::ArtistRadio).await;
                 assert_eq!(adapter.sheet, Some(Sheet::ArtistRadio));
                 palette(&mut adapter, &mut session, PaletteCommandKind::GotoQueue).await;
@@ -1962,7 +2147,6 @@ mod tests {
     #[test]
     fn dismissing_palette_preserves_its_form_and_rejects_a_stale_second_dismissal() {
         let mut state = AppState::new();
-        let config = crate::config::Config::default();
         let mut adapter = Adapter::default();
         state.popups.set_input_dialog(Some(InputDialog {
             title: "Save Queue as Playlist".into(),
@@ -1974,7 +2158,6 @@ mod tests {
                 sheet: Some(Sheet::Palette),
             },
             &mut state,
-            &config,
         );
         adapter.sync(&state);
         assert_eq!(adapter.sheet, Some(Sheet::Palette));
@@ -1983,10 +2166,10 @@ mod tests {
                 adapter
                     .handle(
                         Command::Dismiss {
-                            sheet: Sheet::Palette
+                            sheet: Sheet::Palette,
+                            instance: None
                         },
-                        &mut state,
-                        &config
+                        &mut state
                     )
                     .is_empty()
             );
@@ -2009,7 +2192,6 @@ mod tests {
             rating_key: "fixture-track".into(),
             ..Default::default()
         });
-        let config = crate::config::Config::default();
         let mut adapter = Adapter::default();
         let mut tokens = vec![];
         for _ in 0..20 {
@@ -2025,7 +2207,7 @@ mod tests {
         assert!(tokens.iter().all(|current| *current == token));
         assert!(matches!(
             adapter
-                .handle(Command::Invoke { token }, &mut state, &config)
+                .handle(Command::Invoke { token }, &mut state)
                 .as_slice(),
             [Action::Queue(QueueAction::SetRepeat(RepeatMode::Queue))]
         ));
@@ -2035,7 +2217,7 @@ mod tests {
         adapter.finish_projection();
         assert!(
             adapter
-                .handle(Command::Invoke { token }, &mut state, &config)
+                .handle(Command::Invoke { token }, &mut state)
                 .is_empty()
         );
         assert!(adapter.bindings.is_empty());
@@ -2050,7 +2232,7 @@ mod tests {
         state.library_generation += 1;
         assert!(
             adapter
-                .handle(Command::Invoke { token }, &mut state, &config)
+                .handle(Command::Invoke { token }, &mut state)
                 .is_empty()
         );
         adapter.begin_projection();
@@ -2094,8 +2276,7 @@ mod connection_edit_tests {
                         fields: fields.clone(),
                         owner: Some("expired".into())
                     },
-                    &mut state,
-                    &Default::default()
+                    &mut state
                 )
                 .is_empty()
         );
@@ -2106,7 +2287,6 @@ mod connection_edit_tests {
                 owner: Some(owner),
             },
             &mut state,
-            &Default::default(),
         );
         assert!(
             matches!(actions.as_slice(), [Action::Source(app::sources::SourceAction::Navidrome(action))] if matches!(action.as_ref(), app::sources::navidrome::NavAction::Password { source, password, .. } if source.id == "saved" && source.name == "Edited" && password.is_empty()))

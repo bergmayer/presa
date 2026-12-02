@@ -79,6 +79,40 @@ async fn analyze(state: &mut AppState) {
     );
 }
 #[tokio::test]
+async fn large_download_generates_visualizers_offline_without_a_file_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio");
+    std::fs::write(&path, wav()).unwrap();
+    // Sparse padding reproduces the old size rejection without a large test asset.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(129 * 1024 * 1024)
+        .unwrap();
+    let mut state = AppState::new();
+    let (tx, _) = mpsc::channel(8);
+    dispatch_action(
+        textamp::app::downloads::Command::Offline(true).into(),
+        &mut state,
+        &mut AudioPlayer::new_without_audio(),
+        &mut Config::default(),
+        &tx,
+    )
+    .await
+    .unwrap();
+    state.set_playback_mode(PlaybackMode::Queue);
+    state.queue.tracks.push(Track {
+        rating_key: uuid::Uuid::new_v4().to_string(),
+        duration: Some(186),
+        ..Default::default()
+    });
+    state.queue.index = Some(0);
+    state.sources.media = textamp::app::sources::MediaPreparation::Ready(MediaFile::local(path));
+    analyze(&mut state).await;
+}
+
+#[tokio::test]
 async fn folder_visualizers_wait_for_preparation_then_analyze_all_folder_providers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("music.wav");
@@ -199,7 +233,7 @@ fn analysis_progress_is_scoped_to_the_current_track() {
     }
     assert_eq!(
         state.waveform.progress().unwrap().message(),
-        "Downloading audio… 25%"
+        "Waveform: downloading audio… 25%"
     );
 }
 

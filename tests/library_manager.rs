@@ -91,7 +91,7 @@ fn active_marker_is_visible_before_a_long_name_and_not_the_highlighted_row() {
 }
 
 #[test]
-fn sole_navidrome_folder_has_one_named_choice_in_settings_and_switcher() {
+fn navidrome_account_has_one_named_choice_regardless_of_server_folders() {
     let mut config = config();
     let source = &mut config.navidrome_sources[0];
     source.libraries = vec![textamp::navidrome::MusicFolder {
@@ -103,7 +103,7 @@ fn sole_navidrome_folder_has_one_named_choice_in_settings_and_switcher() {
         source: source.clone(),
         extensions: Default::default(),
     };
-    assert_eq!(session.client.folder.as_deref(), Some("1"));
+    assert!(session.client.folder.is_none());
     let mut state = AppState::new();
     manager::initialize(&mut state, &config);
     state.sources.active = ActiveSource::Navidrome(Box::new(session));
@@ -115,7 +115,7 @@ fn sole_navidrome_folder_has_one_named_choice_in_settings_and_switcher() {
             .filter(|c| matches!(c, LibraryChoice::Navidrome { .. }))
             .collect();
         assert_eq!(nav.len(), 1);
-        assert!(nav[0].label().starts_with("Music Library"));
+        assert_eq!(nav[0].label(), "Navidrome account");
         assert!(nav[0].active(&state));
     }
     state.sources.navidrome[0]
@@ -129,7 +129,7 @@ fn sole_navidrome_folder_has_one_named_choice_in_settings_and_switcher() {
             .iter()
             .filter(|c| matches!(c, LibraryChoice::Navidrome { .. }))
             .count(),
-        3
+        1
     );
 }
 
@@ -199,8 +199,9 @@ fn libraries_are_grouped_by_account_not_name() {
     let mut state = AppState::new();
     manager::initialize(&mut state, &cfg);
     let choices = sources::library_choices(&state);
-    assert!(choices[..3].iter().all(|c| c.group() == choices[0].group()));
-    assert!(matches!(choices[3], LibraryChoice::Folder(_)));
+    assert_eq!(choices.len(), 2);
+    assert!(matches!(choices[0], LibraryChoice::Navidrome { .. }));
+    assert!(matches!(choices[1], LibraryChoice::Folder(_)));
 }
 
 #[test]

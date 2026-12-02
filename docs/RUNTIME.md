@@ -53,7 +53,9 @@ Library generations reject completions from a previous library. Connection
 generations independently protect account validation. Replaceable tasks own
 leases; dropping a lease cancels its work. Provider operation IDs reject queued
 completions from a replaced request even within the same library. Async success
-and failure both retain their source and operation identities.
+and failure both retain their source and operation identities. A supervised
+worker panic carries its task ID. Recovery clears the matching lease and settles
+its operation. An obsolete failure cannot clear a replacement request.
 
 Modal content is exclusive. Similarity requests explicitly distinguish Ready,
 Loading with a request key, and Failed with an error. File preparation explicitly distinguishes Idle,
@@ -161,7 +163,9 @@ without waiting for the complete track catalog. Cached startup preserves source
 freshness timestamps and does not rewrite an unchanged compact catalog. Completed
 playlist/artwork warm summaries skip traversal until catalog identity or freshness
 changes, or either cache is cleared. Playlist revisions include server modification
-timestamps as well as track count and duration.
+timestamps as well as track count and duration. Mobile browse snapshots share
+unchanged queue and history sections across viewport and artwork updates. The
+native hosts receive the same Rust mailbox signals and apply revisions in order.
 
 The decoder publishes PCM in bounded blocks. The output callback commits to a
 complete multichannel frame before consuming it, or emits an entire silent frame
@@ -193,8 +197,7 @@ Ratatui controls publish typed hit targets from their rendered geometry. Tab
 switches panels; arrows traverse controls inside a panel. Terminal playback
 actions occupy detail content, while desktop headers may present compact actions.
 Contextual terminal commands use the palette; desktop commands use context menus.
-Terminal Settings is a popover; desktop Settings is an overlay in single-window mode
-and a native window in multi-window mode. Native
+Terminal Settings is a popover; desktop Settings is a dialog. Native
 window configuration and terminal image protocols remain frontend-specific.
 
 A terminal composition layer owns its cells and hit targets together. Now Playing
@@ -230,13 +233,11 @@ Activation commits frontend feedback first and saves the preference only after
 success. A failed or superseded preparation cannot alter that preference.
 External terminals cannot request windowed switching.
 Full-screen Help, Search and discovery surfaces remain active across presentations.
-Restored workflow and Settings windows take foreground priority over restored
-Library, Now Playing and Queue windows.
+Restored dialogs receive focus above the library or player.
 
-The desktop actor retains native window geometry and auxiliary-window identity.
+The desktop actor retains native window geometry.
 AppState retains navigation, filters, selection, queue, discovery, playback and
-staged Settings forms. Captured workflow contexts retain logical popup content
-and request identity without window geometry. Source-scoped item anchors bridge
+staged Settings forms. Dialog content and requests retain their ownership across presentation changes. Source-scoped item anchors bridge
 terminal-cell and native-pixel scroll positions, including filtered row order.
 Presentation identity rejects stale input/feedback; viewport revision rejects
 mouse events from an obsolete cell layout. Switching never reconnects a source,
@@ -248,7 +249,7 @@ The desktop actor distinguishes content, selection and playback projection work.
 Playback-only updates retain catalog, Settings and workflow models. Immutable
 artwork bytes are shared by snapshots. Idle workspaces publish no redundant
 frames; playback, visible progress and panel animation continue updating.
-Native windows, Settings and workflow adapters subscribe to snapshot changes.
+The main window and its Settings and workflow adapters subscribe to snapshot changes.
 Settings draft replies have an owned asynchronous receiver rather than a polling
 loop, and retain the editor's existing request-ownership checks.
 

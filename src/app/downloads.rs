@@ -15,10 +15,90 @@ pub struct State {
     network_offline: bool,
     pub group_by_album: bool,
     next: u64,
-    collection_requests: BTreeMap<u64, TaskLease>,
+    collection_requests: BTreeMap<u64, (CollectionKind, String, TaskLease)>,
     pub storage_error: Option<String>,
+    storage: Option<std::sync::mpsc::Sender<StorageMutation>>,
+    storage_done: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 impl State {
+    pub(crate) fn worker_failed(&mut self, failure: &super::tasks::WorkerFailure) -> bool {
+        let before = self.collection_requests.len();
+        self.collection_requests
+            .retain(|_, (_, _, lease)| !failure.owns(lease));
+        if let Some(job) = self.jobs.values_mut().find(
+            |job| matches!(&job.phase, Phase::Transferring { _lease, .. } if failure.owns(_lease)),
+        ) {
+            job.phase = Phase::Failed(failure.message.clone());
+            return true;
+        }
+        self.collection_requests.len() != before
+    }
+    fn store_mutation(
+        &mut self,
+        mutation: StorageMutation,
+        events: &mpsc::Sender<Event>,
+    ) -> anyhow::Result<()> {
+        if self.storage.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let mut store = self.store.clone();
+            let events = events.clone();
+            std::thread::Builder::new()
+                .name("textamp-download-store".into())
+                .spawn(move || {
+                    for mutation in receiver {
+                        let (committed_job, result) = match mutation {
+                            StorageMutation::Install {
+                                id,
+                                operation,
+                                entry,
+                                ready,
+                            } => {
+                                let result = crate::services::downloads::install(
+                                    &mut store,
+                                    id.clone(),
+                                    *entry,
+                                    &ready.file,
+                                    ready.artwork.as_deref(),
+                                );
+                                (Some((id, operation)), result)
+                            }
+                            StorageMutation::Remove(id) => (None, store.remove(&id)),
+                            StorageMutation::RemoveMany(ids) => (None, store.remove_many(&ids)),
+                            StorageMutation::Clear => (None, store.clear()),
+                        };
+                        let _ = events.blocking_send(Event::Effect(
+                            Command::StorageFinished {
+                                store: Box::new(store.clone()),
+                                committed_job,
+                                result: result.map_err(|error| error.to_string()),
+                            }
+                            .into(),
+                        ));
+                    }
+                    let _ = done.send(());
+                })?;
+            self.storage = Some(sender);
+            self.storage_done = Some(finished);
+        }
+        self.storage
+            .as_ref()
+            .unwrap()
+            .send(mutation)
+            .map_err(|_| anyhow::anyhow!("Download storage worker stopped"))
+    }
+
+    pub(crate) async fn finish_storage(&mut self) -> bool {
+        self.storage.take();
+        match self.storage_done.take() {
+            Some(done) => matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(4), done).await,
+                Ok(Ok(()))
+            ),
+            None => true,
+        }
+    }
+
     /// Manual Offline Mode and network reachability are independent.
     pub fn is_offline(&self) -> bool {
         self.manual_offline || self.network_offline
@@ -39,6 +119,9 @@ pub enum Phase {
         total: Option<u64>,
         _lease: TaskLease,
     },
+    Committing {
+        operation: u64,
+    },
     Failed(String),
 }
 #[derive(Clone, Debug)]
@@ -54,6 +137,18 @@ pub struct Ready {
     bytes: u64,
     artwork: Option<Vec<u8>>,
 }
+enum StorageMutation {
+    Install {
+        id: String,
+        operation: u64,
+        entry: Box<Entry>,
+        ready: Ready,
+    },
+    Remove(String),
+    RemoveMany(Vec<String>),
+    Clear,
+}
+
 /// Download intent and identity-bound asynchronous outcomes.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -78,7 +173,13 @@ pub enum Command {
         operation: u64,
         result: Result<Ready, String>,
     },
+    StorageFinished {
+        store: Box<Store>,
+        committed_job: Option<(String, u64)>,
+        result: Result<(), String>,
+    },
     Remove(String),
+    RemoveAlbum(String),
     Cancel(String),
     CancelAll,
     Clear,
@@ -111,11 +212,11 @@ pub fn selection(state: &AppState) -> Vec<Action> {
     if let Some(column) = state.browse_nav().and_then(|nav| nav.focused())
         && !column.tracks.is_empty()
     {
-        return vec![Command::Tracks(column.tracks.clone()).into()];
+        return vec![Command::Tracks(column.tracks.to_vec()).into()];
     }
     vec![]
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollectionKind {
     Album,
     Playlist,
@@ -142,9 +243,35 @@ fn start_collection(
     let generation = state.library_generation;
     state.downloads.next = state.downloads.next.wrapping_add(1);
     let operation = state.downloads.next;
+    let request_key = match kind {
+        CollectionKind::Album => state.library.compilations.canonical_album(&key).to_owned(),
+        CollectionKind::Playlist => key.clone(),
+    };
+    let members: Vec<_> = match kind {
+        CollectionKind::Album => state
+            .library
+            .compilations
+            .album_keys(&key)
+            .map(str::to_owned)
+            .collect(),
+        CollectionKind::Playlist => vec![],
+    };
+    let assembled = (members.len() > 1)
+        .then(|| super::sources::navidrome::effects::cached_album_tracks(state, &key))
+        .filter(|tracks| {
+            state.library.compilations.release_listing_complete(
+                &request_key,
+                tracks,
+                &state.library.albums,
+                true,
+            )
+        });
     let task = super::tasks::spawn(async move {
         let result = match kind {
-            CollectionKind::Album => session.album_tracks(&key).await,
+            CollectionKind::Album => match assembled {
+                Some(tracks) => Ok(tracks),
+                None => session.release_tracks(&members, false).await,
+            },
             CollectionKind::Playlist => session.playlist_tracks(&key).await,
         }
         .map_err(|error| error.to_string());
@@ -162,7 +289,7 @@ fn start_collection(
     state
         .downloads
         .collection_requests
-        .insert(operation, TaskLease::new(&task));
+        .insert(operation, (kind, request_key, TaskLease::new(&task)));
     notify(state, "Preparing download…".into());
     Ok(())
 }
@@ -204,8 +331,10 @@ pub async fn dispatch(
                 .unwrap_or_else(|| "Library".into());
             for track in tracks {
                 let id = Store::id(&library, &track);
-                if state.downloads.store.entries.contains_key(&id)
+                if state.downloads.store.entries().contains_key(&id)
                     || state.downloads.jobs.contains_key(&id)
+                    || (matches!(track.origin, TrackOrigin::Navidrome { .. })
+                        && state.downloads.store.find(&track).is_some())
                 {
                     continue;
                 }
@@ -298,42 +427,24 @@ pub async fn dispatch(
             if !state.downloads.jobs.get(&id).is_some_and(|job|matches!(job.phase,Phase::Transferring{operation:current,..} if current==operation)){return Ok(vec![]);}
             match result {
                 Ok(ready) => {
-                    let Some(job) = state.downloads.jobs.remove(&id) else {
-                        return Ok(vec![]);
-                    };
+                    let job = state.downloads.jobs.get_mut(&id).unwrap();
                     let mut entry = job.entry.clone();
                     entry.bytes = ready.bytes;
                     entry.artwork = ready.artwork.is_some();
-                    let mut store = state.downloads.store.clone();
-                    let commit_id = id.clone();
-                    let saved = super::tasks::spawn_blocking(move || {
-                        crate::services::downloads::install(
-                            &mut store,
-                            commit_id,
-                            entry,
-                            &ready.file,
-                            ready.artwork.as_deref(),
-                        )?;
-                        Ok::<_, anyhow::Error>(store)
-                    })
-                    .await?;
-                    match saved {
-                        Ok(store) => {
-                            state.downloads.store = store;
-                            notify(state, format!("Downloaded {}", job.entry.track.title));
-                        }
-                        Err(error) => {
-                            state.downloads.jobs.insert(
-                                id,
-                                Job {
-                                    phase: Phase::Failed(error.to_string()),
-                                    ..job
-                                },
-                            );
-                            state.set_error(format!("Download: {error}"));
-                        }
+                    job.phase = Phase::Committing { operation };
+                    if let Err(error) = state.downloads.store_mutation(
+                        StorageMutation::Install {
+                            id: id.clone(),
+                            operation,
+                            entry: Box::new(entry),
+                            ready,
+                        },
+                        tx,
+                    ) {
+                        state.downloads.jobs.get_mut(&id).unwrap().phase =
+                            Phase::Failed(error.to_string());
+                        state.set_error(format!("Download: {error}"));
                     }
-                    actions.extend(refresh(state));
                 }
                 Err(error) => {
                     if let Some(job) = state.downloads.jobs.get_mut(&id) {
@@ -342,25 +453,101 @@ pub async fn dispatch(
                 }
             }
         }
+        Command::StorageFinished {
+            store,
+            committed_job,
+            result,
+        } => {
+            state.downloads.store = *store;
+            if let Some((id, operation)) = committed_job
+                && state.downloads.jobs.get(&id).is_some_and(|job| {
+                    matches!(job.phase, Phase::Committing { operation: current } if current == operation)
+                })
+            {
+                match &result {
+                    Ok(()) => {
+                        if let Some(job) = state.downloads.jobs.remove(&id) {
+                            notify(state, format!("Downloaded {}", job.entry.track.title));
+                        }
+                    }
+                    Err(error) => state.downloads.jobs.get_mut(&id).unwrap().phase = Phase::Failed(error.clone()),
+                }
+            }
+            if let Err(error) = result {
+                state.set_error(format!("Download: {error}"));
+            }
+            actions.extend(refresh(state));
+        }
         Command::Cancel(id) => {
+            if state
+                .downloads
+                .jobs
+                .get(&id)
+                .is_some_and(|job| matches!(job.phase, Phase::Committing { .. }))
+            {
+                state
+                    .downloads
+                    .store_mutation(StorageMutation::Remove(id.clone()), tx)?;
+            }
             if state.downloads.jobs.remove(&id).is_some() {
                 notify(state, "Download cancelled".into());
                 actions.extend(refresh(state));
             }
         }
         Command::Remove(id) => {
+            state
+                .downloads
+                .store_mutation(StorageMutation::Remove(id.clone()), tx)?;
             state.downloads.jobs.remove(&id);
-            let mut store = state.downloads.store.clone();
-            let (store, result) = super::tasks::spawn_blocking(move || {
-                let result = store.remove(&id);
-                (store, result)
-            })
-            .await?;
-            state.downloads.store = store;
             actions.extend(refresh(state));
-            result?;
+        }
+        Command::RemoveAlbum(key) => {
+            let releases = &state.library.compilations;
+            let target = saved_target_key(state, &key).to_owned();
+            state
+                .downloads
+                .collection_requests
+                .retain(|_, (kind, pending, _)| {
+                    *kind != CollectionKind::Album || pending != &target
+                });
+            let mut ids: std::collections::BTreeSet<_> = state
+                .downloads
+                .store
+                .entries()
+                .iter()
+                .filter(|(_, entry)| saved_release_key(releases, &entry.track) == target)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.extend(
+                state
+                    .downloads
+                    .jobs
+                    .iter()
+                    .filter(|(_, job)| saved_release_key(releases, &job.entry.track) == target)
+                    .map(|(id, _)| id.clone()),
+            );
+            if !ids.is_empty() {
+                state.downloads.store_mutation(
+                    StorageMutation::RemoveMany(ids.iter().cloned().collect()),
+                    tx,
+                )?;
+                state.downloads.jobs.retain(|id, _| !ids.contains(id));
+                actions.extend(refresh(state));
+            }
         }
         Command::CancelAll => {
+            let committing: Vec<_> = state
+                .downloads
+                .jobs
+                .iter()
+                .filter(|(_, job)| matches!(job.phase, Phase::Committing { .. }))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in committing {
+                state
+                    .downloads
+                    .store_mutation(StorageMutation::Remove(id), tx)?;
+            }
             state.downloads.collection_requests.clear();
             state
                 .downloads
@@ -369,17 +556,10 @@ pub async fn dispatch(
             actions.extend(refresh(state));
         }
         Command::Clear => {
+            state.downloads.store_mutation(StorageMutation::Clear, tx)?;
             state.downloads.collection_requests.clear();
             state.downloads.jobs.clear();
-            let mut store = state.downloads.store.clone();
-            let (store, result) = super::tasks::spawn_blocking(move || {
-                let result = store.clear();
-                (store, result)
-            })
-            .await?;
-            state.downloads.store = store;
             actions.extend(refresh(state));
-            result?;
         }
         Command::Retry => {
             for job in state.downloads.jobs.values_mut() {
@@ -418,7 +598,7 @@ pub async fn dispatch(
     Ok(actions)
 }
 
-fn pump(state: &mut AppState, tx: &mpsc::Sender<Event>) {
+pub(super) fn pump(state: &mut AppState, tx: &mpsc::Sender<Event>) {
     if state.downloads.is_offline() {
         return;
     }
@@ -541,7 +721,7 @@ fn visible_tracks(state: &AppState) -> Vec<Track> {
     let mut tracks: Vec<_> = state
         .downloads
         .store
-        .entries
+        .entries()
         .values()
         .map(|entry| entry.track.clone())
         .chain(
@@ -599,6 +779,16 @@ pub(super) fn album_key(track: &Track) -> std::borrow::Cow<'_, str> {
         .into();
     }
     track.rating_key.as_str().into()
+}
+
+fn saved_release_key<'a>(
+    releases: &'a CompilationState,
+    track: &'a Track,
+) -> std::borrow::Cow<'a, str> {
+    match album_key(track) {
+        std::borrow::Cow::Borrowed(key) => releases.stored_album_group(key).into(),
+        owned => owned,
+    }
 }
 
 fn download_column(state: &AppState, tracks: Vec<Track>) -> BrowseColumn {
@@ -667,6 +857,7 @@ pub fn pending_status(state: &AppState, id: &str) -> Option<String> {
             .filter(|total| *total > 0)
             .map(|total| format!("Downloading · {}%", received.saturating_mul(100) / total))
             .unwrap_or_else(|| format!("Downloading · {}", crate::util::format_bytes(*received))),
+        Phase::Committing { .. } => "Saving download…".into(),
         Phase::Failed(error) => format!("Failed · {error}"),
     })
 }
@@ -694,7 +885,7 @@ pub(super) fn toggle_grouping(state: &mut AppState) -> Vec<Action> {
         return vec![];
     };
     let selected = column.selected_item().map(|item| item.key().to_owned());
-    let selected_track = if column.grouped_by_album {
+    let selected_track = if column.grouped_by_album() {
         column
             .album_groups
             .as_ref()
@@ -707,7 +898,7 @@ pub(super) fn toggle_grouping(state: &mut AppState) -> Vec<Action> {
     let key = selected_track
         .map(|track| {
             if state.downloads.group_by_album {
-                album_key(track)
+                saved_release_key(&state.library.compilations, track)
             } else {
                 track.rating_key.as_str().into()
             }
@@ -715,8 +906,9 @@ pub(super) fn toggle_grouping(state: &mut AppState) -> Vec<Action> {
         })
         .or(selected);
     if state.downloads.group_by_album {
-        column.clear_originals();
-        column.group_by_album();
+        column.group_by_album_key(|track| {
+            saved_release_key(&state.library.compilations, track).into_owned()
+        });
     } else {
         column.ungroup_by_album();
     }
@@ -751,7 +943,9 @@ pub fn open(state: &mut AppState) {
         label: "Downloads".into(),
     });
     if state.downloads.group_by_album {
-        column.group_by_album();
+        column.group_by_album_key(|track| {
+            saved_release_key(&state.library.compilations, track).into_owned()
+        });
     }
     state.artist_nav.columns = vec![column];
     state.artist_nav.focused_column = 0;
@@ -770,7 +964,9 @@ pub(super) fn refresh(state: &mut AppState) -> Option<Action> {
             Some(PlayAllRow::Album { rating_key, .. }) => {
                 let tracks = tracks
                     .iter()
-                    .filter(|track| album_key(track) == rating_key.as_str())
+                    .filter(|track| {
+                        saved_release_key(&state.library.compilations, track) == rating_key.as_str()
+                    })
                     .cloned()
                     .collect();
                 Some(download_column(state, tracks))
@@ -787,12 +983,13 @@ pub(super) fn refresh(state: &mut AppState) -> Option<Action> {
     updated.apply_sort(column.sort_mode);
     if !column.sort_ascending {
         updated.items.reverse();
-        updated.tracks.reverse();
+        std::sync::Arc::make_mut(&mut updated.tracks).reverse();
         updated.sort_ascending = false;
     }
     if state.downloads.group_by_album {
-        updated.clear_originals();
-        updated.group_by_album();
+        updated.group_by_album_key(|track| {
+            saved_release_key(&state.library.compilations, track).into_owned()
+        });
     }
     updated.selected_index = selected
         .and_then(|key| updated.items.iter().position(|item| item.key() == key))
@@ -922,7 +1119,8 @@ impl Menu {
                 Some("No downloads are running")
             }
             Self::Clear
-                if state.downloads.store.entries.is_empty() && state.downloads.jobs.is_empty() =>
+                if state.downloads.store.entries().is_empty()
+                    && state.downloads.jobs.is_empty() =>
             {
                 Some("No downloaded music")
             }
@@ -1038,7 +1236,7 @@ pub fn route(action: &Action, state: &mut AppState) -> Option<Vec<Action>> {
     if let Action::System(SystemAction::LoadAlbumArt(requests)) = action {
         let mut remaining = vec![];
         for (key, thumb) in requests {
-            let saved = state.downloads.store.entries.iter().find(|(_, entry)| {
+            let saved = state.downloads.store.entries().iter().find(|(_, entry)| {
                 entry.artwork
                     && (entry.track.rating_key == *key
                         || entry.track.parent_rating_key.as_ref() == Some(key)
@@ -1092,7 +1290,9 @@ pub fn route(action: &Action, state: &mut AppState) -> Option<Vec<Action>> {
     }
     let (key, placement) = match action {
         Action::Queue(
-            QueueAction::PlayAlbum { rating_key } | QueueAction::PlayAlbumNow { rating_key, .. },
+            QueueAction::PlayAlbum { rating_key }
+            | QueueAction::PlayAlbumNow { rating_key, .. }
+            | QueueAction::PlayAlbumShuffled { rating_key },
         ) => (rating_key, super::playback_controls::QueuePlacement::Now),
         Action::Queue(QueueAction::EnqueueAlbum { rating_key, .. }) => {
             (rating_key, super::playback_controls::QueuePlacement::End)
@@ -1102,14 +1302,16 @@ pub fn route(action: &Action, state: &mut AppState) -> Option<Vec<Action>> {
         }
         _ => return None,
     };
-    let tracks = saved_album(state, key);
+    let mut tracks = saved_album(state, key);
+    if matches!(action, Action::Queue(QueueAction::PlayAlbumShuffled { .. })) {
+        rand::seq::SliceRandom::shuffle(tracks.as_mut_slice(), &mut rand::rng());
+    }
     if tracks.is_empty() {
         if !state.downloads.is_offline()
-            && !state
-                .downloads
-                .jobs
-                .values()
-                .any(|job| album_key(&job.entry.track) == key.as_str())
+            && !state.downloads.jobs.values().any(|job| {
+                saved_release_key(&state.library.compilations, &job.entry.track)
+                    == saved_target_key(state, key)
+            })
         {
             return None;
         }
@@ -1196,15 +1398,20 @@ fn open_saved_details(
             } else {
                 artist_key.to_owned()
             };
-            state.popups.set_artist_bio(Some(ArtistBioPopup {
+            reopen_for_details(state, track);
+            let mut column = BrowseColumn::new(format!("Artist Details — {name}"), vec![]);
+            column.artwork_visible = true;
+            column.details = Some(BrowseDetails::Artist(ArtistInfoDetails {
                 artist_key: key,
                 artist_name: name.to_owned(),
                 document,
-                scroll: 0,
-                google_focused: false,
+                request_id: 0,
                 image_index: 0,
                 task: None,
             }));
+            state.initialize_column_artwork(&mut column);
+            state.artist_nav.push_column(column);
+            state.miller_reveal_right = true;
             return Some(vec![]);
         }
     };
@@ -1212,12 +1419,12 @@ fn open_saved_details(
     if destination == Destination::Track && !state.downloads.group_by_album {
         return Some(vec![BrowseAction::OpenTrackDetails.into()]);
     }
-    let key = album_key(&saved);
+    let key = saved_release_key(&state.library.compilations, &saved).into_owned();
     let tracks = saved_album(state, &key);
     let mut column = download_column(state, tracks);
     column.title = saved.album_name().into();
     column.play_all_row = Some(PlayAllRow::Album {
-        rating_key: key.into_owned(),
+        rating_key: key,
         title: saved.album_name().into(),
     });
     column.selected_index = column
@@ -1242,7 +1449,7 @@ fn reopen_for_details(state: &mut AppState, track: &Track) {
     state.sources.nav_tasks.remove("album-browse");
     open(state);
     let key = if state.downloads.group_by_album {
-        album_key(track)
+        saved_release_key(&state.library.compilations, track)
     } else {
         track.rating_key.as_str().into()
     };
@@ -1260,15 +1467,35 @@ pub(super) fn offline_artist(
     name: &str,
     seed: Option<&Track>,
 ) -> Option<crate::services::biography::Biography> {
+    let source = seed
+        .map(|track| track_identity(track).0)
+        .filter(|id| !id.is_empty());
+    let encoded_source = key
+        .strip_prefix("download-artist:")
+        .and_then(|identity| identity.split_once(':'))
+        .and_then(|(source, _)| urlencoding::decode(source).ok());
+    let source = source
+        .or(encoded_source.as_deref())
+        .or_else(|| {
+            key.strip_prefix("navidrome:")?
+                .rsplit_once(':')
+                .map(|(source, _)| source)
+        })
+        .or_else(|| {
+            state
+                .sources
+                .active
+                .navidrome()
+                .map(|session| session.source.id.as_str())
+        })
+        .or_else(|| state.sources.active.folder().map(String::as_str))?;
     let mut albums = BTreeMap::new();
-    for entry in state.downloads.store.entries.values() {
+    for entry in state.downloads.store.entries().values() {
         let track = &entry.track;
-        let same_source = seed
-            .is_some_and(|seed| track_identity(seed).0 == track_identity(track).0)
-            || (!key.is_empty()
-                && key.starts_with(&format!("navidrome:{}:", track_identity(track).0)));
-        if !(track.grandparent_rating_key.as_deref() == Some(key)
-            || (same_source && track.track_artist().eq_ignore_ascii_case(name)))
+        let same_source = track_identity(track).0 == source;
+        if !same_source
+            || !((!key.is_empty() && track.grandparent_rating_key.as_deref() == Some(key))
+                || track.track_artist().eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -1295,16 +1522,43 @@ pub(super) fn offline_artist(
     })
 }
 
+#[cfg(any(feature = "mobile", feature = "desktop"))]
+pub(crate) fn album_download_complete(state: &AppState, key: &str, tracks: &[Track]) -> bool {
+    if tracks.is_empty() {
+        return false;
+    }
+    let saved_listing =
+        state.downloads.is_offline() || state.desktop_library_root == LibraryRoot::Downloads;
+    tracks
+        .iter()
+        .all(|track| state.downloads.store.find(track).is_some())
+        && state.library.compilations.release_listing_complete(
+            saved_target_key(state, key),
+            tracks,
+            &state.library.albums,
+            saved_listing,
+        )
+}
+
+fn saved_target_key<'a>(state: &'a AppState, key: &'a str) -> &'a str {
+    if is_root_column(state, 0) {
+        state.library.compilations.stored_album_group(key)
+    } else {
+        state.library.compilations.canonical_album(key)
+    }
+}
+
 fn saved_album(state: &AppState, key: &str) -> Vec<Track> {
+    let target = saved_target_key(state, key);
     let mut tracks = state
         .downloads
         .store
-        .entries
+        .entries()
         .values()
-        .filter(|entry| album_key(&entry.track) == key)
+        .filter(|entry| saved_release_key(&state.library.compilations, &entry.track) == target)
         .map(|entry| entry.track.clone())
         .collect::<Vec<_>>();
-    tracks.sort_by_key(|track| (track.parent_index, track.index));
+    crate::services::compilations::order_release_tracks(&mut tracks);
     tracks
 }
 
@@ -1510,7 +1764,7 @@ mod tests {
         let add = |state: &mut AppState, title: &str| {
             let mut track = Track::from_folder("fixture", title);
             track.title = title.into();
-            state.downloads.store.entries.insert(
+            state.downloads.store.insert_entry(
                 Store::id("fixture", &track),
                 Entry {
                     library: "fixture".into(),
@@ -1567,16 +1821,230 @@ mod tests {
         assert_eq!(state.artist_nav.columns[0].selected_index, 2);
     }
 
+    #[cfg(feature = "mobile")]
+    #[tokio::test]
+    async fn combined_album_download_checks_and_removes_the_whole_release() {
+        use crate::app::sources::{ActiveSource, navidrome::Session};
+        let temp = tempfile::tempdir().unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (album, index, ok) in [
+                ("part-b", 2, true),
+                ("main", 0, false),
+                ("part-b", 2, true),
+                ("main", 0, true),
+                ("part-a", 1, true),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let target = std::str::from_utf8(&request)
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let target = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
+                assert_eq!(target.path(), "/rest/getAlbum");
+                assert!(target.query_pairs().any(|(k, v)| k == "id" && v == album));
+                let response = if ok {
+                    serde_json::json!({"status":"ok","album":{"id":album,"name":"Same album title","songCount":1,
+                        "song":[{"id":format!("track-{index}"),"title":"Same title","albumId":album,"track":index+1}]}})
+                } else {
+                    serde_json::json!({"status":"failed","error":{"code":70}})
+                };
+                let body = serde_json::json!({"subsonic-response":response}).to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let source = crate::navidrome::Source {
+            id: "split-release-fixture".into(),
+            name: "Fixture".into(),
+            url,
+            username: "fixture".into(),
+            libraries: vec![],
+        };
+        let session = Session {
+            client: crate::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
+            source,
+            extensions: Default::default(),
+        };
+        let mut state = AppState::new();
+        state.downloads.store = Store::load(temp.path().join("downloads")).unwrap();
+        let mut parts = vec![];
+        for (i, album) in ["main", "part-a", "part-b", "unrelated"]
+            .into_iter()
+            .enumerate()
+        {
+            let key = session.key(album);
+            let id = format!("track-{i}");
+            let track = Track {
+                origin: TrackOrigin::Navidrome {
+                    source_id: session.source.id.clone(),
+                    song_id: id.clone(),
+                },
+                rating_key: session.key(&id),
+                title: "Same title".into(),
+                parent_title: Some("Same album title".into()),
+                parent_rating_key: Some(key.clone()),
+                index: Some(i as u32 + 1),
+                ..Default::default()
+            };
+            Arc::make_mut(&mut state.library.albums).push(crate::library::models::Album {
+                rating_key: key,
+                leaf_count: Some(1),
+                ..Default::default()
+            });
+            parts.push(track);
+        }
+        let main = session.key("main");
+        let part = session.key("part-b");
+        let members = ["part-b", "main", "part-a"].map(|id| session.key(id));
+        for member in &members {
+            if member != &main {
+                state
+                    .library
+                    .compilations
+                    .complete_releases
+                    .insert(member.clone(), main.clone());
+            }
+        }
+        state
+            .library
+            .compilations
+            .release_members
+            .insert(main.clone(), members.into());
+        state.sources.active = ActiveSource::Navidrome(Box::new(session));
+        let (tx, mut rx) = mpsc::channel(8);
+        dispatch(Command::Album(part.clone()), &mut state, &tx)
+            .await
+            .unwrap();
+        let Some(Event::Effect(Action::System(SystemAction::Downloads(failed)))) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected member failure")
+        };
+        assert!(dispatch(failed, &mut state, &tx).await.is_err());
+        assert!(state.downloads.jobs.is_empty());
+        dispatch(Command::Album(part.clone()), &mut state, &tx)
+            .await
+            .unwrap();
+        let Some(Event::Effect(Action::System(SystemAction::Downloads(completion)))) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected collection resolution")
+        };
+        server.await.unwrap();
+        let actions = dispatch(completion, &mut state, &tx).await.unwrap();
+        let [Action::System(SystemAction::Downloads(Command::Tracks(selected)))] =
+            actions.as_slice()
+        else {
+            panic!("expected resolved tracks")
+        };
+        assert!(
+            selected
+                .iter()
+                .map(|t| &t.rating_key)
+                .eq(parts[..3].iter().map(|t| &t.rating_key))
+        );
+
+        // Opening the full release from the local catalog requires no further
+        // server reads. The fixture listener has already closed.
+        state.library.all_tracks = Arc::new(parts.clone());
+        dispatch(Command::Album(main.clone()), &mut state, &tx)
+            .await
+            .unwrap();
+        let Some(Event::Effect(Action::System(SystemAction::Downloads(
+            Command::CollectionReady {
+                result: Ok(cached), ..
+            },
+        )))) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("expected the complete cached release")
+        };
+        assert!(
+            cached
+                .iter()
+                .map(|track| &track.rating_key)
+                .eq(selected.iter().map(|track| &track.rating_key))
+        );
+
+        let save = |store: &mut Store, track: &Track| {
+            let file = temp.path().join("sample");
+            std::fs::write(&file, b"x").unwrap();
+            crate::services::downloads::install(
+                store,
+                Store::id("fixture", track),
+                Entry {
+                    library: "fixture".into(),
+                    library_name: "Fixture".into(),
+                    track: track.clone(),
+                    bytes: 1,
+                    artwork: false,
+                },
+                &file,
+                None,
+            )
+            .unwrap();
+        };
+        save(&mut state.downloads.store, &parts[0]);
+        save(&mut state.downloads.store, &parts[3]);
+        assert!(!album_download_complete(&state, &main, &parts[..1]));
+        assert!(!album_download_complete(&state, &main, selected));
+        for track in &parts[1..3] {
+            save(&mut state.downloads.store, track);
+        }
+        assert!(album_download_complete(&state, &part, selected));
+        state.downloads.group_by_album = true;
+        open(&mut state);
+        assert_eq!(state.artist_nav.columns[0].items.len(), 2);
+        assert_eq!(saved_album(&state, &part).len(), 3);
+        // An old excerpt record with the same title can refer to the release
+        // without supplying any of its tracks.
+        let excerpt = parts[3].parent_rating_key.as_ref().unwrap();
+        state
+            .library
+            .compilations
+            .complete_releases
+            .insert(excerpt.clone(), main.clone());
+        assert_eq!(
+            saved_album(&state, excerpt)[0].rating_key,
+            parts[3].rating_key
+        );
+        dispatch(Command::RemoveAlbum(part), &mut state, &tx)
+            .await
+            .unwrap();
+        apply_storage_result(&mut state, &tx, &mut rx).await;
+        let reopened = Store::load(state.downloads.store.root.clone()).unwrap();
+        assert_eq!(reopened.entries().len(), 1);
+        assert!(reopened.find(&parts[3]).is_some());
+        assert!(!album_download_complete(&state, &main, selected));
+    }
+
     #[tokio::test]
     async fn cancelling_album_resolution_rejects_its_late_tracks() {
         let mut state = AppState::new();
         let task = tokio::spawn(std::future::pending::<()>());
-        state
-            .downloads
-            .collection_requests
-            .insert(7, TaskLease::new(&task));
+        state.downloads.collection_requests.insert(
+            7,
+            (CollectionKind::Album, "album".into(), TaskLease::new(&task)),
+        );
         let (tx, _) = mpsc::channel(1);
-        dispatch(Command::CancelAll, &mut state, &tx).await.unwrap();
+        dispatch(Command::RemoveAlbum("album".into()), &mut state, &tx)
+            .await
+            .unwrap();
         let generation = state.library_generation;
         let actions = dispatch(
             Command::CollectionReady {
@@ -1624,6 +2092,7 @@ mod tests {
         };
         let stale = completion.clone();
         dispatch(completion, &mut state, &tx).await.unwrap();
+        apply_storage_result(&mut state, &tx, &mut rx).await;
         assert!(state.downloads.store.find(&track).is_some());
         dispatch(Command::Cancel(id.clone()), &mut state, &tx)
             .await
@@ -1645,7 +2114,7 @@ mod tests {
         assert_eq!(
             Store::load(state.downloads.store.root.clone())
                 .unwrap()
-                .entries
+                .entries()
                 .len(),
             1
         );
@@ -1654,10 +2123,55 @@ mod tests {
         assert_eq!(label, "Remove Download");
         assert!(matches!(&removal, Command::Remove(key) if key == &id));
         dispatch(removal, &mut state, &tx).await.unwrap();
+        apply_storage_result(&mut state, &tx, &mut rx).await;
         dispatch(stale, &mut state, &tx).await.unwrap();
-        assert!(state.downloads.store.entries.is_empty());
+        assert!(state.downloads.store.entries().is_empty());
         assert!(temporary.path().join("song.wav").exists());
     }
+    #[tokio::test]
+    async fn download_clear_does_not_wait_for_the_disk_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new();
+        state.downloads.store = Store::load(root.path().to_path_buf()).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.path().join("downloads.lock"))
+            .unwrap();
+        fs4::fs_std::FileExt::lock_exclusive(&lock).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            dispatch(Command::Clear, &mut state, &tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(lock);
+        apply_storage_result(&mut state, &tx, &mut rx).await;
+        assert!(state.downloads.finish_storage().await);
+    }
+
+    async fn apply_storage_result(
+        state: &mut AppState,
+        tx: &mpsc::Sender<Event>,
+        rx: &mut mpsc::Receiver<Event>,
+    ) {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Event::Effect(Action::System(SystemAction::Downloads(
+            command @ Command::StorageFinished { .. },
+        ))) = event
+        else {
+            panic!("storage completion expected");
+        };
+        dispatch(command, state, tx).await.unwrap();
+    }
+
     fn save_album_track(state: &mut AppState, source: &str, song: &str) -> Track {
         let track = Track {
             origin: TrackOrigin::Navidrome {
@@ -1673,7 +2187,7 @@ mod tests {
             parent_year: Some(2001),
             ..Default::default()
         };
-        state.downloads.store.entries.insert(
+        state.downloads.store.insert_entry(
             Store::id(source, &track),
             Entry {
                 library: source.into(),
@@ -1695,7 +2209,15 @@ mod tests {
         );
         let saved = save_album_track(&mut session.state, "fixture", "Song A");
         save_album_track(&mut session.state, "fixture", "Song B");
-        save_album_track(&mut session.state, "other", "Song C");
+        let other = save_album_track(&mut session.state, "other", "Song C");
+        let other_id = Store::id("other", &other);
+        let mut other_entry = session.state.downloads.store.entries()[&other_id].clone();
+        other_entry.track.grandparent_rating_key = saved.grandparent_rating_key.clone();
+        session
+            .state
+            .downloads
+            .store
+            .insert_entry(other_id, other_entry);
         session.dispatch(Command::Open.into()).await.unwrap();
         let popup = super::super::view_options::for_column(&session.state, 0).unwrap();
         assert!(popup.options.contains(&SortPopupOption::GroupByAlbum));
@@ -1762,7 +2284,7 @@ mod tests {
         session
             .dispatch(
                 BrowseAction::OpenDetailsInLibrary {
-                    track: Box::new(saved),
+                    track: Box::new(saved.clone()),
                     destination: Destination::Artist,
                 }
                 .into(),
@@ -1774,6 +2296,42 @@ mod tests {
         assert!(document.text.contains("Saved Album · 2 tracks"));
         assert!(!document.loading);
         assert!(document.similar.is_none());
+        assert!(session.state.popups.artist_bio().is_none());
+        session
+            .dispatch(NavigationAction::Back.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::app::details::project(&session.state).unwrap().title,
+            "Saved Album"
+        );
+
+        let mut compilation = save_album_track(&mut session.state, "fixture", "Guest Track");
+        compilation.original_title = Some("Guest Singer".into());
+        compilation.parent_title = Some("Compilation".into());
+        let compilation_id = Store::id("fixture", &compilation);
+        let mut entry = session.state.downloads.store.entries()[&compilation_id].clone();
+        entry.track = compilation.clone();
+        session
+            .state
+            .downloads
+            .store
+            .insert_entry(compilation_id, entry);
+        session
+            .dispatch(
+                BrowseAction::OpenDetailsInLibrary {
+                    track: Box::new(compilation),
+                    destination: Destination::Artist,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        let document = crate::app::details::project(&session.state).unwrap();
+        assert_eq!(document.title, "Guest Singer");
+        assert!(document.text.contains("Compilation · 1 track"));
+        assert!(!document.text.contains("Saved Album"));
+        assert!(!document.loading);
     }
 
     #[tokio::test]
@@ -1816,7 +2374,7 @@ mod tests {
         state.category_column_focused = false;
         let document = super::super::details::project(&state).unwrap();
         assert_eq!(document.title, "Song");
-        assert_eq!(document.similar.unwrap().message, "Unavailable offline");
+        assert!(document.similar.is_none());
         assert!(suppress_offline(
             &DataAction::LoadTrackPaneSimilar {
                 rating_key: "song".into()

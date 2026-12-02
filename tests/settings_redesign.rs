@@ -723,13 +723,18 @@ fn appearance_without_a_library_omits_artwork_and_navigates_to_audio() {
     );
     press(&mut state, KeyCode::Left);
     press(&mut state, KeyCode::Down);
-    assert_eq!(state.settings_state.page, SettingsPage::Audio);
+    assert_eq!(state.settings_state.page, SettingsPage::Behavior);
     press(&mut state, KeyCode::Right);
-    assert_eq!(
-        state.textamp_settings(),
-        vec![textamp::app::state::TextampSetting::RemixAllowSameArtist]
+    use textamp::app::state::TextampSetting;
+    let settings = state.textamp_settings();
+    assert!(settings.contains(&TextampSetting::RemixAllowSameArtist));
+    assert!(
+        settings
+            .iter()
+            .any(|item| matches!(item, TextampSetting::WebSearch(_)))
     );
-    draw(&mut state, 80, 24, "empty-audio");
+    assert!(!settings.contains(&TextampSetting::Transcode));
+    draw(&mut state, 80, 24, "behavior");
 }
 
 #[tokio::test]
@@ -755,8 +760,76 @@ async fn renderer_switch_preserves_library() {
         )
         .await
         .unwrap();
-        assert!(!state.gui_multiple_windows);
-        assert!(!config.ui.desktop_separate_player);
         assert_eq!(state.active_library.as_deref(), Some("unchanged-library"));
     }
+}
+
+#[test]
+fn caches_opens_the_selected_library_and_about_hides_the_log_until_activated() {
+    use textamp::app::{action::SettingsAction, handlers::dispatch_settings};
+    let mut state = fixture();
+    let active = state.active_library.clone();
+    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut config = Config::default();
+    let (tx, _) = tokio::sync::mpsc::channel(4);
+    state.settings_state.select_category(4);
+    draw(&mut state, 100, 32, "caches");
+    press(&mut state, KeyCode::Down);
+    let choice = sources::library_choices(&state)[1].artwork_key();
+    dispatch_settings::dispatch(
+        &tx,
+        &mut config,
+        SettingsAction::SettingsSelect,
+        &mut state,
+        &mut audio,
+    )
+    .unwrap();
+    let Some(Dialog::Library(options)) = state.popups.library_dialog() else {
+        panic!("cache details")
+    };
+    assert_eq!(options.page, OptionsPage::Cache);
+    assert_eq!(options.choice.artwork_key(), choice);
+    assert_eq!(state.active_library, active);
+    press(&mut state, KeyCode::Esc);
+    state.settings_state.select_category(5);
+    for i in 1..=4 {
+        draw(&mut state, 100, 32, "about");
+        let logo = state.hit_regions.settings_apply.expect("About artwork");
+        let actions = mouse_input::handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: logo.x,
+                row: logo.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [textamp::app::Action::Settings(
+                SettingsAction::SettingsSelect
+            )]
+        ));
+        let result = dispatch_settings::dispatch(
+            &tx,
+            &mut config,
+            SettingsAction::SettingsSelect,
+            &mut state,
+            &mut audio,
+        )
+        .unwrap();
+        assert_eq!(
+            matches!(
+                result.as_slice(),
+                [textamp::app::Action::Settings(
+                    SettingsAction::ReadActivityHistory
+                )]
+            ),
+            i == 4
+        );
+    }
+    assert!(state.settings_state.activity_open);
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.settings_state.activity_open);
+    assert_eq!(state.settings_state.section, SettingsSection::About);
 }

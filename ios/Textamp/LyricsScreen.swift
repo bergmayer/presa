@@ -3,6 +3,7 @@ import SwiftUI
 struct LyricsScreen: View {
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @ScaledMetric(relativeTo: .title2) private var activeLineSize: CGFloat = 33
   var body: some View {
     if let lyrics = model.snapshot?.lyricsView {
       VStack(spacing: 0) {
@@ -44,16 +45,16 @@ struct LyricsScreen: View {
                 }
                 ForEach(lyrics.lines.indices, id: \.self) { index in
                   Text(attributed(lyrics.lines[index]))
-                    .font(lyrics.lines[index].active ? .title2.weight(.semibold) : .title3)
+                    .font(lyrics.lines[index].active ? .system(size: activeLineSize, weight: .semibold) : .title3)
                     .foregroundStyle(lyrics.lines[index].active ? activeColor : model.theme.text)
                     .frame(maxWidth: .infinity, alignment: .leading).id(index)
                     .accessibilityIdentifier(
                       lyrics.lines[index].active ? "lyrics-active-line" : "lyrics-line-\(index)")
                 }
-              }.padding(24).textSelection(.enabled)
+              }.padding(.horizontal, 24).padding(.vertical, 8).textSelection(.enabled)
             }
             .accessibilityIdentifier("lyrics-scroll")
-            .contentMargins(.vertical, lyrics.synced ? max(0, viewport.size.height / 2 - 34) : 0, for: .scrollContent)
+            .contentMargins(.bottom, lyrics.synced ? max(0, viewport.size.height / 2 - 34) : 0, for: .scrollContent)
             .onChange(of: ScrollTarget(lyrics, height: viewport.size.height), initial: true) { old, target in
               if let line = target.line {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
@@ -92,7 +93,7 @@ struct LyricsScreen: View {
       var part = AttributedString(span.text)
       if span.active {
         part.foregroundColor = model.theme.tint
-        part.font = .title2.bold()
+        part.font = .system(size: activeLineSize, weight: .bold)
       }
       result.append(part)
     }

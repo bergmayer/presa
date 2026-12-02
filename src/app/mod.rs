@@ -7,7 +7,10 @@
 
 pub mod action;
 pub mod activity;
+pub mod alphabet;
+mod analysis_download;
 pub mod catalog_loading;
+pub mod dialogs;
 pub mod dispatch;
 pub mod event;
 pub mod event_core;
@@ -26,6 +29,7 @@ pub mod theme_palette;
 
 pub use action::Action;
 pub use event::Event;
+#[cfg(feature = "terminal-ui")]
 pub use handlers::key_input::{AltCommand, CommandModifier, available_alt_commands};
 pub use state::{AppState, BrowseCategory, Focus, PlayStatus, RightPanelMode, View};
 pub mod command_catalog;
@@ -34,8 +38,10 @@ pub mod command_palette;
 pub mod listening_history;
 pub mod presentation;
 pub mod scrollbar;
+#[cfg(feature = "terminal-ui")]
 pub mod shortcuts;
 pub mod tasks;
+mod worker_recovery;
 
 pub mod meters;
 pub mod sources;
@@ -80,11 +86,13 @@ pub mod details;
 
 /// Shared column view options.
 pub mod view_options;
+pub mod visualization;
 
 pub mod launch;
 pub mod windowed_presentation;
 
 /// Literal text entry for terminal adapters.
+#[cfg(feature = "terminal-ui")]
 pub mod terminal_text;
 
 /// Stable viewport anchors for presentation transitions.
@@ -93,11 +101,9 @@ pub mod view_continuity;
 /// Presentation-independent Settings drafts and location.
 pub mod settings_transfer;
 
-#[cfg(feature = "desktop")]
-pub(crate) mod workflow;
-
 pub mod downloads;
 
+#[cfg(feature = "terminal-ui")]
 pub mod queue_pointer;
 
 pub mod queue_modes;

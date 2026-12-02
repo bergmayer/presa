@@ -15,6 +15,8 @@ pub enum AlbumLayout {
 pub struct DeviceSync {
     pub name: String,
     pub completed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 /// Root configuration structure.
@@ -238,8 +240,6 @@ pub struct UiConfig {
     pub hidden_sections: Vec<crate::app::state::BrowseCategory>,
     #[serde(default)]
     pub desktop_hidden_library_roots: Vec<crate::app::state::LibraryRoot>,
-    #[serde(skip)]
-    pub desktop_separate_player: bool,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub last_playlist_destinations: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing)]
@@ -248,6 +248,14 @@ pub struct UiConfig {
     pub command_history: crate::app::command_history::History,
     #[serde(default)]
     pub album_layout: AlbumLayout,
+    #[serde(default)]
+    pub artist_grid: bool,
+    #[serde(default)]
+    pub column_grids: std::collections::HashMap<String, bool>,
+    #[serde(default)]
+    pub column_artwork_sizes: std::collections::HashMap<String, u8>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub dated_album_sorts: std::collections::HashMap<String, DatedAlbumSort>,
     #[serde(default)]
     pub remix_allow_same_artist: bool,
     #[serde(default)]
@@ -315,6 +323,12 @@ pub struct WindowConfig {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DatedAlbumSort {
+    pub mode: crate::app::state::ColumnSortMode,
+    pub ascending: bool,
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
@@ -333,11 +347,14 @@ impl Default for UiConfig {
             library_view_settings: std::collections::HashMap::new(),
             hidden_sections: default_hidden_sections(),
             desktop_hidden_library_roots: vec![],
-            desktop_separate_player: false,
             last_playlist_destinations: Default::default(),
             desktop_command_history: vec![],
             command_history: Default::default(),
             album_layout: AlbumLayout::Grid,
+            artist_grid: false,
+            column_grids: Default::default(),
+            column_artwork_sizes: Default::default(),
+            dated_album_sorts: Default::default(),
             remix_allow_same_artist: false,
             show_compilation_only_artists: false,
             singles_track_limit: crate::services::singles::DEFAULT_LIMIT,
@@ -433,21 +450,13 @@ mod desktop_layout_tests {
     }
     #[test]
     fn obsolete_column_sizing_is_ignored_and_not_reserialized() {
-        let config: Config = toml::from_str(
-            "[ui]\ndesktop_column_sizing = \"fit_content\"\ndesktop_separate_player = true\n",
-        )
-        .unwrap();
-        assert!(!config.ui.desktop_separate_player);
+        let config: Config =
+            toml::from_str("[ui]\ndesktop_column_sizing = \"fit_content\"\n").unwrap();
         let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert!(
             !toml::to_string(&restored)
                 .unwrap()
                 .contains("desktop_column_sizing")
-        );
-        assert!(
-            !toml::to_string(&restored)
-                .unwrap()
-                .contains("desktop_separate_player")
         );
     }
 }

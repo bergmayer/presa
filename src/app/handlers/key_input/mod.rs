@@ -18,6 +18,7 @@ pub(crate) mod similar;
 
 // Re-export public items used by other handler modules.
 pub use self::alt_commands::{AltCommand, CommandModifier, available_alt_commands};
+pub use crate::app::browse_drill::{close_browse_column_at, close_focused_browse_column};
 pub use browse::{
     get_filter_drilldown_actions, truncate_filter_right_columns, update_filter_column_selection,
 };
@@ -52,6 +53,41 @@ pub fn handle_column_navigation(key: event::KeyEvent, state: &mut AppState) -> V
     state.track_pane_focused = false;
     state.alphabet_strip_focused = false;
     browse::handle_browse_keys(key, state)
+}
+
+pub(super) fn close_overlay(state: &mut AppState, config: &crate::config::Config) -> Vec<Action> {
+    use crate::app::state::Modal;
+    use crate::app::tui_navigation::Overlay;
+    state.tui_overlay_close = None;
+    if matches!(Overlay::current(state), Some(Overlay::Modal(_))) {
+        match state.popups.modal() {
+            Modal::ArtistRadioPicker(_) => {
+                return vec![SearchAction::CloseArtistRadioPicker.into()];
+            }
+            Modal::AdventureLauncher(_) => {
+                return vec![SearchAction::CloseAdventureLauncher.into()];
+            }
+            _ => {}
+        }
+    }
+    if Overlay::current(state) == Some(Overlay::View(View::Settings))
+        && state.notifications.last_error.is_none()
+    {
+        return vec![
+            NavigationAction::SetView(
+                state
+                    .previous_view
+                    .filter(|view| *view != View::Settings)
+                    .unwrap_or(View::Browse),
+            )
+            .into(),
+        ];
+    }
+    handle_key(
+        event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        state,
+        config,
+    )
 }
 
 /// Handle shared terminal keyboard input.
@@ -108,10 +144,44 @@ pub fn handle_key(
     if let Some(actions) = crate::app::terminal_text::delete_selection(key, state) {
         return actions;
     }
+    if !state.desktop_frontend {
+        use crate::app::tui_navigation::Overlay;
+        let overlay = Overlay::current(state).filter(|owner| match owner {
+            Overlay::Fullscreen => state.hit_regions.fullscreen_exit.is_some(),
+            _ => state.hit_regions.popup_close.is_some(),
+        });
+        if let Some(owner) = overlay {
+            if state.tui_overlay_close.take() == Some(owner) {
+                match key.code {
+                    KeyCode::Enter => return close_overlay(state, config),
+                    KeyCode::Up => {
+                        state.tui_overlay_close = Some(owner);
+                        return vec![];
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Down
+                    | KeyCode::Tab
+                    | KeyCode::BackTab => return vec![],
+                    _ => {}
+                }
+            } else if key.code == KeyCode::Up
+                && key.modifiers.is_empty()
+                && owner.at_top(state)
+                && state.notifications.last_error.is_none()
+            {
+                state.tui_overlay_close = Some(owner);
+                return vec![];
+            }
+        } else {
+            state.tui_overlay_close = None;
+        }
+    }
     if state.palette.open {
         use crate::app::command_palette::{PaletteOutcome, handle_key, run};
         return match handle_key(state, key) {
             PaletteOutcome::Continue => vec![],
+            PaletteOutcome::Adjust(actions) => actions,
             PaletteOutcome::Cancel => {
                 state.palette.close();
                 vec![]
@@ -138,7 +208,31 @@ pub fn handle_key(
         }
     }
     if let Some(panel) = state.popups.lyrics_mut() {
+        use crate::app::lyrics::Control;
         match key.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                let controls = [
+                    Some(Control::ToggleSync),
+                    (panel.documents().len() > 1).then_some(Control::NextLanguage),
+                    Some(Control::Retry),
+                    Some(Control::Search),
+                ];
+                let controls: Vec<_> = controls.into_iter().flatten().collect();
+                let back = matches!(key.code, KeyCode::Left | KeyCode::BackTab);
+                let index = controls
+                    .iter()
+                    .position(|control| Some(*control) == panel.focused_control);
+                let next = match (index, back) {
+                    (Some(i), true) => (i + controls.len() - 1) % controls.len(),
+                    (Some(i), false) => (i + 1) % controls.len(),
+                    (None, true) => controls.len() - 1,
+                    (None, false) => 0,
+                };
+                panel.focused_control = Some(controls[next]);
+            }
+            KeyCode::Enter if let Some(control) = panel.focused_control => {
+                return control.actions(state);
+            }
             KeyCode::Esc => {
                 state.popups.set_lyrics(None);
                 state.sources.nav_tasks.remove("lyrics");
@@ -161,7 +255,7 @@ pub fn handle_key(
     }
     if let Some(popup) = state.popups.text_mut() {
         match key.code {
-            KeyCode::Char('g') if popup.lyrics_query.is_some() => {
+            KeyCode::Enter | KeyCode::Char('g') if popup.lyrics_query.is_some() => {
                 return vec![
                     crate::app::action::PlaybackAction::SearchLyrics(
                         popup.lyrics_query.clone().unwrap_or_default(),
@@ -253,96 +347,10 @@ pub fn handle_key(
         }
         match key.code {
             KeyCode::Enter => {
-                if dialog.selected_yes {
-                    use crate::app::state::ConfirmAction;
-                    return match dialog.on_confirm {
-                        ConfirmAction::RefreshCache => helpers::refresh_current_view(state),
-                        ConfirmAction::ClearSourceCache(choice) => {
-                            vec![SettingsAction::ClearSourceCache(choice).into()]
-                        }
-                        ConfirmAction::ClearLibraryCache => {
-                            vec![SettingsAction::ClearLibraryCache.into()]
-                        }
-                        ConfirmAction::ClearArtworkCache(choice) => {
-                            vec![SettingsAction::ClearArtworkCache(choice).into()]
-                        }
-
-                        ConfirmAction::RemoveFolder(id) => vec![Action::Source(
-                            crate::app::sources::SourceAction::Remove(id),
-                        )],
-
-                        ConfirmAction::NavidromeDeletePlaylist(id) => {
-                            vec![crate::app::sources::navidrome::NavAction::Command(
-                                crate::app::sources::navidrome::commands::Command::DeletePlaylist(
-                                    id,
-                                ),
-                            )
-                            .into()]
-                        }
-                        ConfirmAction::NavidromeReplacePlaylist(id) => {
-                            vec![crate::app::sources::navidrome::NavAction::Command(
-                                crate::app::sources::navidrome::commands::Command::ReplacePlaylist(
-                                    id,
-                                ),
-                            )
-                            .into()]
-                        }
-                        ConfirmAction::RemoveNavidrome(id) => {
-                            vec![crate::app::sources::navidrome::NavAction::Remove(id).into()]
-                        }
-
-                        ConfirmAction::Quit => vec![SystemAction::Quit.into()],
-                    };
-                } else {
-                    // No selected — dismiss
-                    crate::app::sources::dialogs::restore_parent(state);
-                    return vec![];
-                }
+                return crate::app::dialogs::confirm(state, dialog.on_confirm, dialog.selected_yes);
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                use crate::app::state::ConfirmAction;
-                return match dialog.on_confirm {
-                    ConfirmAction::RefreshCache => helpers::refresh_current_view(state),
-                    ConfirmAction::ClearSourceCache(choice) => {
-                        vec![SettingsAction::ClearSourceCache(choice).into()]
-                    }
-                    ConfirmAction::ClearLibraryCache => {
-                        vec![SettingsAction::ClearLibraryCache.into()]
-                    }
-                    ConfirmAction::ClearArtworkCache(choice) => {
-                        vec![SettingsAction::ClearArtworkCache(choice).into()]
-                    }
-
-                    ConfirmAction::RemoveFolder(id) => vec![Action::Source(
-                        crate::app::sources::SourceAction::Remove(id),
-                    )],
-
-                    ConfirmAction::NavidromeDeletePlaylist(id) => {
-                        vec![
-                            crate::app::sources::navidrome::NavAction::Command(
-                                crate::app::sources::navidrome::commands::Command::DeletePlaylist(
-                                    id,
-                                ),
-                            )
-                            .into(),
-                        ]
-                    }
-                    ConfirmAction::NavidromeReplacePlaylist(id) => {
-                        vec![
-                            crate::app::sources::navidrome::NavAction::Command(
-                                crate::app::sources::navidrome::commands::Command::ReplacePlaylist(
-                                    id,
-                                ),
-                            )
-                            .into(),
-                        ]
-                    }
-                    ConfirmAction::RemoveNavidrome(id) => {
-                        vec![crate::app::sources::navidrome::NavAction::Remove(id).into()]
-                    }
-
-                    ConfirmAction::Quit => vec![SystemAction::Quit.into()],
-                };
+                return crate::app::dialogs::confirm(state, dialog.on_confirm, true);
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 crate::app::sources::dialogs::restore_parent(state);
@@ -367,122 +375,7 @@ pub fn handle_key(
                 state.popups.set_input_dialog(None);
                 crate::app::sources::dialogs::restore_parent(state);
             }
-            KeyCode::Enter => {
-                if matches!(
-                    dialog.action_type,
-                    crate::app::state::InputDialogAction::CreatePlaylist { .. }
-                ) && dialog.input.as_str().trim().is_empty()
-                {
-                    return vec![];
-                }
-                // Confirm dialog
-                let input = dialog.input.clone();
-                let action_type = dialog.action_type.clone();
-                state.popups.set_input_dialog(None);
-                let input = input.to_string();
-                match action_type {
-                    crate::app::state::InputDialogAction::SinglesTrackLimit => {
-                        return match input.trim().parse::<u32>() {
-                            Ok(limit) => vec![SettingsAction::SetSinglesTrackLimit(limit).into()],
-                            Err(_) => {
-                                state.set_error(
-                                    "Enter a whole number for the Singles track limit".into(),
-                                );
-                                vec![]
-                            }
-                        };
-                    }
-                    crate::app::state::InputDialogAction::AudioMuseSearch(feature) => {
-                        return vec![
-                            crate::app::sources::audiomuse::Command::Search {
-                                feature,
-                                query: input,
-                            }
-                            .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::CreatePlaylist {
-                        generation,
-                        addition,
-                    } => {
-                        return vec![
-                            crate::app::sources::navidrome::NavAction::Command(
-                                crate::app::sources::navidrome::commands::Command::CreatePlaylist {
-                                    generation,
-                                    addition,
-                                    name: input.trim().to_owned(),
-                                },
-                            )
-                            .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::NavidromePlaylistName { id } => {
-                        return vec![crate::app::sources::navidrome::NavAction::Command(
-                            crate::app::sources::navidrome::commands::Command::SetPlaylistName {
-                                id,
-                                name: input,
-                            },
-                        )
-                        .into()];
-                    }
-                    crate::app::state::InputDialogAction::NavidromeName(id) => {
-                        return vec![
-                            crate::app::sources::navidrome::NavAction::Rename { id, name: input }
-                                .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::FolderLocation => {
-                        return vec![Action::Source(
-                            crate::app::sources::SourceAction::AddLocation(input),
-                        )];
-                    }
-                    crate::app::state::InputDialogAction::FolderName(id) => {
-                        return vec![Action::Source(crate::app::sources::SourceAction::Rename {
-                            id,
-                            name: input,
-                        })];
-                    }
-                    crate::app::state::InputDialogAction::SaveDescriptionPlaylist {
-                        library_key,
-                        tracks,
-                    } => {
-                        return vec![
-                            crate::app::sources::audiomuse::Command::SavePlaylist {
-                                library_key,
-                                tracks,
-                                name: input,
-                            }
-                            .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::ImportPlaylist { generation } => {
-                        return vec![
-                            QueueAction::ImportPlaylist {
-                                generation,
-                                path: input.into(),
-                            }
-                            .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::ExportPlaylist {
-                        generation,
-                        contents,
-                        ..
-                    } => {
-                        return vec![
-                            QueueAction::ExportPlaylist {
-                                generation,
-                                contents,
-                                path: std::path::PathBuf::from(input),
-                            }
-                            .into(),
-                        ];
-                    }
-                    crate::app::state::InputDialogAction::SavePlaylist => {
-                        return vec![QueueAction::SaveQueueAsPlaylist(input).into()];
-                    }
-                }
-            }
+            KeyCode::Enter => return crate::app::dialogs::submit_input(state),
             KeyCode::Backspace => {
                 dialog.input.pop();
             }
@@ -520,12 +413,25 @@ pub fn handle_key(
         return artist_radio_picker::handle_artist_radio_picker_keys(key, state);
     }
 
+    let popup_link_entry = state.tui_artist_focus.is_none()
+        && ((state
+            .popups
+            .artist_bio()
+            .is_some_and(|bio| bio.google_focused)
+            && key.code == KeyCode::Right)
+            || (state.popups.search_active()
+                && state.search.focus == crate::app::state::SearchFocus::Results
+                && key.code == KeyCode::Tab))
+        && !state.hit_regions.artist_links.is_empty();
     if !state.desktop_frontend
         && matches!(
             state.popups.modal(),
-            crate::app::state::Modal::Closed | crate::app::state::Modal::Search
+            crate::app::state::Modal::Closed
+                | crate::app::state::Modal::ArtistBio(_)
+                | crate::app::state::Modal::Search
         )
-        && (state.tui_artist_focus.is_some()
+        && (popup_link_entry
+            || state.tui_artist_focus.is_some()
             || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('a')))
     {
         let mut artists = state
@@ -536,7 +442,9 @@ pub fn handle_key(
             .collect::<Vec<_>>();
         artists.sort_by_key(|link| (link.area.y, link.area.x));
         artists.dedup_by(|left, right| left.area == right.area && left.key == right.key);
-        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('a') {
+        if popup_link_entry
+            || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('a'))
+        {
             state.tui_artist_focus = artists.first().map(|link| (*link).clone());
             return vec![];
         }
@@ -546,8 +454,24 @@ pub fn handle_key(
                 .position(|link| link.key == focused.key && link.area == focused.area)
             {
                 match key.code {
+                    KeyCode::Tab | KeyCode::BackTab
+                        if state.popups.artist_bio().is_some() || state.popups.search_active() =>
+                    {
+                        state.tui_artist_focus = None;
+                        return vec![];
+                    }
                     KeyCode::Tab | KeyCode::BackTab if !state.popups.search_active() => {
                         crate::app::tui_navigation::traverse(state, key.code == KeyCode::BackTab);
+                        return vec![];
+                    }
+                    KeyCode::Left | KeyCode::Right
+                        if matches!(state.popups.modal(), crate::app::state::Modal::Closed)
+                            && state.view == View::Browse
+                            && !state.tui_player_raised()
+                            && ((key.code == KeyCode::Left && index == 0)
+                                || (key.code == KeyCode::Right && index + 1 == artists.len())) =>
+                    {
+                        crate::app::tui_navigation::library_step(state, key.code == KeyCode::Left);
                         return vec![];
                     }
                     KeyCode::Left | KeyCode::Up => {
@@ -634,6 +558,25 @@ pub fn handle_key(
             }
         }
     }
+    if crate::app::player_sync::visible(state)
+        && !state.category_column_focused
+        && state.tui_transport_focus.is_none()
+        && state.tui_library_button.is_none()
+        && state.tui_sidebar_group.is_none()
+        && !state.tui_player_raised()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT)
+        && (matches!(key.code, KeyCode::Char('/' | ' '))
+            || ((state.player_sync.report_filter_focused
+                || state.player_sync.webdav_filter_focused)
+                && matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Enter | KeyCode::Esc
+                )))
+    {
+        return browse::handle_browse_keys(key, state);
+    }
     // ":" opens the command palette from any normal context. Allow
     // SHIFT in the modifier set because `:` is typed as Shift+; on
     // most keyboards — iced reports that as Char(':') + SHIFT, so
@@ -714,6 +657,40 @@ pub fn handle_key(
         crate::app::tui_navigation::traverse(state, key.code == KeyCode::BackTab);
         return vec![];
     }
+    if !state.desktop_frontend
+        && state.view == View::Browse
+        && state.tui_rail_focus.is_none()
+        && state.tui_transport_focus.is_none()
+        && state.tui_footer_focus.is_none()
+        && state.tui_library_button.is_none()
+        && !state.tui_description_focused
+        && !state.tui_description_submit_focused
+        && let Some(actions) = crate::app::tui_navigation::sidebar_key(state, key.code)
+    {
+        return actions;
+    }
+    if let Some(button) = state.tui_library_button {
+        if state.view == View::Browse && button.area(&state.hit_regions).is_some() {
+            match key.code {
+                KeyCode::Enter => return button.activate(state),
+                KeyCode::Up | KeyCode::Left => {
+                    crate::app::tui_navigation::library_step(state, true)
+                }
+                KeyCode::Down | KeyCode::Right => {
+                    crate::app::tui_navigation::library_step(state, false)
+                }
+                _ => state.tui_library_button = None,
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+            ) {
+                return vec![];
+            }
+        } else {
+            state.tui_library_button = None;
+        }
+    }
     if let Some(control) = state.tui_rail_focus {
         use crate::app::tui_navigation::RailControl;
         let controls = RailControl::visible(state);
@@ -736,10 +713,17 @@ pub fn handle_key(
     }
     if let Some(index) = state.tui_footer_focus {
         match key.code {
-            KeyCode::Left | KeyCode::Up => state.tui_footer_focus = Some(index.saturating_sub(1)),
-            KeyCode::Right | KeyCode::Down => {
-                state.tui_footer_focus =
-                    Some((index + 1).min(crate::app::tui_navigation::FOOTER.len() - 1))
+            KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down => {
+                let controls: Vec<_> = crate::app::tui_navigation::footer_items(state).collect();
+                if let Some(i) = controls.iter().position(|c| *c == index) {
+                    let backwards = matches!(key.code, KeyCode::Left | KeyCode::Up);
+                    let next = if backwards {
+                        i + controls.len() - 1
+                    } else {
+                        i + 1
+                    };
+                    state.tui_footer_focus = Some(controls[next % controls.len()]);
+                }
             }
             KeyCode::Enter => return crate::app::tui_navigation::footer(state, index),
             KeyCode::Esc => state.tui_footer_focus = None,
@@ -757,6 +741,9 @@ pub fn handle_key(
                     }
                     .into(),
                 ];
+            }
+            KeyCode::Right | KeyCode::Down => {
+                crate::app::tui_navigation::library_step(state, false)
             }
             KeyCode::Left | KeyCode::Esc => {
                 state.tui_description_submit_focused = false;
@@ -788,7 +775,8 @@ pub fn handle_key(
                     .into(),
                 ];
             }
-            KeyCode::Down | KeyCode::Esc => {
+            KeyCode::Down => crate::app::tui_navigation::library_step(state, false),
+            KeyCode::Esc => {
                 state.tui_description_focused = false;
                 state.category_column_focused = false;
             }
@@ -839,6 +827,10 @@ pub fn handle_key(
     if let Some(control) = state.tui_transport_focus {
         use crate::app::transport_controls::{self, TransportControl};
         let controls = transport_controls::visible(state);
+        if controls.is_empty() {
+            state.tui_transport_focus = None;
+            return vec![];
+        }
         let index = controls
             .iter()
             .position(|item| *item == control)
@@ -1541,7 +1533,9 @@ fn handle_artist_bio_popup_keys(key: event::KeyEvent, state: &mut AppState) -> V
                 }
             }
         }
-        KeyCode::Char('b') | KeyCode::Char('B') => {
+        KeyCode::Enter | KeyCode::Char('b') | KeyCode::Char('B')
+            if popup.document.source_url.is_some() =>
+        {
             return vec![SearchAction::OpenBiographySource.into()];
         }
         KeyCode::Esc | KeyCode::F(4) => {
@@ -1860,99 +1854,6 @@ fn get_selected_track(state: &AppState) -> Option<Track> {
 
         // Other views don't show selectable tracks
         _ => None,
-    }
-}
-
-/// Close the focused content column. The cat ("section") column is
-/// the only un-closable surface — every Miller column, the Folders
-/// root, and the track-details pane are closable. The pane closes
-/// first if visible (so two Ctrl+W presses tear it down then drop
-/// the next column rather than skipping straight to the column
-/// underneath). When the last content column closes, focus falls
-/// back to the cat col.
-pub fn close_focused_browse_column(state: &mut AppState) {
-    if crate::app::sonic_details::focused(state) {
-        state.sonic_details = None;
-        return;
-    }
-    if state.track_pane_focused {
-        state.sonic_details = None;
-        state.track_pane_open = false;
-        state.track_pane_focused = false;
-        state.track_pane_index = 0;
-        return;
-    }
-    if state.tui_sidebar_group.take().is_some() {
-        return;
-    }
-    let index = state
-        .browse_nav()
-        .map(|nav| nav.focused_column)
-        .or_else(|| state.folder_state.as_ref().map(|nav| nav.focused_column));
-    if let Some(index) = index {
-        close_browse_column_at(state, index);
-    }
-}
-
-/// Close a specific Miller column (and every column to its right) by
-/// index, regardless of which column currently has keyboard focus.
-/// Drives the "x" close-button hit region in the column title bars.
-pub fn close_browse_column_at(state: &mut AppState, col_idx: usize) {
-    state.miller_reveal_right = false;
-    state.miller_scroll_manual = false;
-    state.tui_column_header = None;
-    state.pending_library_details = None;
-    if state.browse_category.is_tag_section() {
-        state.tag_nav_request_id = state.tag_nav_request_id.wrapping_add(1);
-    } else {
-        state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
-    }
-    if let Some(nav) = state.browse_nav_mut() {
-        nav.loading = false;
-    }
-    state.sources.nav_tasks.remove("artist-browse");
-    state.sources.nav_tasks.remove("album-browse");
-    use crate::app::state::BrowseCategory;
-
-    if state.browse_category == BrowseCategory::Folders {
-        if let Some(fs) = state.folder_state.as_mut() {
-            if col_idx == 0 {
-                if state.sources.listing.take().is_some() {
-                    state.sources.list_id = state.sources.list_id.wrapping_add(1);
-                    state.library_loading = false;
-                }
-                state.folder_state = None;
-                state.focus_category_column();
-            } else if col_idx < fs.columns.len() {
-                fs.columns.truncate(col_idx);
-                fs.focused_column = col_idx.saturating_sub(1);
-            }
-        }
-        return;
-    }
-
-    let column_offset: usize = state.browse_column_offset();
-
-    let drop_nav = if let Some(nav) = state.browse_nav_mut() {
-        if col_idx <= column_offset {
-            nav.columns.truncate(column_offset);
-            nav.focused_column = column_offset.saturating_sub(1);
-            true
-        } else if col_idx < nav.columns.len() {
-            nav.columns.truncate(col_idx);
-            nav.focused_column = col_idx.saturating_sub(1);
-            false
-        } else {
-            false
-        }
-    } else {
-        true
-    };
-
-    if drop_nav {
-        state.track_pane_open = false;
-        state.track_pane_focused = false;
-        state.focus_category_column();
     }
 }
 

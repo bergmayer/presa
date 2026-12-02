@@ -20,12 +20,12 @@ final class LibraryFlowTests: XCTestCase {
     XCUIDevice.shared.orientation = .landscapeLeft
     defer { XCUIDevice.shared.orientation = original }
     let app = XCUIApplication()
-    app.launchArguments = ["--silent"]
+    app.launchArguments = ["--silent", "--test-profile=tablet-panes"]
     app.launch()
     if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
 
-    let queue = app.navigationBars["Play Queue"]
-    let toggleQueue = app.buttons["bottom-queue"]
+    let queue = app.otherElements["tablet-queue-panel"]
+    let toggleQueue = app.buttons["tablet-queue-next"]
     if !queue.exists { toggleQueue.tap() }
     let artists = app.buttons["Artists"]
     artists.tap()
@@ -52,32 +52,35 @@ final class LibraryFlowTests: XCTestCase {
       app.scrollViews.staticTexts["A Track 1.02"].waitForExistence(timeout: 5))
     XCTAssertTrue(artists.isHittable)
     XCTAssertLessThanOrEqual(details.frame.maxX, queue.frame.minX + 1)
-    let sidebarButton = app.buttons.matching(
-      NSPredicate(
-        format: "label CONTAINS[c] 'sidebar' OR identifier == 'displayModeButtonItem'"
-      )
-    ).firstMatch
+    let sidebarButton = app.buttons["tablet-library-toggle"]
     sidebarButton.tap()
-    XCTAssertFalse(artists.exists && artists.isHittable)
+    XCTAssertTrue(artists.isHittable)
+    XCTAssertFalse(app.staticTexts["Library"].exists)
     XCTAssertTrue(details.buttons["Close Column"].isHittable)
-    XCTAssertTrue(queue.isHittable)
+    XCTAssertTrue(queue.exists)
     sidebarButton.tap()
     XCTAssertTrue(artists.isHittable)
     XCTAssertTrue(app.scrollViews["detail-content"].staticTexts["A Track 1.02"].exists)
     XCTAssertTrue(details.buttons["Close Column"].isHittable)
     toggleQueue.tap()
     XCTAssertFalse(queue.exists)
+    XCTAssertTrue(app.buttons["Search"].firstMatch.isHittable)
+    app.buttons["tablet-queue-history"].tap()
+    XCTAssertTrue(queue.staticTexts["History"].waitForExistence(timeout: 5))
+    app.buttons["tablet-queue-history"].tap()
+    XCTAssertFalse(queue.exists)
     XCTAssertTrue(details.exists)
     runCommand(app, query: "Play Queue", label: "Play Queue")
     XCTAssertTrue(queue.waitForExistence(timeout: 5))
     XCTAssertTrue(details.buttons["Close Column"].isHittable)
+    XCTAssertGreaterThanOrEqual(artists.frame.minY - sidebarButton.frame.maxY, 5)
     capture(app, "iPad Library and Track Details")
     XCTAssertTrue(artists.isSelected)
     app.scrollViews["detail-content"].buttons["Add to Queue"].tap()
     XCTAssertTrue(app.buttons["Play A Track 1.02"].waitForExistence(timeout: 5))
-    queue.buttons["Queue Tools"].tap()
+    app.buttons["Queue Tools"].tap()
     app.buttons["Edit Queue"].tap()
-    let finishEditing = queue.buttons["Done"]
+    let finishEditing = app.buttons["tablet-queue-done"]
     XCTAssertTrue(finishEditing.waitForExistence(timeout: 5))
     finishEditing.tap()
     app.buttons["Play A Track 1.02"].tap()
@@ -86,11 +89,14 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertTrue(closePlayer.waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["Queue Type"].isHittable)
     XCTAssertTrue(app.buttons["now-playing-toggle"].isHittable)
+    XCTAssertTrue(sidebarButton.isHittable)
+    XCTAssertTrue(app.buttons["tablet-queue-history"].isHittable)
     capture(app, "iPad Now Playing")
     closePlayer.tap()
     XCTAssertTrue(details.waitForExistence(timeout: 5))
     XCUIDevice.shared.orientation = .portrait
     XCTAssertTrue(details.waitForExistence(timeout: 5))
+    XCTAssertGreaterThanOrEqual(artists.frame.minY - sidebarButton.frame.maxY, 5)
     capture(app, "iPad Portrait Details")
     details.buttons["Close Column"].tap()
     XCTAssertTrue(track.waitForExistence(timeout: 5))
@@ -115,8 +121,8 @@ final class LibraryFlowTests: XCTestCase {
     app.launch()
     if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
 
-    let queue = app.navigationBars["Play Queue"]
-    if !queue.exists { app.buttons["bottom-queue"].tap() }
+    let queue = app.otherElements["tablet-queue-panel"]
+    if !queue.exists { app.buttons["tablet-queue-next"].tap() }
     app.buttons["Artists"].tap()
     let artist = app.staticTexts["A Artist"].firstMatch
     XCTAssertTrue(artist.waitForExistence(timeout: 8))
@@ -140,10 +146,164 @@ final class LibraryFlowTests: XCTestCase {
     playAlbum(2)
     XCTAssertTrue(replacement.waitForExistence(timeout: 8))
     XCTAssertFalse(previous.exists)
-    queue.buttons["Queue Tools"].tap()
+    app.buttons["Queue Tools"].tap()
     app.buttons["Undo queue edit"].tap()
     XCTAssertTrue(previous.waitForExistence(timeout: 5))
     XCTAssertFalse(replacement.exists)
+  }
+
+  func testArtistGridTilesOpenTheChosenArtist() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=artist-grid"]
+    app.launch()
+    if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
+    app.buttons["Artists"].firstMatch.tap()
+    let options = app.buttons["View Options"].firstMatch
+    XCTAssertTrue(options.waitForExistence(timeout: 8))
+    options.tap()
+    app.buttons["Grid"].firstMatch.tap()
+    let first = app.tables.buttons["A Artist"].firstMatch
+    let second = app.tables.buttons["B Artist"].firstMatch
+    XCTAssertTrue(first.waitForExistence(timeout: 8))
+    XCTAssertTrue(second.isHittable)
+    XCTAssertEqual(first.frame.minY, second.frame.minY, accuracy: 3)
+    XCTAssertLessThan(first.frame.maxX, second.frame.midX)
+    second.tap()
+    XCTAssertTrue(albumEntry(app, "B Album 1 (2001)").waitForExistence(timeout: 8))
+  }
+
+  func testEnqueueFromBrowseKeepsTheAlbumOpen() {
+    let app = openAlbumDetails("B Album 1 (2001)", artist: "B Artist")
+    let queue = app.otherElements["tablet-queue-panel"]
+    XCTAssertFalse(queue.exists)
+    let add = app.buttons["Add Album to Queue"].firstMatch
+    XCTAssertTrue(add.waitForExistence(timeout: 5))
+    add.tap()
+    let next = app.buttons["tablet-queue-next"]
+    if next.exists {
+      XCTAssertTrue(queue.waitForExistence(timeout: 5))
+      XCTAssertTrue(queue.buttons["Play B Track 1.01"].exists)
+      app.buttons["tablet-queue-history"].tap()
+      XCTAssertTrue(queue.staticTexts["History"].waitForExistence(timeout: 5))
+      app.buttons["tablet-queue-history"].tap()
+      XCTAssertTrue(queue.waitForNonExistence(timeout: 5))
+    }
+    XCTAssertTrue(app.buttons["Play Album"].isHittable)
+  }
+
+  func testArtistListThumbnailSizeSurvivesRelaunch() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=artist-size"]
+    app.launch()
+    if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
+
+    func openArtists() {
+      let artists = app.buttons["Artists"].firstMatch
+      XCTAssertTrue(artists.waitForExistence(timeout: 8))
+      artists.tap()
+    }
+    func options() { app.buttons["View Options"].firstMatch.tap() }
+    openArtists()
+    options()
+    app.buttons["List"].firstMatch.tap()
+    options()
+    if !app.buttons["Increase Artwork Size"].exists {
+      app.buttons["Show artwork"].tap()
+      options()
+    }
+    let smaller = app.buttons["Decrease Artwork Size"]
+    for _ in 0..<8 where smaller.isEnabled {
+      smaller.tap()
+      options()
+    }
+    app.buttons["List"].firstMatch.tap()
+    let row = app.tables.cells.containing(.staticText, identifier: "A Artist").firstMatch
+    XCTAssertTrue(row.waitForExistence(timeout: 8))
+    let small = row.frame.height
+    options()
+    app.buttons["Increase Artwork Size"].tap()
+    let enlarged = expectation(for: NSPredicate { _, _ in row.frame.height > small + 3 }, evaluatedWith: row)
+    wait(for: [enlarged], timeout: 5)
+    let height = row.frame.height
+    app.terminate()
+    app.launch()
+    openArtists()
+    XCTAssertTrue(row.waitForExistence(timeout: 8))
+    XCTAssertEqual(row.frame.height, height, accuracy: 1)
+  }
+
+  func testVisualizerSwitchesFromWaveformToSpectrum() {
+    let app = openAlbumDetails("A Album 1 (2000)")
+    app.buttons["Play Album"].tap()
+    openNowPlaying(app)
+    let visualizer = app.buttons["Visualizer"]
+    XCTAssertTrue(visualizer.waitForExistence(timeout: 8))
+    visualizer.tap()
+    let picker = app.buttons["Visualization"]
+    XCTAssertTrue(picker.waitForExistence(timeout: 8))
+    XCUIDevice.shared.orientation = .landscapeLeft
+    defer { XCUIDevice.shared.orientation = .portrait }
+    picker.tap()
+    app.buttons["Spectrogram"].tap()
+    XCTAssertTrue(app.descendants(matching: .any)["visualizer-Spectrogram"].waitForExistence(timeout: 30))
+    let labelWidth = ("Spectrogram" as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)]).width
+    XCTAssertGreaterThan(picker.frame.width, labelWidth)
+    picker.tap()
+    app.buttons["Spectrum"].tap()
+    let spectrum = app.descendants(matching: .any)["visualizer-Spectrum"]
+    XCTAssertTrue(spectrum.waitForExistence(timeout: 30))
+    XCUIDevice.shared.press(.home)
+    app.activate()
+    XCTAssertTrue(spectrum.waitForExistence(timeout: 8))
+    app.buttons["Done"].tap()
+    XCTAssertTrue(app.sliders["waveform-position"].isHittable)
+  }
+
+  func testTabletAlbumGridReflowsAndKeepsAlbumsTappable() throws {
+    try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+    continueAfterFailure = false
+    let original = XCUIDevice.shared.orientation
+    XCUIDevice.shared.orientation = .landscapeLeft
+    defer { XCUIDevice.shared.orientation = original }
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=grid-reflow"]
+    app.launch()
+    if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
+
+    let sidebar = app.buttons["tablet-library-toggle"]
+    if !app.staticTexts["Library"].exists { sidebar.tap() }
+    if !app.otherElements["tablet-queue-panel"].exists { app.buttons["tablet-queue-next"].tap() }
+    if !app.buttons["All"].exists { app.buttons["sidebar-disclosure-Albums"].tap() }
+    app.buttons["All"].firstMatch.tap()
+
+    let albums = ["A Album 1 (2000)", "A Album 2 (2000)", "B Album 1 (2001)",
+      "B Album 2 (2001)"].map { app.buttons[$0].firstMatch }
+    for album in albums { XCTAssertTrue(album.waitForExistence(timeout: 8)) }
+    let initial = albums.map(\.frame)
+    XCTAssertEqual(initial[1].minY, initial[0].minY, accuracy: 3)
+    XCTAssertGreaterThan(initial[2].minY, initial[0].minY + 40)
+    sidebar.tap()
+    XCTAssertTrue(app.buttons["Artists"].isHittable)
+    let expanded = albums.map(\.frame)
+    XCTAssertEqual(expanded[2].minY, expanded[0].minY, accuracy: 3)
+    XCTAssertGreaterThan(expanded[3].minY, expanded[0].minY + 40)
+    sidebar.tap()
+    XCTAssertTrue(albums[2].isHittable)
+    XCTAssertEqual(albums[2].frame.minY, initial[2].minY, accuracy: 3)
+    albums[2].tap()
+    XCTAssertTrue(app.buttons["Play Album"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["B Album 1"].exists)
+  }
+
+  func testFirstConnectionReachesLibrary() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=first-connection-\(UUID().uuidString)"]
+    app.launch()
+    connectFixture(app)
+    XCTAssertTrue(app.buttons["sidebar-open-Albums"].waitForExistence(timeout: 10))
   }
 
   func testQueueHeaderMenus() {
@@ -829,6 +989,7 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
     XCTAssertTrue(app.buttons["album-notes"].waitForExistence(timeout: 8))
     play.press(forDuration: 0.8)
+    XCTAssertTrue(app.buttons["Play Shuffled"].waitForExistence(timeout: 5))
     let next = app.buttons.matching(identifier: "Play Album Next")
     let visibleNext = XCTNSPredicateExpectation(
       predicate: NSPredicate { _, _ in next.allElementsBoundByIndex.contains { $0.isHittable } },
@@ -847,11 +1008,11 @@ final class LibraryFlowTests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--silent", "--test-profile=fixture-validation"]
     app.launch()
-    connectFixture(app)
+    if app.buttons["Add Library"].waitForExistence(timeout: 2) { connectFixture(app) }
     app.buttons["Tracks"].tap()
     let table = app.tables["library-column"]
     XCTAssertTrue(table.waitForExistence(timeout: 10))
-    let index = table.otherElements["Section index"]
+    let index = app.descendants(matching: .any)["alphabet-jump"].firstMatch
     XCTAssertTrue(index.waitForExistence(timeout: 8))
     let scrollbar = app.descendants(matching: .any)["column-scrollbar"].firstMatch
     XCTAssertTrue(scrollbar.waitForExistence(timeout: 5))
@@ -1415,6 +1576,29 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertFalse(app.descendants(matching: .any)["album-source-link"].exists)
   }
 
+  func testAlbumToolbarFavoriteAndDownloadCompletion() {
+    let app = openAlbumDetails("A Album 1 (2000)")
+    let toolbar = app.navigationBars.firstMatch
+    let unfavorite = toolbar.buttons["Unfavorite Album"]
+    let favorite = toolbar.buttons["Favorite Album"]
+    let download = toolbar.buttons["Download Album"]
+    let completed = toolbar.buttons["Album Downloaded"]
+    XCTAssertTrue(unfavorite.waitForExistence(timeout: 8))
+    XCTAssertLessThan(toolbar.buttons["Add Album to Queue"].frame.midX, unfavorite.frame.midX)
+    XCTAssertLessThan(unfavorite.frame.midX, download.frame.midX)
+    unfavorite.tap()
+    XCTAssertTrue(favorite.waitForExistence(timeout: 5) && favorite.isEnabled)
+    favorite.tap()
+    XCTAssertTrue(unfavorite.waitForExistence(timeout: 5))
+    download.tap()
+    XCTAssertTrue(completed.waitForExistence(timeout: 40))
+    completed.tap()
+    let remove = app.buttons["Remove Download"]
+    XCTAssertTrue(remove.waitForExistence(timeout: 5))
+    remove.tap()
+    XCTAssertTrue(download.waitForExistence(timeout: 12))
+  }
+
   func testAlbumScrollsFromTracksToSimilarAlbums() {
     let orientation = XCUIDevice.shared.orientation
     if UIDevice.current.userInterfaceIdiom == .pad { XCUIDevice.shared.orientation = .landscapeLeft }
@@ -1445,7 +1629,7 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertTrue(app.buttons["Play Album"].exists)
   }
 
-  func testNowPlayingScrollsToMetadataAndSimilarTracks() throws {
+  func testNowPlayingInfoRelatedAndGenreNavigation() throws {
     try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
     let app = openAlbumDetails("A Album 1 (2000)")
     XCTAssertFalse(app.navigationBars.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Filter")).firstMatch.exists)
@@ -1470,17 +1654,31 @@ final class LibraryFlowTests: XCTestCase {
     let scroll = app.scrollViews["playing-scroll"]
     scroll.buttons["Next Track"].tap()
     XCTAssertTrue(scroll.buttons["A Track 1.02"].waitForExistence(timeout: 8), app.debugDescription)
-    scroll.swipeUp()
-    XCTAssertTrue(app.staticTexts["Synthetic fixture lyrics.\nSecond fixture line."].waitForExistence(timeout: 10))
-    let similar = app.staticTexts["Similar Tracks"]
-    for _ in 0..<4 where !similar.isHittable { scroll.swipeUp() }
-    XCTAssertTrue(similar.isHittable)
-    XCTAssertFalse(scroll.descendants(matching: .any)["now-playing-artwork"].isHittable)
-    let recommendation = scroll.buttons.matching(NSPredicate(format: "label CONTAINS ' — '")).firstMatch
-    for _ in 0..<3 where !recommendation.isHittable { scroll.swipeUp() }
-    XCTAssertTrue(recommendation.isHittable)
-    scroll.swipeDown()
-    XCTAssertTrue(app.buttons["Close Now Playing"].isHittable)
+    if !scroll.buttons["Similar Tracks"].isHittable { scroll.swipeUp() }
+    let unfavorite = scroll.buttons["Unfavorite Track"]
+    XCTAssertTrue(unfavorite.waitForExistence(timeout: 8))
+    unfavorite.tap()
+    let favorite = scroll.buttons["Favorite Track"]
+    XCTAssertTrue(favorite.waitForExistence(timeout: 8))
+    favorite.tap()
+    XCTAssertTrue(unfavorite.waitForExistence(timeout: 8))
+    let tools = ["Lyrics", "Unfavorite Track", "Visualizer", "Track Info", "Similar Tracks"].map { scroll.buttons[$0] }
+    for tool in tools { XCTAssertEqual(tool.frame.midY, tools[0].frame.midY, accuracy: 1) }
+    XCTAssertEqual((tools[0].frame.minX + tools[4].frame.maxX) / 2, scroll.frame.midX, accuracy: 2)
+    scroll.buttons["Lyrics"].tap()
+    let firstLine = app.staticTexts["Synthetic fixture lyrics."]
+    XCTAssertTrue(firstLine.waitForExistence(timeout: 8))
+    XCTAssertLessThan(firstLine.frame.minY - app.scrollViews["lyrics-scroll"].frame.minY, 40)
+    app.buttons["Done"].tap()
+    scroll.buttons["Similar Tracks"].tap()
+    XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS ' — '")).firstMatch.waitForExistence(timeout: 10))
+    app.buttons["Done"].tap()
+    scroll.buttons["Track Info"].tap()
+    let genre = app.buttons["Fixture Rock"]
+    XCTAssertTrue(genre.waitForExistence(timeout: 8))
+    genre.tap()
+    XCTAssertTrue(albumEntry(app, "A Album 1 (2000)").waitForExistence(timeout: 8), app.debugDescription)
+
   }
 
   func testAlbumQueueButtonsWorkWithoutStartingPlayback() {
@@ -1497,16 +1695,15 @@ final class LibraryFlowTests: XCTestCase {
   func testAlbumPlaysWithInlineWaveform() {
     let app = openAlbumDetails("A Album 1 (2000)")
     app.buttons["Play Album"].tap()
-    openNowPlaying(app)
+    XCTAssertTrue(app.buttons["Close Now Playing"].waitForExistence(timeout: 8))
     let slider = app.sliders["waveform-position"]
     XCTAssertTrue(slider.waitForExistence(timeout: 8))
     let art = app.descendants(matching: .any)["now-playing-artwork"]
     XCTAssertTrue(art.exists)
     XCTAssertEqual(art.frame.midX, slider.frame.midX, accuracy: 1)
     XCTAssertEqual(art.frame.width, art.frame.height, accuracy: 1)
-    let volume = app.sliders["Volume"]
-    XCTAssertTrue(volume.isHittable)
-    XCTAssertLessThanOrEqual(volume.frame.maxY, app.buttons["bottom-library"].frame.minY)
+    XCTAssertTrue(app.buttons["Lyrics"].isHittable)
+    XCTAssertLessThanOrEqual(app.buttons["Lyrics"].frame.maxY, app.buttons["bottom-library"].frame.minY)
     let initialArtwork = art.frame
     capture(app, "Centered Now Playing")
     XCTAssertTrue(slider.isHittable)
@@ -2014,6 +2211,28 @@ final class LibraryFlowTests: XCTestCase {
     }
   }
 
+  func testSearchOpensHalfHeightAndCanExpand() {
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=search-sheet-height"]
+    app.launch()
+    let compact = app.buttons["bottom-search"]
+    let open = compact.exists ? compact : app.buttons["Search"].firstMatch
+    open.tap()
+    let done = app.buttons["Done"]
+    XCTAssertTrue(done.waitForExistence(timeout: 5))
+    let first = done.frame.midY
+    XCTAssertGreaterThan(first, app.frame.height * 0.4)
+    XCTAssertLessThan(first, app.frame.height * 0.7)
+    let start = done.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+      .withOffset(CGVector(dx: -45, dy: 0))
+    start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -first * 0.75)))
+    XCTAssertLessThan(done.frame.midY, first - app.frame.height * 0.15)
+    done.tap()
+    open.tap()
+    XCTAssertTrue(done.waitForExistence(timeout: 5))
+    XCTAssertEqual(done.frame.midY, first, accuracy: 10)
+  }
+
   func testSlowUpwardDragOpensNowPlayingOnRelease() {
     let app = XCUIApplication()
     app.launchArguments = ["--silent", "--test-profile=fixture-validation"]
@@ -2028,6 +2247,58 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertLessThan(close.frame.midY, app.frame.height * 0.25)
     close.tap()
     XCTAssertTrue(transport.waitForExistence(timeout: 5))
+  }
+
+  func testWideTabletPlayerUsesSpaceForArtwork() throws {
+    try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+    let previous = XCUIDevice.shared.orientation
+    XCUIDevice.shared.orientation = .landscapeLeft
+    defer { XCUIDevice.shared.orientation = previous }
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=wide-player-art"]
+    app.launch()
+    dismissIconNotice(XCUIApplication(bundleIdentifier: "com.apple.springboard"), timeout: 3)
+    openNowPlaying(app)
+    let cover = app.descendants(matching: .any)["now-playing-artwork"]
+    XCTAssertTrue(cover.waitForExistence(timeout: 5))
+    let viewport = app.scrollViews["playing-scroll"].frame
+    try XCTSkipUnless(viewport.width >= 768, "A wide player pane is required")
+    let waveform = app.sliders["waveform-position"]
+    XCTAssertEqual(cover.frame.width, cover.frame.height, accuracy: 1)
+    XCTAssertGreaterThanOrEqual(cover.frame.width, min(1200, viewport.width) * 0.48)
+    XCTAssertLessThan(cover.frame.maxX, waveform.frame.minX)
+    XCTAssertTrue(app.buttons["now-playing-toggle"].isHittable)
+  }
+
+  func testNowPlayingUsesSystemVolume() {
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=system-volume"]
+    app.launch()
+    dismissIconNotice(XCUIApplication(bundleIdentifier: "com.apple.springboard"), timeout: 3)
+    openNowPlaying(app)
+    XCTAssertTrue(app.buttons["Visualizer"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Lyrics"].exists)
+    XCTAssertFalse(app.sliders["Volume"].exists)
+  }
+
+  func testLandscapeNowPlayingHidesQueueControls() throws {
+    try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+    let original = XCUIDevice.shared.orientation
+    XCUIDevice.shared.orientation = .landscapeLeft
+    defer { XCUIDevice.shared.orientation = original }
+    let app = XCUIApplication()
+    app.launchArguments = ["--silent", "--test-profile=player-over-queue"]
+    app.launch()
+    dismissIconNotice(XCUIApplication(bundleIdentifier: "com.apple.springboard"), timeout: 3)
+    app.buttons["bottom-queue"].tap()
+    let edit = app.buttons["Edit Queue"]
+    XCTAssertTrue(edit.waitForExistence(timeout: 5))
+    openNowPlaying(app)
+    XCTAssertTrue(app.buttons["Close Now Playing"].waitForExistence(timeout: 5))
+    XCTAssertFalse(edit.exists)
+    capture(app, "Landscape Now Playing over Queue")
+    app.buttons["Close Now Playing"].tap()
+    XCTAssertTrue(edit.waitForExistence(timeout: 5))
   }
 
   func testNowPlayingCenterSwipeDismissesToTransport() {
@@ -2115,12 +2386,6 @@ final class LibraryFlowTests: XCTestCase {
     app.launchArguments = ["--test-profile=fixture-validation"]
     app.launch()
     connectFixture(app)
-    openNowPlaying(app)
-    let volume = app.sliders["Volume"]
-    if !volume.isHittable { app.swipeUp() }
-    XCTAssertTrue(volume.isHittable)
-    volume.adjust(toNormalizedSliderPosition: 0)
-    app.buttons["Close Now Playing"].tap()
     app.buttons["bottom-library"].tap()
     app.buttons["Artists"].tap()
     app.staticTexts["A Artist"].tap()
@@ -2176,10 +2441,6 @@ final class LibraryFlowTests: XCTestCase {
   func testFollowingLyricsCentersAndEnlargesTheCurrentLine() throws {
     continueAfterFailure = false
     let app = openAlbumDetails("B Album 1 (2001)", artist: "B Artist", silent: false)
-    openNowPlaying(app)
-    app.sliders["Volume"].adjust(toNormalizedSliderPosition: 0)
-    app.buttons["Close Now Playing"].tap()
-    XCTAssertTrue(app.buttons["Close Now Playing"].waitForNonExistence(timeout: 5))
     app.buttons["Play Album"].tap()
     openNowPlaying(app)
     let position = app.sliders["waveform-position"]
@@ -2224,9 +2485,6 @@ final class LibraryFlowTests: XCTestCase {
     app.launchArguments = ["--test-profile=fixture-validation"]
     app.launch()
     if !app.buttons["Artists"].waitForExistence(timeout: 5) { connectFixture(app) }
-    openNowPlaying(app)
-    app.sliders["Volume"].adjust(toNormalizedSliderPosition: 0)
-    app.buttons["Close Now Playing"].tap()
     app.buttons["Artists"].tap()
     app.staticTexts["A Artist"].tap()
     albumEntry(app, "A Album 1 (2000)").tap()
@@ -2273,11 +2531,6 @@ final class LibraryFlowTests: XCTestCase {
     let app = XCUIApplication()
     app.launch()
     connectFixture(app)
-    openNowPlaying(app)
-    let volume = app.sliders["Volume"]
-    if !volume.isHittable { app.swipeUp() }
-    volume.adjust(toNormalizedSliderPosition: 0)
-    app.buttons["Close Now Playing"].tap()
     app.buttons["bottom-library"].tap()
     if !app.buttons["Describe Music"].exists { app.buttons["sidebar-disclosure-AI"].tap() }
     for _ in 0..<3 where !app.buttons["Describe Music"].exists { app.swipeUp() }
@@ -2421,7 +2674,7 @@ final class LibraryFlowTests: XCTestCase {
     }
   }
 
-  func testInlineThemeAndVisibleVolumeWithLyricsFollowAndLanguage() {
+  func testInlineThemeAndVisibleLyricsWithFollowAndLanguage() {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchArguments = ["--silent", "--test-profile=lyrics-validation"]
@@ -2446,10 +2699,9 @@ final class LibraryFlowTests: XCTestCase {
     returnToSettingsPage(app, title: "Settings")
     app.buttons["Done"].tap()
     openNowPlaying(app)
-    XCTAssertTrue(app.sliders["Volume"].isHittable, "Volume must be visible without scrolling")
+    XCTAssertTrue(app.scrollViews["playing-scroll"].buttons["Lyrics"].exists)
     XCUIDevice.shared.orientation = .landscapeLeft
-    XCTAssertTrue(app.sliders["Volume"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.sliders["Volume"].isHittable)
+    XCTAssertTrue(app.scrollViews["playing-scroll"].buttons["Lyrics"].waitForExistence(timeout: 5))
     XCUIDevice.shared.orientation = .portrait
     app.buttons["Close Now Playing"].tap()
     app.buttons["bottom-library"].tap()
@@ -2459,7 +2711,7 @@ final class LibraryFlowTests: XCTestCase {
     app.cells.matching(NSPredicate(format: "identifier ENDSWITH 'song-0-0-0'")).firstMatch.tap()
     app.buttons["Play Track"].tap()
     openNowPlaying(app)
-    XCTAssertTrue(app.sliders["Volume"].isHittable)
+    XCTAssertTrue(app.buttons["Lyrics"].isHittable)
     app.buttons["Lyrics"].tap()
     let follow = app.switches["lyrics-follow"]
     XCTAssertTrue(follow.waitForExistence(timeout: 8))
@@ -2476,7 +2728,7 @@ final class LibraryFlowTests: XCTestCase {
     XCTAssertFalse(follow.isEnabled)
     capture(app, "Plain lyrics language")
     app.buttons["Done"].tap()
-    XCTAssertTrue(app.sliders["Volume"].isHittable)
+    XCTAssertTrue(app.buttons["Lyrics"].isHittable)
     app.terminate()
   }
 
@@ -2879,6 +3131,7 @@ final class LibraryFlowTests: XCTestCase {
     app.navigationBars["Command Palette"].buttons["Done"].tap()
   }
   private func openNowPlaying(_ app: XCUIApplication) {
+    if app.buttons["Close Now Playing"].exists { return }
     app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Now Playing, '")).firstMatch.tap()
   }
 
@@ -2918,8 +3171,14 @@ final class LibraryFlowTests: XCTestCase {
         for _ in 0..<4 where !password.isHittable { app.collectionViews.firstMatch.swipeUp() }
         enter("fixture-password", into: password, secure: true)
       }
-      app.swipeUp()
-      app.buttons["Connect"].tap()
+      let connect = app.buttons["Connect"]
+      let form = app.collectionViews.containing(.textField, identifier: "Server URL").firstMatch
+      if app.keyboards.buttons["Return"].isHittable { app.keyboards.buttons["Return"].tap() }
+      for _ in 0..<4 where !connect.isHittable {
+        if form.exists { form.swipeUp() } else { app.collectionViews.firstMatch.swipeUp() }
+      }
+      XCTAssertTrue(connect.isHittable)
+      connect.tap()
       if audioMuse {
         XCTAssertTrue(app.buttons["Connect"].waitForNonExistence(timeout: 15))
         app.terminate()
@@ -2927,6 +3186,10 @@ final class LibraryFlowTests: XCTestCase {
         return
       }
       dismissIconNotice(XCUIApplication(bundleIdentifier: "com.apple.springboard"), timeout: 1)
+      capture(app, "After saving library")
+      let hierarchy = XCTAttachment(string: app.debugDescription)
+      hierarchy.name = "Saved library accessibility hierarchy"
+      self.add(hierarchy)
       wait(
         for: [
           expectation(
@@ -2940,7 +3203,11 @@ final class LibraryFlowTests: XCTestCase {
     library.tap()
     if app.buttons["Make active"].exists {
       app.buttons["Make active"].tap()
-      XCTAssertTrue(app.staticTexts["library-heading"].waitForExistence(timeout: 10))
+      let libraryHeading = app.staticTexts["library-heading"]
+      let sidebarToggle = app.buttons["tablet-library-toggle"]
+      wait(for: [expectation(for: NSPredicate { _, _ in
+        libraryHeading.exists || sidebarToggle.exists
+      }, evaluatedWith: app)], timeout: 10)
       return
     }
     if !app.navigationBars["Settings"].exists {

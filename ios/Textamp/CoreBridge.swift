@@ -3,26 +3,52 @@ import Foundation
 import OSLog
 import UIKit
 
+private final class UpdateSignal {
+  let source: DispatchSourceUserDataAdd
+  init(queue: DispatchQueue) {
+    source = DispatchSource.makeUserDataAddSource(queue: queue)
+  }
+}
+
+private func signalRustUpdate(_ context: UnsafeMutableRawPointer?) {
+  guard let context else { return }
+  Unmanaged<UpdateSignal>.fromOpaque(context).takeUnretainedValue().source.add(data: 1)
+}
+
 /// Every FFI call is serialized; shutdown cannot race a borrowed runtime handle.
 final class CoreBridge: @unchecked Sendable {
   private let queue = DispatchQueue(label: "local.textamp.bridge", qos: .userInitiated)
   private var client: OpaquePointer?
-  private var timer: DispatchSourceTimer?
+  private var signal: UpdateSignal?
+  private var lifecycle: UInt64 = 0
+  private var visible = true
+  private var playing = false
+  private var drainScheduled = false
+  private var lastDrain = DispatchTime(uptimeNanoseconds: 0)
   private let decoder = JSONDecoder()
   var onUpdate: (@Sendable (Update) -> Void)?
+  var onFailure: (@Sendable (String) -> Void)?
   var onError: (@Sendable (String) -> Void)?
 
   func start() {
     queue.async { [self] in
+      stop()
+      awaitingFullModel = false
+      lastDrain = DispatchTime(uptimeNanoseconds: 0)
+      playing = false
       do { try configurePaths() } catch {
-        onError?(error.localizedDescription)
+        onFailure?(error.localizedDescription)
         return
       }
       var error: UnsafeMutablePointer<CChar>?
       let options =
         ProcessInfo.processInfo.arguments.contains("--silent") ? "{\"silent\":true}" : "{}"
+      let signal = UpdateSignal(queue: queue)
+      signal.source.setEventHandler { [weak self] in self?.scheduleDrain() }
+      signal.source.activate()
+      self.signal = signal
       client = options.withCString { options in
-        textamp_start(options, &error) { active in
+        textamp_start(options, &error, { active in
           let session = AVAudioSession.sharedInstance()
           do {
             if active { try session.setCategory(.playback, mode: .default) }
@@ -32,18 +58,14 @@ final class CoreBridge: @unchecked Sendable {
             Logger(subsystem: "local.textamp.ios", category: "audio").error("Audio session activation=\(active) failed: \(error.localizedDescription, privacy: .public)")
             return false
           }
-        }
+        }, Unmanaged.passUnretained(signal).toOpaque(), signalRustUpdate)
       }
       if let error {
-        onError?(String(cString: error))
+        stop()
+        onFailure?(String(cString: error))
         textamp_string_free(error)
         return
       }
-      let timer = DispatchSource.makeTimerSource(queue: queue)
-      timer.schedule(deadline: .now(), repeating: .milliseconds(80))
-      timer.setEventHandler { [weak self] in self?.poll() }
-      self.timer = timer
-      timer.resume()
     }
   }
   func send(_ command: [String: Any]) {
@@ -60,9 +82,7 @@ final class CoreBridge: @unchecked Sendable {
   }
   func setVisible(_ visible: Bool) {
     queue.async { [self] in
-      timer?.schedule(
-        deadline: .now(), repeating: visible ? .milliseconds(80) : .seconds(2),
-        leeway: .milliseconds(20))
+      self.visible = visible
     }
   }
   func activityHistory() async -> String {
@@ -86,17 +106,65 @@ final class CoreBridge: @unchecked Sendable {
       completion(copy(bytes))
     }
   }
+  func requestFullModel() {
+    queue.async { [self] in requestFullModelOnQueue() }
+  }
+  private func requestFullModelOnQueue() {
+    guard let client, !awaitingFullModel else { return }
+    awaitingFullModel = true
+    textamp_resync(client)
+  }
+  private var awaitingFullModel = false
+
+  private func scheduleDrain() {
+    guard client != nil, !drainScheduled else { return }
+    let spacing: DispatchTimeInterval = .milliseconds(visible ? 80 : playing ? 500 : 0)
+    let generation = lifecycle
+    let deadline = lastDrain + spacing
+    if deadline <= .now() {
+      lastDrain = .now()
+      poll()
+      return
+    }
+    drainScheduled = true
+    queue.asyncAfter(deadline: deadline) { [weak self] in
+      guard let self, self.lifecycle == generation else { return }
+      self.drainScheduled = false
+      self.lastDrain = .now()
+      self.poll()
+    }
+  }
+
+  private func stop() {
+    lifecycle &+= 1
+    drainScheduled = false
+    if let client { textamp_stop(client) }
+    client = nil
+    signal?.source.cancel()
+    signal = nil
+  }
+
   private func poll() {
     guard let client, let data = copy(textamp_drain(client)) else { return }
     do {
       let update = try decoder.decode(Update.self, from: data)
-      if update.model != nil || update.player != nil || update.position != nil || update.lyrics != nil
-        || update.error != nil
-        || update.externalSearch != nil || update.browserURL != nil
+      if update.failed == true {
+        stop()
+        onFailure?(update.error ?? "Textamp stopped")
+        return
+      }
+      if let player = update.player { playing = player.playing }
+      if update.model != nil { awaitingFullModel = false }
+      if update.modelRevision != nil || update.model != nil || update.player != nil || update.position != nil || update.lyrics != nil
+        || update.visualization != nil || update.error != nil
+        || update.searchEpoch != nil || update.externalSearch != nil || update.browserURL != nil
       {
         onUpdate?(update)
       }
-    } catch { onError?("Could not read the library view: \(error.localizedDescription)") }
+    } catch {
+      requestFullModelOnQueue()
+      onError?("Could not read the library view: \(error.localizedDescription)")
+    }
   }
   private func copy(_ bytes: TextampBytes) -> Data? {
     defer { textamp_bytes_free(bytes) }
@@ -142,7 +210,6 @@ final class CoreBridge: @unchecked Sendable {
     }
   }
   deinit {
-    timer?.cancel()
-    if let client { textamp_stop(client) }
+    stop()
   }
 }

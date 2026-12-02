@@ -1,12 +1,19 @@
 //! Display names and timing for truncated library column headers.
+#[cfg(any(feature = "terminal-ui", test))]
 use std::time::Duration;
+#[cfg(any(feature = "terminal-ui", test))]
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(any(feature = "terminal-ui", test))]
 use unicode_width::UnicodeWidthStr;
 
+#[cfg(any(feature = "terminal-ui", test))]
 pub const DELAY: Duration = Duration::from_secs(10);
+#[cfg(any(feature = "terminal-ui", test))]
 const END_HOLD: Duration = Duration::from_secs(2);
 
 /// Capitalize the heading without changing the spelling of catalog names inside it.
+#[cfg(any(feature = "terminal-ui", test))]
+#[cfg(feature = "terminal-ui")]
 pub fn capitalized(title: &str) -> String {
     let mut chars = title.chars();
     match chars.next() {
@@ -44,6 +51,7 @@ pub fn destination(title: &str) -> &str {
 }
 
 /// The initial center ellipsis returns after the trailing edge has been readable for two seconds.
+#[cfg(any(feature = "terminal-ui", test))]
 pub fn offset(elapsed: Duration, overflow: f32, speed: f32) -> Option<f32> {
     if overflow <= 0. {
         return None;
@@ -53,6 +61,7 @@ pub fn offset(elapsed: Duration, overflow: f32, speed: f32) -> Option<f32> {
     (phase >= DELAY.as_secs_f32()).then(|| ((phase - DELAY.as_secs_f32()) * speed).min(overflow))
 }
 
+#[cfg(any(feature = "terminal-ui", test))]
 pub fn cells(title: &str, width: usize, elapsed: Duration) -> String {
     let total = title.width();
     if total <= width {

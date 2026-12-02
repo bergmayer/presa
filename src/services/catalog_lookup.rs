@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TrackLookup {
+    #[serde(default)]
+    pub by_key: HashMap<String, usize>,
     pub albums: HashMap<String, Vec<usize>>,
     pub artists: HashMap<String, Vec<usize>>,
     pub len: usize,
@@ -15,6 +17,7 @@ impl TrackLookup {
         performers: &[Artist],
         albums: &[Album],
         tracks: &[Track],
+        credits: &super::compilations::CompilationIndex,
     ) -> Self {
         let names: HashMap<_, _> = artists
             .iter()
@@ -40,6 +43,7 @@ impl TrackLookup {
             ..Default::default()
         };
         for (index, track) in tracks.iter().enumerate() {
+            lookup.by_key.insert(track.rating_key.clone(), index);
             if let Some(album) = &track.parent_rating_key {
                 lookup.albums.entry(album.clone()).or_default().push(index);
             }
@@ -55,7 +59,14 @@ impl TrackLookup {
             ]
             .into_iter()
             .flatten()
-            {
+            .chain(
+                credits
+                    .track_credits
+                    .get(&track.rating_key)
+                    .into_iter()
+                    .flatten()
+                    .map(|artist| artist.rating_key.as_str()),
+            ) {
                 let rows = lookup.artists.entry(key.to_owned()).or_default();
                 if rows.last() != Some(&index) {
                     rows.push(index);
@@ -86,7 +97,7 @@ mod tests {
             original_title: Some("Artist".into()),
             ..Default::default()
         }];
-        let lookup = TrackLookup::build(&artists, &[], &albums, &tracks);
+        let lookup = TrackLookup::build(&artists, &[], &albums, &tracks, &Default::default());
         assert_eq!(lookup.albums["album"], vec![0]);
         assert_eq!(lookup.artists["a"], vec![0]);
     }

@@ -75,6 +75,7 @@ impl MusicQuery {
 #[serde(default, rename_all = "camelCase")]
 struct CatalogItem {
     artist_name: String,
+    artist_id: Option<u64>,
     collection_name: String,
     track_name: String,
     artist_link_url: Option<String>,
@@ -82,10 +83,11 @@ struct CatalogItem {
     track_view_url: Option<String>,
 }
 
+fn same(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 fn catalog_link(query: &MusicQuery, items: &[CatalogItem]) -> Option<String> {
-    let same = |a: &str, b: &str| {
-        !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase()
-    };
     let mut matches = items.iter().filter_map(|item| {
         let (link, kind) = match query {
             MusicQuery::Artist(name) if same(name, &item.artist_name) => {
@@ -120,33 +122,97 @@ fn catalog_link(query: &MusicQuery, items: &[CatalogItem]) -> Option<String> {
     matches.all(|other| other == first).then(|| first.clone())
 }
 
-async fn apple_catalog_link(query: &MusicQuery) -> Option<String> {
+async fn catalog_items(
+    client: &reqwest::Client,
+    endpoint: &str,
+    params: &[(&str, &str)],
+) -> Option<Vec<CatalogItem>> {
     #[derive(serde::Deserialize)]
     struct Results {
         results: Vec<CatalogItem>,
     }
-    let (entity, term) = query.catalog_term()?;
-    let response = reqwest::Client::new()
-        .get("https://itunes.apple.com/search")
-        .query(&[
-            ("term", term.as_str()),
-            ("country", "US"),
-            ("entity", entity),
-            ("limit", "25"),
-        ])
+    let response = client
+        .get(format!("https://itunes.apple.com/{endpoint}"))
+        .query(params)
         .timeout(Duration::from_secs(4))
         .send()
         .await
         .ok()?
         .error_for_status()
         .ok()?;
-    catalog_link(query, &response.json::<Results>().await.ok()?.results)
+    Some(response.json::<Results>().await.ok()?.results)
+}
+
+async fn apple_catalog_link(query: &MusicQuery) -> Option<String> {
+    let (entity, term) = query.catalog_term()?;
+    let client = reqwest::Client::new();
+    let mut items = catalog_items(
+        &client,
+        "search",
+        &[
+            ("term", &term),
+            ("country", "US"),
+            ("entity", entity),
+            ("limit", "25"),
+        ],
+    )
+    .await?;
+    if let Some(link) = catalog_link(query, &items) {
+        return Some(link);
+    }
+    let MusicQuery::Album { artist, .. } = query else {
+        return None;
+    };
+    if artist.trim().is_empty() {
+        return None;
+    }
+    let artists = catalog_items(
+        &client,
+        "search",
+        &[
+            ("term", artist),
+            ("country", "US"),
+            ("entity", "musicArtist"),
+            ("attribute", "artistTerm"),
+            ("limit", "25"),
+        ],
+    )
+    .await?;
+    let ids = artists
+        .iter()
+        .filter(|item| same(artist, &item.artist_name))
+        .filter_map(|item| item.artist_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    if ids.is_empty() {
+        return None;
+    }
+    let albums = catalog_items(
+        &client,
+        "lookup",
+        &[
+            ("id", &ids),
+            ("country", "US"),
+            ("entity", "album"),
+            ("limit", "100"),
+        ],
+    )
+    .await?;
+    items.extend(albums);
+    catalog_link(query, &items)
 }
 
 pub async fn resolve(target: SearchTarget, query: MusicQuery) -> Destination {
     let mut destination = search_destination(target, &query.text());
     if target == SearchTarget::AppleMusic {
-        destination.native_url = apple_catalog_link(&query).await;
+        destination.native_url =
+            tokio::time::timeout(Duration::from_secs(6), apple_catalog_link(&query))
+                .await
+                .ok()
+                .flatten();
     }
     destination
 }

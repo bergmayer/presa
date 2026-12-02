@@ -34,7 +34,7 @@ impl SurfaceView {
             let list = uniform_list(
                 ("radio-stations", column_index),
                 stations.len(),
-                move |range, _, _| {
+                move |range, _, cx| {
                     range
                         .map(|index| {
                             let station = stations[index].clone();
@@ -42,10 +42,12 @@ impl SurfaceView {
                             let category = station.is_category();
                             let owner = owner.clone();
                             ListItem::new(("radio-station", index))
-                                .when_some(
-                                    crate::desktop::theme::aluminum_list_stripe(theme, index),
-                                    |row, stripe| row.bg(stripe),
-                                )
+                                .bg(crate::desktop::theme::library_row_background(
+                                    theme,
+                                    index,
+                                    cx.theme().background,
+                                    cx.theme().foreground,
+                                ))
                                 .role(Role::ListItem)
                                 .w_full()
                                 .text_size(px(13.))
@@ -94,7 +96,7 @@ impl SurfaceView {
                 .flex_col()
                 .child(
                     div()
-                        .h(crate::desktop::theme::column_header_height(theme))
+                        .h(crate::desktop::theme::COLUMN_HEADER_HEIGHT)
                         .flex_none()
                         .px_3()
                         .flex()
@@ -249,7 +251,7 @@ impl SurfaceView {
                             .child(
                                 div()
                                     .debug_selector(|| "radio-detail-header".into())
-                                    .h(crate::desktop::theme::column_header_height(theme))
+                                    .h(crate::desktop::theme::COLUMN_HEADER_HEIGHT)
                                     .flex_none()
                                     .px_3()
                                     .flex()

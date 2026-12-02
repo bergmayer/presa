@@ -3,9 +3,9 @@
 //! Computes FFT-based spectrograms from audio files for visualization.
 //! Uses the same PCM decode pipeline as waveform generation.
 
+use super::analysis::AnalysisAudio;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustfft::FftPlanner;
@@ -289,11 +289,11 @@ fn compute_spectrogram(samples: &[f32], sample_rate: u32) -> SpectrogramData {
     }
 }
 
-/// Generate spectrogram data from audio bytes.
+/// Generate spectrogram data from a prepared file or audio bytes.
 pub fn generate_spectrogram(
     track_key: String,
     duration_ms: u64,
-    audio_data: Arc<[u8]>,
+    audio_data: impl Into<AnalysisAudio>,
 ) -> Result<SpectrogramData, WaveformError> {
     super::analysis::analyze_audio(track_key, duration_ms, audio_data, true)
         .map(|(_, spectrum)| spectrum.expect("spectrogram requested"))

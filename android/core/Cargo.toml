@@ -1,0 +1,15 @@
+[package]
+name = "textamp-android"
+version = "1.0.0"
+edition = "2024"
+license = "Unlicense"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+textamp = { path = "../..", default-features = false, features = ["mobile"] }
+jni = "0.21"
+anyhow = "1"
+serde_json = "1"
+ndk-context = "0.1"

@@ -3,6 +3,15 @@ use super::*;
 const LOG: &str = ".scrobbler.log";
 pub(super) const RECEIPTS: &str = ".textamp-listens.json";
 
+fn segment_name(index: u32) -> String {
+    format!(".textamp-listens-v2-{index:08x}.json")
+}
+pub(super) fn is_segment(name: &str) -> bool {
+    name.strip_prefix(".textamp-listens-v2-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Listen {
     artist: String,
@@ -66,6 +75,17 @@ impl From<&Track> for Tags {
         }
     }
 }
+impl From<&crate::navidrome::Song> for Tags {
+    fn from(song: &crate::navidrome::Song) -> Self {
+        Self {
+            artist: song.artist.clone().unwrap_or_default(),
+            album: song.album.clone().unwrap_or_default(),
+            title: song.title.clone(),
+            number: song.track,
+            seconds: song.duration,
+        }
+    }
+}
 pub(super) async fn file_tags(source: &str, name: &str, file: &Path) -> Result<Option<Tags>> {
     let mut track = Track::from_folder(source, name);
     let file = file.to_owned();
@@ -87,44 +107,15 @@ fn possible_title(path: &str, title: &str) -> bool {
                 .contains(&plain_name(title).to_lowercase())
         })
 }
-async fn other_indexes(
-    target: &volumes::Target,
-    active: &Path,
-    uuid: &str,
-) -> Result<Vec<Manifest>> {
-    let mut dirs = tokio::fs::read_dir(&target.path).await?;
-    let mut indexes = vec![];
-    while let Some(dir) = dirs.next_entry().await? {
-        if dir.path() == active
-            || !dir.file_name().to_string_lossy().starts_with("Textamp ")
-            || !dir.file_type().await?.is_dir()
-        {
-            continue;
-        }
-        let path = safe_path(&dir.path(), INDEX).await?;
-        if tokio::fs::try_exists(&path).await? {
-            let index: Manifest =
-                serde_json::from_slice(&read_limited(&path, 32 * 1024 * 1024).await?)?;
-            ensure!(
-                index.volume_uuid == uuid && index.version == 2,
-                "Cannot identify another managed library on the player"
-            );
-            indexes.push(index);
-        }
-    }
-    Ok(indexes)
-}
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Submission {
     Local,
     Pending,
     Submitted,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     source: String,
-    track: String,
-    listen: Listen,
     submission: Submission,
 }
 
@@ -153,60 +144,164 @@ pub(super) async fn import(
     if listens.is_empty() {
         return Ok((0, 0));
     }
-    let others = other_indexes(target, root, &manifest.volume_uuid).await?;
-    let path = safe_path(&target.path, RECEIPTS).await?;
-    let mut receipts: BTreeMap<String, Receipt> = if tokio::fs::try_exists(&path).await? {
-        serde_json::from_slice(&read_limited(&path, 32 * 1024 * 1024).await?)?
-    } else {
-        BTreeMap::new()
+    let legacy = safe_path(&target.path, RECEIPTS).await?;
+    let mut receipts = BTreeMap::<String, Receipt>::new();
+    let mut segment = BTreeMap::<String, Receipt>::new();
+    let mut number = 0u32;
+    let mut path = loop {
+        let candidate = safe_path(&target.path, &segment_name(number)).await?;
+        if !tokio::fs::try_exists(&candidate).await? {
+            break candidate;
+        }
+        segment = serde_json::from_slice(&read_limited(&candidate, 32 * 1024 * 1024).await?)?;
+        receipts.extend(segment.clone());
+        if segment.len() < 256 {
+            break candidate;
+        }
+        segment.clear();
+        number += 1;
     };
+    if tokio::fs::try_exists(&legacy).await? {
+        let file = legacy.clone();
+        let previous: BTreeMap<String, Receipt> =
+            crate::app::tasks::spawn_blocking(move || -> Result<_> {
+                Ok(serde_json::from_reader(std::io::BufReader::new(
+                    std::fs::File::open(file)?,
+                ))?)
+            })
+            .await??;
+        for (key, receipt) in previous {
+            if receipts.contains_key(&key) {
+                continue;
+            }
+            if segment.len() == 256 {
+                persist_segment(target, &path, &segment).await?;
+                number += 1;
+                path = safe_path(&target.path, &segment_name(number)).await?;
+                segment.clear();
+            }
+            receipts.insert(key.clone(), receipt.clone());
+            segment.insert(key, receipt);
+        }
+        persist_segment(target, &path, &segment).await?;
+        target.remove(&legacy).await?;
+    }
+    let mut tagged_by_title = BTreeMap::<String, Vec<String>>::new();
+    let mut untagged = BTreeSet::new();
+    for id in manifest.files.keys() {
+        if let Some(tags) = manifest.listening_tags.get(id) {
+            tagged_by_title
+                .entry(tags.title.trim().to_lowercase())
+                .or_default()
+                .push(id.clone());
+        } else {
+            untagged.insert(id.clone());
+        }
+    }
     let mut imported = 0;
     let mut uncertain = 0;
+    let mut catalog = BTreeMap::<_, BTreeSet<String>>::new();
+    let receipt_source = client
+        .and_then(|client| client.folder.as_ref())
+        .map_or_else(
+            || manifest.source_id.clone(),
+            |folder| format!("{}:{folder}", manifest.source_id),
+        );
     for listen in listens {
-        let key = format!("{:x}", md5::compute(serde_json::to_vec(&listen)?));
-        if let Some(old) = receipts.get(&key) {
+        // A listen may be submitted once to each current library. A receipt from
+        // another Textamp library on the same player must not suppress it.
+        let mut receipt_hash = md5::Context::new();
+        receipt_hash.consume(receipt_source.as_bytes());
+        receipt_hash.consume([0]);
+        let encoded = serde_json::to_vec(&listen)?;
+        receipt_hash.consume(&encoded);
+        let key = format!("{:x}", receipt_hash.finalize());
+        let legacy_key = format!("{:x}", md5::compute(encoded));
+        if let Some(old) = receipts.get(&key).or_else(|| {
+            receipts
+                .get(&legacy_key)
+                .filter(|old| old.source == receipt_source || old.source == manifest.source_id)
+        }) {
             if matches!(old.submission, Submission::Pending) {
                 uncertain += 1;
             }
             continue;
         }
-        if others.iter().any(|index| {
-            index.files.iter().any(|(id, entry)| {
-                index.listening_tags.get(id).map_or_else(
-                    || possible_title(&entry.path, &listen.title),
-                    |tags| listen.matches(tags),
-                )
-            })
-        }) {
-            continue;
-        }
-        let mut matches = BTreeSet::new();
-        for (id, entry) in &manifest.files {
-            if !manifest.listening_tags.contains_key(id)
-                && possible_title(&entry.path, &listen.title)
-            {
+        let lookup = async {
+            let Some(client) = client else {
+                return Ok::<_, anyhow::Error>(BTreeSet::new());
+            };
+            let lookup_key = (
+                listen.artist.trim().to_lowercase(),
+                listen.title.trim().to_lowercase(),
+                (!listen.album.is_empty()).then(|| listen.album.trim().to_lowercase()),
+                listen.number,
+                listen.seconds,
+            );
+            if let Some(candidates) = catalog.get(&lookup_key) {
+                return Ok(candidates.clone());
+            }
+            let matching_ids = |songs: Vec<crate::navidrome::Song>| {
+                songs
+                    .iter()
+                    .filter(|song| listen.matches(&Tags::from(*song)))
+                    .map(|song| song.id.clone())
+                    .collect::<BTreeSet<_>>()
+            };
+            let query = format!("{} {}", listen.artist, listen.title);
+            let mut candidates = matching_ids(client.songs(&query).await?);
+            if candidates.is_empty() {
+                candidates = matching_ids(client.songs(&listen.title).await?);
+            }
+            catalog.insert(lookup_key, candidates.clone());
+            Ok(candidates)
+        };
+        let read_device = async {
+            let mut matches = BTreeSet::new();
+            let title = listen.title.trim().to_lowercase();
+            let candidates: Vec<_> = untagged
+                .iter()
+                .filter(|id| possible_title(&manifest.files[*id].path, &title))
+                .cloned()
+                .collect();
+            for id in candidates {
+                let entry = &manifest.files[&id];
                 let file = safe_path(root, &entry.path).await?;
+                target.inspect(&file).await?;
                 if tokio::fs::try_exists(&file).await? {
                     target.hydrate(&file).await?;
                     if let Some(tags) = file_tags(&manifest.source_id, &entry.path, &file).await? {
-                        manifest.listening_tags.insert(id.clone(), tags);
+                        tagged_by_title
+                            .entry(tags.title.trim().to_lowercase())
+                            .or_default()
+                            .push(id.clone());
+                        untagged.remove(&id);
+                        manifest.listening_tags.insert(id, tags);
                     }
                 }
             }
-            if manifest
-                .listening_tags
-                .get(id)
-                .is_some_and(|tags| listen.matches(tags))
-            {
-                matches.insert(id.clone());
+            for id in tagged_by_title.get(&title).into_iter().flatten() {
+                if listen.matches(&manifest.listening_tags[id]) {
+                    matches.insert(id.clone());
+                }
             }
-        }
+            Ok::<_, anyhow::Error>(matches)
+        };
+        let (mut matches, candidates) = tokio::try_join!(read_device, lookup)?;
+        matches.extend(candidates);
         if matches.len() != 1 {
             continue;
         }
         let id = matches.pop_first().unwrap();
         let start = listen.start;
         let play = crate::app::listening_history::Play {
+            library: client.map(|c| {
+                format!(
+                    "navidrome:{}:{}",
+                    manifest.source_id,
+                    c.folder.as_deref().unwrap_or("all")
+                )
+            }),
             id: format!("player-{}-{key}", manifest.volume_uuid),
             title: listen.title.clone(),
             artist: listen.artist.clone(),
@@ -225,12 +320,15 @@ pub(super) async fn import(
         };
         crate::app::tasks::spawn_blocking(move || crate::app::listening_history::save(Some(play)))
             .await??;
-        receipts.insert(
+        if segment.len() >= 256 {
+            number += 1;
+            path = safe_path(&target.path, &segment_name(number)).await?;
+            segment.clear();
+        }
+        segment.insert(
             key.clone(),
             Receipt {
-                source: manifest.source_id.clone(),
-                track: id.clone(),
-                listen,
+                source: receipt_source.clone(),
                 submission: if client.is_some() {
                     Submission::Pending
                 } else {
@@ -238,13 +336,27 @@ pub(super) async fn import(
                 },
             },
         );
-        atomic_write(target, &path, &serde_json::to_vec(&receipts)?).await?;
+        persist_segment(target, &path, &segment).await?;
         if let Some(client) = client {
             client.call("scrobble",&[("id",id),("submission","true".into()),("time",(start*1000).to_string())]).await.context("Player listen submission was not confirmed. Its receipt prevents duplicate submissions")?;
-            receipts.get_mut(&key).unwrap().submission = Submission::Submitted;
-            atomic_write(target, &path, &serde_json::to_vec(&receipts)?).await?;
+            segment.get_mut(&key).unwrap().submission = Submission::Submitted;
+            persist_segment(target, &path, &segment).await?;
         }
+        receipts.insert(key.clone(), segment[&key].clone());
         imported += 1;
     }
     Ok((imported, uncertain))
+}
+
+async fn persist_segment(
+    target: &volumes::Target,
+    path: &Path,
+    segment: &BTreeMap<String, Receipt>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(segment)?;
+    ensure!(
+        bytes.len() <= 32 * 1024 * 1024,
+        "Player receipt segment exceeds size limit"
+    );
+    atomic_write(target, path, &bytes).await
 }

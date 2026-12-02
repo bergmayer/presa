@@ -45,6 +45,8 @@ pub(crate) fn reconcile(state: &mut AppState, events: &mpsc::Sender<Event>) {
         return;
     }
     let Some((artist, name)) = details::album_artist(state, column) else {
+        state.sources.album_artists = None;
+        state.sources.nav_tasks.remove("album-artists");
         return;
     };
     let album = album.to_owned();

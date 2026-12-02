@@ -5,7 +5,9 @@
 pub mod settings;
 mod xdg;
 
-pub use settings::{AlbumLayout, Config, DeviceSync, GeneralConfig, PlaybackConfig, UiConfig};
+pub use settings::{
+    AlbumLayout, Config, DatedAlbumSort, DeviceSync, GeneralConfig, PlaybackConfig, UiConfig,
+};
 pub use xdg::XdgPaths;
 
 use anyhow::{Result, anyhow};
@@ -55,7 +57,7 @@ pub fn load_config() -> Result<Config> {
     {
         return Err(anyhow!("The default Navidrome account is not configured"));
     }
-    migrated |= canonicalize_navidrome(&mut config);
+    migrated |= canonicalize_navidrome(&mut config)?;
     if migrated {
         save_config(&config)?;
         tracing::info!("Migrated saved library selections and discontinued transports");
@@ -63,43 +65,110 @@ pub fn load_config() -> Result<Config> {
     Ok(config)
 }
 
-/// Keep saved selections and per-library preferences on the same identity when
-/// discovery reveals that the account has only one music folder.
-pub fn canonicalize_navidrome(config: &mut Config) -> bool {
+/// Migrate preferences and the last selected folder to the account-wide identity.
+pub fn canonicalize_navidrome(config: &mut Config) -> Result<bool> {
     let mut changed = false;
-    if let Some(selection) = &mut config.default_navidrome
-        && let Some(source) = config
-            .navidrome_sources
+    for source in &mut config.navidrome_sources {
+        let selected = config
+            .default_navidrome
+            .as_mut()
+            .filter(|selection| selection.source_id == source.id)
+            .and_then(|selection| selection.folder.take());
+        changed |= selected.is_some();
+        if let Some(id) = &selected
+            && !source.libraries.iter().any(|f| &f.id == id)
+        {
+            source.libraries.push(crate::navidrome::MusicFolder {
+                id: id.clone(),
+                name: id.clone(),
+            });
+        }
+        let account = source.library_key();
+        let analysis = source.analysis_key(None);
+        // Keep existing account settings first, followed by the last used folder.
+        let folders = selected
             .iter()
-            .find(|s| s.id == selection.source_id)
-    {
-        let folder = source.canonical_folder(selection.folder.clone());
-        changed |= folder != selection.folder;
-        selection.folder = folder;
-    }
-    config.sonic_disabled_libraries = config
-        .sonic_disabled_libraries
-        .iter()
-        .map(|key| {
-            let Ok((provider, id, url, user, folder)) =
-                serde_json::from_str::<(String, String, String, String, Option<String>)>(key)
-            else {
-                return key.clone();
-            };
-            let Some(source) = config.navidrome_sources.iter().find(|s| {
-                provider == "navidrome" && s.id == id && s.url == url && s.username == user
-            }) else {
-                return key.clone();
-            };
-            let canonical = source.canonical_folder(folder.clone());
-            if canonical == folder {
-                return key.clone();
+            .chain(source.libraries.iter().map(|folder| &folder.id));
+        for folder in folders {
+            let legacy = source.analysis_key(Some(folder));
+            if config.sonic_disabled_libraries.remove(&legacy) {
+                config.sonic_disabled_libraries.insert(analysis.clone());
+                changed = true;
             }
-            changed = true;
-            serde_json::to_string(&(provider, id, url, user, canonical)).expect("string tuple")
-        })
-        .collect();
-    changed
+            if let Some(connection) = config.audiomuse_connections.remove(&legacy) {
+                let use_connection = !config.audiomuse_connections.contains_key(&analysis);
+                crate::library::credentials::migrate_analysis_folder(
+                    &legacy,
+                    &analysis,
+                    use_connection,
+                )?;
+                if use_connection {
+                    config
+                        .audiomuse_connections
+                        .insert(analysis.clone(), connection);
+                }
+                changed = true;
+            }
+            if let Some(history) = config.description_history.remove(&legacy) {
+                let merged = config
+                    .description_history
+                    .entry(analysis.clone())
+                    .or_default();
+                for item in history {
+                    if !merged.iter().any(|other| other.query == item.query) {
+                        merged.push(item);
+                    }
+                }
+                merged.truncate(30);
+                changed = true;
+            }
+            let old = format!("navidrome:{}:{}", source.id, folder);
+            if old == account {
+                continue;
+            }
+            if let Some(view) = config.ui.library_view_settings.remove(&old) {
+                let merged = config
+                    .ui
+                    .library_view_settings
+                    .entry(account.clone())
+                    .or_default();
+                merged.artwork_mode = merged.artwork_mode.take().or(view.artwork_mode);
+                merged.graphical_artwork_mode = merged
+                    .graphical_artwork_mode
+                    .take()
+                    .or(view.graphical_artwork_mode);
+                for (k, v) in view.playlists {
+                    merged.playlists.entry(k).or_insert(v);
+                }
+                for (k, v) in view.columns {
+                    merged.columns.entry(k).or_insert(v);
+                }
+                changed = true;
+            }
+            if let Some(history) = config.recent_search_results.remove(&old) {
+                let merged = config
+                    .recent_search_results
+                    .entry(account.clone())
+                    .or_default();
+                for item in history {
+                    if !merged.iter().any(|other| other.same_item(&item)) {
+                        merged.push(item);
+                    }
+                }
+                merged.truncate(12);
+                changed = true;
+            }
+            if let Some(destination) = config.ui.last_playlist_destinations.remove(&old) {
+                config
+                    .ui
+                    .last_playlist_destinations
+                    .entry(account.clone())
+                    .or_insert(destination);
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Remove only the discontinued transport, before typed deserialization. Unknown

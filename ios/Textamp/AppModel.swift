@@ -7,7 +7,9 @@ import SwiftUI
 @Observable
 final class AppModel {
   var snapshot: Snapshot?
+  var visualization: VisualizationFrame?
   var player: Player?
+  var sessionFailed = false
   var error: String? {
     didSet {
       if let error { bridge.recordError(error) }
@@ -22,13 +24,27 @@ final class AppModel {
   private let network = NWPathMonitor()
   private var mediaSession: SystemMediaSession?
   private var iconTask: Task<Void, Never>?
+  private var searchHandoff: Task<Void, Never>?
+  private var modelRevision: UInt64?
 
   init() {
     bridge.onUpdate = { [weak self] update in DispatchQueue.main.async { self?.apply(update) } }
+    bridge.onFailure = { [weak self] message in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.sessionFailed = true
+        self.snapshot = nil
+        self.modelRevision = nil
+        self.error = message
+      }
+    }
     bridge.onError = { [weak self] error in DispatchQueue.main.async { self?.error = error } }
     mediaSession = SystemMediaSession(
       send: { [weak self] operation in self?.send("transport", ["operation": operation]) },
-      seek: { [weak self] milliseconds in self?.send("seek", ["milliseconds": milliseconds]) },
+      seek: { [weak self] milliseconds in
+        guard let self, let mediaId = player?.mediaId else { return }
+        send("seek", ["milliseconds": milliseconds, "media_id": mediaId])
+      },
       loadArtwork: { [bridge] id in
         await ArtworkCache.shared.image(id: id, mode: "auto", bridge: bridge)
       })
@@ -41,8 +57,15 @@ final class AppModel {
   var theme: AppTheme { snapshot?.theme ?? AppTheme() }
   var artworkMode: String { snapshot?.artworkMode ?? "auto" }
   var canPlay: Bool { player?.key != nil || snapshot?.queue.isEmpty == false }
+  func retrySession() {
+    error = nil
+    sessionFailed = false
+    bridge.start()
+    send("host_visibility", ["foreground": UIApplication.shared.applicationState == .active])
+  }
   func setActive(_ active: Bool) {
     bridge.setVisible(active)
+    send("host_visibility", ["foreground": active])
     if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--test-profile=") }) {
       UIApplication.shared.isIdleTimerDisabled = active
     }
@@ -67,7 +90,13 @@ final class AppModel {
   }
   func closeSheet() {
     guard let destination = sheet ?? (settings ? "settings" : nil) else { return }
-    send("dismiss", ["sheet": destination])
+    var fields: [String: Any] = ["sheet": destination]
+    if destination == "confirm" {
+      fields["instance"] = snapshot?.confirmation?.instance
+    } else if destination == "input" || destination == "save_playlist" {
+      fields["instance"] = snapshot?.input?.instance
+    }
+    send("dismiss", fields)
   }
   func selectTab(_ tab: String) {
     if tab == "search" {
@@ -80,8 +109,8 @@ final class AppModel {
   }
   func dismissNowPlaying() { selectTab(libraryTab) }
   func setPath(_ next: [String]) {
-    if next.count < path.count { send("pop", ["depth": next.count]) }
-    withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { path = next }
+    guard next.count < path.count, let owner = snapshot?.navigationOwner else { return }
+    send("pop", ["depth": next.count, "owner": owner])
   }
   func setNativePath(_ next: [String], from rendered: [String]) {
     guard !settings, sheet == nil, tab == "library", path == rendered,
@@ -91,21 +120,44 @@ final class AppModel {
   }
   func transport(_ operation: String) { mediaSession?.perform(operation) }
   private func apply(_ update: Update) {
+    if let frame = update.visualization { visualization = frame }
     if let error = update.error { self.error = error }
     if let url = update.browserURL {
       UIApplication.shared.open(url) { [weak self] opened in
         if !opened { Task { @MainActor in self?.error = "Could not open the browser." } }
       }
     }
+    if update.searchEpoch != nil { searchHandoff?.cancel() }
     if let request = update.externalSearch {
-      Task { @MainActor in
+      searchHandoff?.cancel()
+      searchHandoff = Task { @MainActor in
         let opened = await request.open { url, appOnly in
-          await UIApplication.shared.open(url, options: appOnly ? [.universalLinksOnly: true] : [:])
+          guard !Task.isCancelled else { return false }
+          return await UIApplication.shared.open(url, options: appOnly ? [.universalLinksOnly: true] : [:])
         }
-        if !opened { error = "Could not open \(request.label)." }
+        if !Task.isCancelled && !opened { error = "Could not open \(request.label)." }
       }
     }
-    if let model = update.model, model != snapshot {
+    let baseMatches = update.baseRevision == nil || update.baseRevision == modelRevision
+    if !baseMatches {
+      modelRevision = nil
+      bridge.requestFullModel()
+    }
+    var incoming = baseMatches ? update.model : nil
+    if let retained = update.retainedSections, !retained.isEmpty {
+      if let snapshot, incoming?.libraryGeneration == snapshot.libraryGeneration,
+        retained.allSatisfy({ $0 == "queue" || $0 == "history" })
+      {
+        if retained.contains("queue") { incoming?.queue = snapshot.queue }
+        if retained.contains("history") { incoming?.history = snapshot.history }
+      } else {
+        incoming = nil
+        modelRevision = nil
+        bridge.requestFullModel()
+      }
+    }
+    if incoming != nil { modelRevision = update.modelRevision }
+    if let model = incoming, model != snapshot {
       let sameNavigationRoot = snapshot?.libraryNavigationId == model.libraryNavigationId
       if snapshot?.theme.name != model.theme.name {
         updateIcon(for: model.theme.name)
@@ -126,6 +178,15 @@ final class AppModel {
         }
       }
     }
+    if baseMatches, let patches = update.columnUpdates {
+      if var current = snapshot, Self.apply(patches, to: &current) {
+        if !patches.isEmpty { snapshot = current }
+        modelRevision = update.modelRevision
+      } else {
+        modelRevision = nil
+        bridge.requestFullModel()
+      }
+    }
     if let lyrics = update.lyrics { snapshot?.lyricsView = lyrics }
     if let player = update.player, player != self.player {
       self.player = player
@@ -134,6 +195,24 @@ final class AppModel {
       player?.position = position
       mediaSession?.updatePosition(position)
     }
+  }
+  private static func apply(_ patches: [ColumnUpdate], to snapshot: inout Snapshot) -> Bool {
+    for patch in patches {
+      guard let index = snapshot.columns.firstIndex(where: { $0.id == patch.id }) else { return false }
+      if let column = patch.column {
+        guard column.id == patch.id else { return false }
+        snapshot.columns[index] = column
+      } else {
+        guard let rows = patch.rows else { return false }
+        for change in rows {
+          guard snapshot.columns[index].rows.indices.contains(change.offset),
+            snapshot.columns[index].rows[change.offset].id == change.row.id
+          else { return false }
+          snapshot.columns[index].rows[change.offset] = change.row
+        }
+      }
+    }
+    return true
   }
   private func updateIcon(for theme: String) {
     iconTask?.cancel()

@@ -58,6 +58,36 @@ async fn server(stall: bool) -> Server {
             let text = String::from_utf8(request).unwrap();
             let path = text.split_whitespace().nth(1).unwrap();
             let parsed = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
+            if parsed.path() == "/rest/search3" {
+                let query: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+                let songs: Vec<_> = if query
+                    .get("query")
+                    .is_some_and(|query| query.contains("Catalog only"))
+                {
+                    [
+                        ("catalog-only-id", "Current Album"),
+                        ("other-edition-id", "Other Album"),
+                    ]
+                    .into_iter()
+                    .map(|(id, album)| {
+                        serde_json::json!({
+                            "id": id, "title": "Catalog only", "artist": "Current Artist",
+                            "album": album, "track": 7, "duration": 123
+                        })
+                    })
+                    .collect()
+                } else {
+                    vec![]
+                };
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "subsonic-response": {"status":"ok", "version":"1.16.1",
+                        "searchResult3":{"songCount":songs.len(), "song":songs}}
+                }))
+                .unwrap();
+                connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                connection.write_all(&body).await.unwrap();
+                continue;
+            }
             if parsed.path() == "/rest/scrobble" {
                 let (headers, initial) = text.split_once("\r\n\r\n").unwrap();
                 assert!(headers.starts_with("POST "));
@@ -293,6 +323,7 @@ async fn copies_directly_preserves_order_reuses_audio_and_removes_only_owned_fil
         .await
         .unwrap();
     assert_eq!(summary.copied, 2);
+    assert_eq!(summary.network_bytes, summary.bytes);
     assert_eq!(
         summary.playlist.file_name().unwrap(),
         "NeoPod Synchronizer.m3u"
@@ -316,6 +347,7 @@ async fn copies_directly_preserves_order_reuses_audio_and_removes_only_owned_fil
         .await
         .unwrap();
     assert_eq!((summary.copied, summary.reused), (0, 2));
+    assert_eq!(summary.network_bytes, 0);
     assert_eq!(server.calls.lock().unwrap().as_slice(), ["a", "b"]);
     std::fs::write(
         folder.path().join("Textamp fixture/unmanaged.mp3"),
@@ -699,7 +731,7 @@ fn add_download(store: &mut downloads::Store, track: textamp::library::track::Tr
     let audio = store.root.join(&id).join("audio");
     std::fs::create_dir_all(audio.parent().unwrap()).unwrap();
     std::fs::write(audio, bytes).unwrap();
-    store.entries.insert(
+    store.insert_entry(
         id,
         downloads::Entry {
             library: "fixture".into(),
@@ -714,6 +746,13 @@ fn add_download(store: &mut downloads::Store, track: textamp::library::track::Tr
 #[tokio::test]
 async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
     use textamp::library::track::TrackOrigin;
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .with_env_filter("textamp::activity=info")
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
     let server = server(false).await;
     let client = client(&server);
     let folder = tempfile::tempdir().unwrap();
@@ -783,7 +822,7 @@ async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
     let modified = path.metadata().unwrap().modified().unwrap();
     let mut same_audio = song("a");
     same_audio.track.year = Some(1968);
-    for _ in 0..2 {
+    for expected_network in [audio("a").len() as u64, 0] {
         let summary = player_sync::sync_playlists(
             &client,
             &target,
@@ -799,8 +838,22 @@ async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
         .await
         .unwrap();
         assert_eq!((summary.copied, summary.reused), (0, 2));
+        assert_eq!(summary.network_bytes, expected_network);
         assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
     }
+    let activity = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        activity
+            .lines()
+            .any(|line| line.contains("Local download") && line.contains("Copied to player"))
+    );
+    assert!(
+        activity
+            .lines()
+            .any(|line| line.contains("Server catalog changed")
+                && line.contains("Network")
+                && line.contains("Identical; kept player copy"))
+    );
     assert_eq!(server.calls.lock().unwrap().as_slice(), ["b", "a", "a"]);
 }
 
@@ -1191,12 +1244,50 @@ async fn imports_only_indexed_completed_listens_at_the_logged_time_once() {
     player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
         .await
         .unwrap();
+    #[cfg(unix)]
+    let index = dir.path().join("Textamp fixture/.textamp-sync.json");
+    #[cfg(unix)]
+    let original = std::fs::File::open(&index).unwrap();
     std::fs::write(dir.path().join(".scrobbler.log"),"#AUDIOSCROBBLER/1.1\n#TZ/UTC\nArtist\t\tSong a\t1\t60\tL\t1710000000\t\nArtist\t\tSong b\t2\t60\tS\t1710000001\t\nOther\tBook\tChapter 1\t1\t100\tL\t1710000002\t\n").unwrap();
+    let legacy = dir.path().join(".textamp-listens.json");
+    let old = serde_json::json!({"old":{"source":"fixture","track":"previous","listen":{"title":"x".repeat(32*1024*1024)},"submission":"Submitted"}});
+    std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
     for n in [1, 0] {
-        let result = player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
+        let mut reported_listens = Vec::new();
+        let result =
+            player_sync::sync(&client, &target, &volume, &player(), &songs(), |progress| {
+                assert!(
+                    progress.title.is_empty(),
+                    "an unchanged track should not enter the copy loop"
+                );
+                assert_eq!(progress.copied, 0);
+                reported_listens.push(progress.listens);
+            })
             .await
             .unwrap();
         assert_eq!((result.listens, result.copied), (n, 0));
+        assert_eq!(
+            reported_listens,
+            (n > 0).then_some(n).into_iter().collect::<Vec<_>>()
+        );
+    }
+    assert!(!legacy.exists());
+    assert!(
+        dir.path()
+            .join(".textamp-listens-v2-00000000.json")
+            .metadata()
+            .unwrap()
+            .len()
+            < 1024
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            std::fs::metadata(index).unwrap().ino(),
+            "the unchanged player index should not be replaced"
+        );
     }
     let calls = server.calls.lock().unwrap();
     assert_eq!(
@@ -1205,5 +1296,75 @@ async fn imports_only_indexed_completed_listens_at_the_logged_time_once() {
             .filter(|s| s.starts_with("listen/"))
             .collect::<Vec<_>>(),
         ["listen/a/1710000000000"]
+    );
+}
+
+#[tokio::test]
+async fn imports_a_current_library_listen_outside_the_selected_playlists() {
+    let server = server(false).await;
+    let client = client(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let volume = mounted_volume(dir.path());
+    let target = Target::open(dir.path()).await.unwrap();
+    player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.path().join(".scrobbler.log"),
+        "#AUDIOSCROBBLER/1.1\nCurrent Artist\tCurrent Album\tCatalog only\t7\t123\tL\t1710000000\t\n",
+    )
+    .unwrap();
+    let result = player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(result.listens, 1);
+    assert!(
+        server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "listen/catalog-only-id/1710000000000")
+    );
+    let mut other_library = player();
+    other_library.source_id = "other-library".into();
+    let second_library =
+        player_sync::sync(&client, &target, &volume, &other_library, &songs(), |_| {})
+            .await
+            .unwrap();
+    assert_eq!(second_library.listens, 1);
+}
+
+#[tokio::test]
+async fn imports_distinct_catalog_editions_with_the_same_artist_and_title() {
+    let server = server(false).await;
+    let client = client(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let volume = mounted_volume(dir.path());
+    let target = Target::open(dir.path()).await.unwrap();
+    std::fs::write(
+        dir.path().join(".scrobbler.log"),
+        concat!(
+            "#AUDIOSCROBBLER/1.1\n",
+            "Current Artist\tCurrent Album\tCatalog only\t7\t123\tL\t1710000000\t\n",
+            "Current Artist\tOther Album\tCatalog only\t7\t123\tL\t1710000200\t\n",
+        ),
+    )
+    .unwrap();
+    let result = player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(result.listens, 2);
+    let calls = server.calls.lock().unwrap();
+    let submissions: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("listen/"))
+        .collect();
+    assert_eq!(
+        submissions,
+        [
+            "listen/catalog-only-id/1710000000000",
+            "listen/other-edition-id/1710000200000"
+        ]
     );
 }

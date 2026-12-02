@@ -1,13 +1,26 @@
 import SwiftUI
 
 struct Update: Decodable, Equatable {
+  var modelRevision: UInt64? = nil
+  var baseRevision: UInt64? = nil
+  var failed: Bool? = nil
+  var retainedSections: [String]? = nil
+  var columnUpdates: [ColumnUpdate]? = nil
+  var visualization: VisualizationFrame? = nil
   var lyrics: LyricsViewModel? = nil
   var position: Double? = nil
   let model: Snapshot?
   let player: Player?
   let error: String?
+  var searchEpoch: UInt64?
   let externalSearch: ExternalSearchRequest?
   let browserURL: URL?
+}
+struct ColumnUpdate: Decodable, Equatable {
+  struct Row: Decodable, Equatable { let offset: Int; let row: MusicRow }
+  let id: String
+  let column: Column?
+  let rows: [Row]?
 }
 struct ExternalSearchRequest: Decodable, Equatable {
   let label: String
@@ -18,14 +31,17 @@ struct ExternalSearchRequest: Decodable, Equatable {
   @MainActor
   func open(using handoff: (URL, Bool) async -> Bool) async -> Bool {
     if requiresApp {
+      guard URLComponents(url: webURL, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: {
+        $0.name == "term" && !($0.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+      }) == true else { return false }
       if url != webURL, await handoff(url, true) { return true }
-      if await handoff(webURL, true) { return true }
       guard webURL.host == "music.apple.com", webURL.lastPathComponent == "search",
-        webURL.path != "/search", var local = URLComponents(url: webURL, resolvingAgainstBaseURL: false)
+        var native = URLComponents(url: webURL, resolvingAgainstBaseURL: false)
       else { return false }
-      local.path = "/search"
-      guard let localURL = local.url else { return false }
-      return await handoff(localURL, true)
+      native.scheme = "music"
+      native.path = "/search"
+      if let nativeURL = native.url, await handoff(nativeURL, false) { return true }
+      return await handoff(webURL, true)
     }
     if await handoff(url, url.scheme == "https") { return true }
     return await handoff(webURL, false)
@@ -113,13 +129,17 @@ struct Column: Decodable, Equatable, Identifiable {
   let title: String
   var compactTitle: String?
   var namedDestination: Bool?
-  let rows: [MusicRow]
+  var rows: [MusicRow]
   let count: Int
-  let more: Bool?
   let sections: [ColumnSection]?
   let selectedPosition: Int?
-  var gridEnd: Int?
-  var gridStart: Int?
+  var gridRanges: [GridRange]?
+  var artworkSize: Int?
+  var thumbnailSize: CGFloat { 52 + 8 * CGFloat(artworkSize ?? 0) }
+  func gridColumns(in width: CGFloat) -> Int {
+    let size = CGFloat(artworkSize ?? 0)
+    return max(size == 0 ? 2 : 1, Int(width / (130 + 24 * size)))
+  }
   let detail: Bool
   let filter: String
   let filterActive: Bool?
@@ -131,12 +151,20 @@ struct Column: Decodable, Equatable, Identifiable {
   var showsRecommendations: Bool { albumPage?.hasRecommendations == true || !relatedArtists.isEmpty }
   var artistHeader: ArtistHeader?
   var albumPage: Details?
+  var albumFavorite: CommandButton?
+  var removeAlbumDownload: CommandButton?
   let playback: [CommandButton]?
   let radio: Bool?
   let sidebar: Bool?
+  var bandsRows: Bool?
+  var showsRowArtwork: Bool?
   let stationDetails: StationDetails?
   let stationDescription: String?
   let descriptionPrompt: Bool?
+}
+struct GridRange: Decodable, Equatable {
+  let start: Int
+  let end: Int
 }
 struct ColumnSection: Decodable, Equatable {
   let label: String
@@ -203,6 +231,7 @@ struct LibraryInfo: Decodable, Equatable, Identifiable {
   let pages: [LibrarySettingsPage]
 }
 struct InputForm: Decodable, Equatable {
+  let instance: UInt64
   let fileMode: String?
   let generation: UInt64?
   let asset: String?
@@ -234,10 +263,14 @@ struct JourneyForm: Decodable, Equatable {
   let error: String?
 }
 struct Snapshot: Decodable, Equatable {
+  let libraryGeneration: UInt64
+  let navigationOwner: String
   var discovery: [CommandButton]?
   let externalSearches: [CommandButton]
   var activityAction: UInt64?
   var libraryNavigationId: String?
+  var viewResetGeneration: UInt64?
+  var dockedQueue: String?
   let queueMode: String
   let queueModes: [CommandButton]
   let tab: String
@@ -247,13 +280,13 @@ struct Snapshot: Decodable, Equatable {
   let roots: [CommandButton]
   var libraryStations: [CommandButton]?
   let sidebarGroups: [CommandButton]
-  let columns: [Column]
+  var columns: [Column]
   let detail: Details?
   var canReturn: Bool?
   var playingDetail: Details?
   let trackDetail: Bool
-  let history: [ListeningEntry]?
-  let queue: [MusicRow]
+  var history: [ListeningEntry]?
+  var queue: [MusicRow]
   let tools: [CommandButton]
   let settings: [CommandButton]
   let libraries: [LibraryInfo]
@@ -273,7 +306,6 @@ struct Snapshot: Decodable, Equatable {
   var lyricsView: LyricsViewModel?
   let lyrics: String?
   let downloads: [CommandButton]
-  let singlesLimit: Int
   let journey: JourneyForm?
   let input: InputForm?
   let confirmation: InputForm?
@@ -294,7 +326,20 @@ struct StatusNotice: Decodable, Hashable {
   let message: String
   let kind: String
 }
+struct VisualizationFrame: Decodable, Equatable {
+  let mode: String
+  let choices: [String]
+  let unavailable: [String]
+  let message: String?
+  let waveform: [Double]?
+  let spectra: [[UInt8]]?
+  let points: [[Double]]?
+  let rms: [Double]?
+  let peak: [Double]?
+}
+
 struct Player: Decodable, Equatable {
+  var mediaId: UInt64? = nil
   let key: String?
   let title: String
   let artist: String
@@ -303,10 +348,12 @@ struct Player: Decodable, Equatable {
   var waveform: [Float]?
   let waveformMessage: String?
   let playing: Bool
+  var lyricsAvailable: Bool? = nil
+  var favorite: Bool? = nil
+  var favoriteBusy: Bool? = nil
   let autoMix: Bool?
   var position: Double
   let duration: Double
-  let volume: Double
   let artwork: String
   let rows: [[String]]
 }
@@ -331,6 +378,21 @@ struct AppTheme: Decodable, Equatable {
   var bg: Color { system ? Color(uiColor: .systemGroupedBackground) : Color(hex: background) }
   var card: Color {
     system ? Color(uiColor: .secondarySystemGroupedBackground) : Color(hex: surface)
+  }
+  func libraryRowBackground(_ index: Int) -> Color {
+    if isBrushedAluminum {
+      return index.isMultiple(of: 2) ? .clear : .white.opacity(0.16)
+    }
+    let base = card
+    guard !index.isMultiple(of: 2) else { return base }
+    let surface = UIColor(base), ink = UIColor(text)
+    return Color(uiColor: UIColor { traits in
+      var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+      var fr: CGFloat = 0, fg: CGFloat = 0, fb: CGFloat = 0
+      guard surface.resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a),
+        ink.resolvedColor(with: traits).getRed(&fr, green: &fg, blue: &fb, alpha: &a) else { return surface }
+      return UIColor(red: r + (fr-r)*0.07, green: g + (fg-g)*0.07, blue: b + (fb-b)*0.07, alpha: 1)
+    })
   }
   var text: Color { system ? Color(uiColor: .label) : Color(hex: foreground) }
   var muted: Color { system ? Color(uiColor: Self.systemSecondaryInk) : Color(hex: secondary) }
@@ -441,6 +503,7 @@ struct LyricsSpan: Decodable, Equatable {
 }
 
 struct ListeningEntry: Decodable, Identifiable, Equatable {
+  var available: Bool? = nil
   let id: String
   let title: String
   let artist: String

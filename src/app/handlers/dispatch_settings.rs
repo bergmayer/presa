@@ -54,56 +54,59 @@ pub(crate) fn save_config_in_background(
     });
 }
 
-fn drop_in_background<T: Send + 'static>(value: T) {
-    crate::app::tasks::spawn_blocking(move || drop(value));
-}
-
-fn apply_library_cache_clear(count: usize, event_tx: &mpsc::Sender<Event>, state: &mut AppState) {
-    {
-        state.sources.nav_tasks.remove("audiomuse");
-        state
-            .sources
-            .nav_tasks
-            .remove(crate::app::sources::audiomuse::SYNC_SLOT);
-        drop_in_background(state.sources.audiomuse.snapshot.take());
-        state.sources.audiomuse.refresh_failed = false;
-        state.cache_mgmt.next_refresh_check = None;
-        if matches!(
-            state.sources.nav_collection,
-            Some(crate::app::sources::navidrome::commands::CollectionKind::AudioMuse(_))
-        ) {
-            state.set_browse_category(crate::app::state::BrowseCategory::Library, true);
-        }
-        // Keep the visible catalog if reload fails. Clear invalidates old disk writes.
-        if state.sources.active.navidrome().is_some() {
-            crate::app::sources::navidrome::reload(state, event_tx);
-        } else if state.sources.active.folder().is_some() {
-            let action = crate::app::action::FolderAction::RefreshSubfolder(String::new());
-            // Folder listings need no player; dispatch the refresh via the loop.
-            let tx = event_tx.clone();
-            crate::app::tasks::spawn(async move {
-                let _ = tx.send(Event::Effect(action.into())).await;
-            });
-        }
-        state.set_status(
-            if matches!(
-                state.sources.active,
-                crate::app::sources::ActiveSource::None
-            ) {
-                format!("Cleared {count} cache files")
-            } else {
-                format!("Cleared {count} cache files; refreshing")
-            },
-        );
-    }
-}
-
 fn apply_artwork_cache_clear(count: usize, state: &mut AppState) {
     state.artwork.clear_grid_art();
     state.artwork.current_data = None;
     state.artwork.current_thumb = None;
     state.artwork.fetch = crate::app::state::ArtworkFetch::Idle;
     state.set_status(format!("Cleared {} artwork cache files", count));
+}
+
+fn reset_view_preferences(state: &mut AppState, config: &mut Config) {
+    let defaults = crate::config::UiConfig::default();
+    config.ui.album_layout = defaults.album_layout;
+    config.ui.artist_grid = defaults.artist_grid;
+    config.ui.column_grids.clear();
+    config.ui.column_artwork_sizes.clear();
+    config.ui.dated_album_sorts.clear();
+    config.ui.library_view_settings.clear();
+    config.ui.artwork_mode = defaults.artwork_mode;
+    config.ui.album_art_size = defaults.album_art_size;
+    config.ui.show_album_art = defaults.show_album_art;
+    config.ui.ui_scale = defaults.ui_scale;
+    config.ui.hidden_sections = defaults.hidden_sections;
+    config.ui.desktop_hidden_library_roots.clear();
+    config.ui.hidden_collections.clear();
+    config.ui.desktop_collapsed_sections.clear();
+    state.album_grid = config.ui.album_layout == crate::config::AlbumLayout::Grid;
+    state.artist_grid = config.ui.artist_grid;
+    state.column_grids.clear();
+    state.column_artwork_sizes.clear();
+    state.artwork.column_visibility.clear();
+    state.artwork.mode = crate::app::state::ArtworkMode::from_config(&config.ui.artwork_mode);
+    state.hidden_sections.clone_from(&config.ui.hidden_sections);
+    state.desktop_hidden_library_roots.clear();
+    state.hidden_collections.clear();
+    state.desktop_collapsed_sections.clear();
+    state.tui_sidebar_visible = true;
+    state.view_reset_generation = state.view_reset_generation.wrapping_add(1);
+    state.playlist_views.clear();
+    state.downloads.group_by_album = false;
+    config.ui.show_compilation_only_artists = false;
+    if state.show_compilation_only_artists {
+        if state.artist_nav.columns.first().is_some_and(|column| {
+            column
+                .items
+                .first()
+                .is_some_and(|item| matches!(item, crate::app::state::BrowseItem::AllArtists))
+        }) {
+            state.set_compilation_artists_visible(false);
+        } else {
+            state.show_compilation_only_artists = false;
+            state.revealed_compilation_artist = None;
+        }
+    }
+    crate::app::view_options::reset_open_columns(state);
 }
 
 /// Dispatch settings/cache/adventure actions. Returns follow-up actions.
@@ -191,13 +194,46 @@ pub fn dispatch(
                 }
             }
         }
+        SettingsAction::SetColumnGrid { kind, grid } => {
+            let key = kind.preference_key().to_owned();
+            state.column_grids.insert(key.clone(), grid);
+            config.ui.column_grids.insert(key, grid);
+            save_config_in_background(event_tx, config, "save column grid preference");
+        }
+        SettingsAction::RememberDatedAlbumSort {
+            kind,
+            mode,
+            ascending,
+        } => {
+            let key = kind.preference_key().to_owned();
+            let preference = crate::config::DatedAlbumSort { mode, ascending };
+            if config.ui.dated_album_sorts.insert(key, preference) != Some(preference) {
+                save_config_in_background(event_tx, config, "save dated album sort");
+            }
+        }
+        SettingsAction::SetColumnArtworkSize { kind, size } => {
+            let key = kind.preference_key().to_owned();
+            let size = size.min(crate::app::view_options::MAX_GRID_ARTWORK_SIZE);
+            state.column_artwork_sizes.insert(key.clone(), size);
+            config.ui.column_artwork_sizes.insert(key, size);
+            save_config_in_background(event_tx, config, "save artwork size");
+        }
+        SettingsAction::ResetViewPreferences => {
+            reset_view_preferences(state, config);
+            if state.list_filter.active {
+                let index = state.list_filter.column;
+                follow_ups.extend(crate::app::filtering::refresh_column(state, index));
+            }
+            save_config_in_background(event_tx, config, "reset view preferences");
+        }
+        SettingsAction::SetArtistGrid(grid) => {
+            state.artist_grid = grid;
+            config.ui.artist_grid = grid;
+            save_config_in_background(event_tx, config, "save artist grid preference");
+        }
         SettingsAction::SetAlbumGrid(grid) => {
-            state.album_grid = grid;
-            config.ui.album_layout = if grid {
-                crate::config::AlbumLayout::Grid
-            } else {
-                crate::config::AlbumLayout::List
-            };
+            state.column_grids.insert("albums".into(), grid);
+            config.ui.column_grids.insert("albums".into(), grid);
             save_config_in_background(event_tx, config, "save album grid preference");
         }
         SettingsAction::SetShowCompilationOnlyArtists(show) => {
@@ -251,6 +287,23 @@ pub fn dispatch(
             state.settings_state.activity_history = Some(text)
         }
         SettingsAction::SettingsSelect => match state.settings_state.section {
+            SettingsSection::Textamp
+                if state.settings_state.page == crate::app::state::SettingsPage::Caches =>
+            {
+                if let Some(choice) = crate::app::sources::library_choices(state)
+                    .into_iter()
+                    .nth(state.settings_state.item_index)
+                {
+                    use crate::app::sources::{
+                        dialogs::Dialog,
+                        options::{self, OptionsPage},
+                    };
+                    follow_ups.extend(options::open(choice, state));
+                    if let Some(Dialog::Library(options)) = state.popups.library_dialog_mut() {
+                        options.set_page(OptionsPage::Cache);
+                    }
+                }
+            }
             SettingsSection::Textamp => {
                 let Some(item) = state
                     .textamp_settings()
@@ -265,9 +318,14 @@ pub fn dispatch(
                 follow_ups.push(crate::app::action::SearchAction::ManageLibraries.into())
             }
             SettingsSection::About => {
-                state.settings_state.about_taps += 1;
-                if state.settings_state.about_taps == 4 {
-                    state.settings_state.about_taps = 0;
+                if !state.settings_state.activity_open
+                    && crate::app::state::SettingsState::activate_artwork(
+                        &mut state.settings_state.about_taps,
+                    )
+                {
+                    state.settings_state.activity_open = true;
+                    state.settings_state.activity_history = None;
+                    state.settings_state.scroll = 0;
                     follow_ups.push(SettingsAction::ReadActivityHistory.into());
                 }
             }
@@ -308,7 +366,15 @@ pub fn dispatch(
                 && let Some(radio) = &scan.folder_radio
                 && crate::app::sources::cache::active(&choice, state)
             {
-                state.library.folder_radio = radio.clone();
+                state
+                    .library
+                    .folder_radio
+                    .remove_paths(&scan.removed_folder_tracks);
+                state
+                    .library
+                    .folder_radio
+                    .albums
+                    .extend(radio.albums.clone());
                 state.library.missing_folder_covers.clear();
                 crate::app::sources::radio::load_folder_stations(state);
             }
@@ -382,28 +448,11 @@ pub fn dispatch(
                     .collect();
             }
         }
-        SettingsAction::ClearLibraryCache => {
-            state.set_status("Clearing library cache...".to_string());
-            let tx = event_tx.clone();
-            crate::app::tasks::spawn_blocking(move || {
-                let result = crate::library::cache::clear_all().map_err(|e| e.to_string());
-                let _ = tx.blocking_send(Event::Effect(
-                    SettingsAction::LibraryCacheCleared(result).into(),
-                ));
-            });
-        }
-        SettingsAction::LibraryCacheCleared(result) => match result {
-            Ok(count) => {
-                tracing::info!("Cleared {} library cache files", count);
-                apply_library_cache_clear(count, event_tx, state);
-                follow_ups.push(SettingsAction::RefreshCacheStats.into());
-            }
-            Err(error) => state.set_error(format!("Failed to clear library cache: {error}")),
-        },
         SettingsAction::ClearArtworkCache(choice) => {
-            let Some(key) = choice.artwork_key() else {
+            let keys = choice.artwork_cache_keys();
+            if keys.is_empty() {
                 return Ok(vec![]);
-            };
+            }
             if choice.active(state) {
                 state.sources.nav_tasks.remove("artwork");
                 state.sources.nav_tasks.remove("art-grid");
@@ -416,7 +465,10 @@ pub fn dispatch(
             state.set_status(format!("Clearing artwork for {}...", choice.label()));
             let tx = event_tx.clone();
             crate::app::tasks::spawn_blocking(move || {
-                let removed = crate::media::ArtworkCache::for_library(&key).clear_all();
+                let removed = keys
+                    .iter()
+                    .map(|key| crate::media::ArtworkCache::for_library(key).clear_all())
+                    .sum();
                 let _ = tx.blocking_send(Event::Effect(
                     SettingsAction::ArtworkCacheCleared { choice, removed }.into(),
                 ));
@@ -447,8 +499,13 @@ pub fn dispatch(
                     .iter()
                     .filter_map(|choice| {
                         choice.artwork_key().map(|key| {
-                            let (count, bytes) =
-                                crate::media::ArtworkCache::for_library(&key).stats();
+                            let (count, bytes) = choice
+                                .artwork_cache_keys()
+                                .iter()
+                                .map(|key| crate::media::ArtworkCache::for_library(key).stats())
+                                .fold((0, 0), |(count, bytes), (n, size)| {
+                                    (count + n, bytes + size)
+                                });
                             (key, count, bytes)
                         })
                     })
@@ -458,17 +515,19 @@ pub fn dispatch(
                     .into_iter()
                     .map(|choice| {
                         let bytes = choice
-                            .cache_store()
-                            .and_then(|s| {
+                            .cache_stores()
+                            .and_then(|stores| {
                                 if matches!(
                                     &choice,
                                     crate::app::sources::LibraryChoice::Navidrome { .. }
                                 ) && let Some(key) = choice.artwork_key()
-                                    && let Some(time) = s.ticket("catalog").stored_timestamp()
+                                    && let Some(time) = stores
+                                        .first()
+                                        .and_then(|s| s.ticket("catalog").stored_timestamp())
                                 {
                                     catalog_sync_times.insert(key, time);
                                 }
-                                s.bytes()
+                                stores.iter().map(|store| store.bytes()).sum()
                             })
                             .map_err(|e| e.to_string());
                         (choice, bytes)
@@ -752,4 +811,75 @@ fn apply_preference(
         }
     }
     follow_ups
+}
+
+#[cfg(test)]
+mod reset_view_tests {
+    use super::*;
+    use crate::app::state::{ArtworkMode, BrowseColumn, BrowseItem, ColumnSortMode, DockedQueue};
+    use crate::library::models::Track;
+
+    #[test]
+    fn reset_view_restores_two_libraries_and_preserves_playback_and_theme() {
+        let mut fresh = Config::default();
+        fresh.default_folder_source = Some("two".into());
+        fresh.ui.theme = "brushed-aluminum".into();
+        fresh.playback.transcode_kbps = 192;
+        let mut config = fresh.clone();
+        config.set_artwork_mode("one", ArtworkMode::Braille);
+        config.set_artwork_mode("two", ArtworkMode::Halfblocks);
+        config.set_column_artwork("one", "artists", true);
+        config.set_column_artwork("two", "albums", false);
+        config.ui.hidden_sections.clear();
+        config.ui.desktop_collapsed_sections.push("Library".into());
+        config.ui.column_grids.insert("artists".into(), true);
+        config.ui.column_artwork_sizes.insert("albums".into(), 2);
+        config.ui.dated_album_sorts.insert(
+            "played-albums".into(),
+            crate::config::DatedAlbumSort {
+                mode: ColumnSortMode::ByTitle,
+                ascending: true,
+            },
+        );
+        config.ui.show_compilation_only_artists = true;
+        let mut state = AppState::new();
+        state.active_library = Some("two".into());
+        state.queue.tracks.push(Track {
+            title: "Current song".into(),
+            ..Default::default()
+        });
+        state.queue.index = Some(0);
+        state.playback.position_ms = 1850;
+        state.docked_queue = DockedQueue::History;
+        state.show_compilation_only_artists = true;
+        let tracks = ["Zebra", "Air"].map(|title| Track {
+            title: title.into(),
+            rating_key: title.into(),
+            ..Default::default()
+        });
+        let mut column = BrowseColumn::new_with_tracks(
+            "Recently Played",
+            BrowseItem::from_tracks(&tracks),
+            Vec::from(tracks),
+        );
+        column.last_played_order = Some(vec!["Zebra".into(), "Air".into()]);
+        column.apply_sort(ColumnSortMode::ByTitle);
+        state.artist_nav.columns = vec![column];
+
+        reset_view_preferences(&mut state, &mut config);
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            toml::to_string(&restored).unwrap(),
+            toml::to_string(&fresh).unwrap()
+        );
+        assert_eq!(state.active_library.as_deref(), Some("two"));
+        assert_eq!(state.queue.tracks[0].title, "Current song");
+        assert_eq!(state.queue.index, Some(0));
+        assert_eq!(state.playback.position_ms, 1850);
+        assert_eq!(state.docked_queue, DockedQueue::History);
+        let column = &state.artist_nav.columns[0];
+        assert_eq!(column.sort_mode, ColumnSortMode::ByLastPlayed);
+        assert!(!column.sort_ascending);
+        assert_eq!(column.items[0].title(), "Zebra");
+    }
 }

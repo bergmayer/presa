@@ -25,6 +25,21 @@ fn handle_select_step(
     key: event::KeyEvent,
     picker: &mut crate::app::state::ArtistRadioPickerState,
 ) -> Vec<Action> {
+    if picker.launch_focused {
+        picker.launch_focused = false;
+        match key.code {
+            KeyCode::Enter if !picker.selected_artists.is_empty() => {
+                return vec![SearchAction::ArtistRadioPickerLaunch.into()];
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab => return vec![],
+            _ => {}
+        }
+    }
     match key.code {
         KeyCode::Esc => {
             if !picker.query.is_empty() {
@@ -84,13 +99,9 @@ fn handle_select_step(
                 }
             }
         }
-        // Tab explicitly starts the selected artist mix.
-        KeyCode::Tab => {
-            if !picker.selected_artists.is_empty() {
-                vec![SearchAction::ArtistRadioPickerLaunch.into()]
-            } else {
-                vec![]
-            }
+        KeyCode::Right | KeyCode::Tab | KeyCode::BackTab if !picker.selected_artists.is_empty() => {
+            picker.launch_focused = true;
+            vec![]
         }
         KeyCode::Backspace => {
             picker.query.pop();

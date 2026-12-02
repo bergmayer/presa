@@ -15,23 +15,24 @@ source routing, caches, downloads, search, Journey and request cancellation use
 the same implementation as the desktop. Projection tokens retain their library
 generation, and selection commands validate the owning column and item.
 
-Swift calls the bridge on a serial worker queue. It receives coalesced view
-snapshots separately from playback-clock updates; it does not perform network or
-disk work on the main actor. Artwork bytes come from the shared caches. Character
+Swift calls the bridge on a serial worker queue. Rust signals that its mailbox is
+ready, as on Android. The serial queue coalesces those signals and drains view
+snapshots and playback-clock updates without performing network or disk work on
+the main actor. Artwork bytes come from the shared caches. Character
 art uses the same half-block and Braille encoders as the terminal presentation.
 Named themes use the shared semantic palette for content and native navigation titles. Enabled text maintains at least 4.5:1 contrast on its reading surfaces; System uses iOS semantic colors, with secondary text opacity adjusted when necessary for legibility. Artist Biography offers browser search; Search settings choose Google or DuckDuckGo. Browser search opens the system browser.
 SwiftUI observes the properties each view reads, so playback-clock updates do not
 invalidate library navigation, Settings or toolbar menus.
 
-In wide iPad windows, Library opens in the leading sidebar and Play Queue on the right. The sidebar button hides or shows Library while preserving the current columns.
+In wide iPad windows, the left Library sidebar collapses to a strip of destination icons. The queue starts collapsed. Adding music opens Next. Tap Next or History on the right strip to open that pane, or tap the selected pane to collapse it. The right strip also carries search, settings, the command palette, library switching, the radio shortcut, and queue tools. Both strips remain available in Now Playing. When a dock changes the number of albums per row, visible albums move to their new slots while the grid preserves its scroll position.
 The lists and details between them form a horizontally scrollable column chain.
-Library has Switch Library and Settings controls at the top right. Selecting a row reveals the next column. An artist’s album list opens with their portrait and biography excerpt. Tap …more for the full biography. Similar Artists appears below the albums. Album pages scroll from the cover, artist, genre, year and playback controls through the tracks to the Similar Albums cover grid and Similar Artists portraits. Play Album sits beneath the artwork. The person icon on the left opens Artist Biography. The record icon on the right opens Album Info in a resizable sheet. Play Album Next, Add Album to Queue and Download sit alongside Back in compact navigation and in each column header in a wide iPad workspace. When space is tight, additional actions are in the toolbar’s More menu. Tap a list title to filter, use its
+On iPhone and in narrow iPad windows, Switch Library and Settings appear in the Library header. Selecting a row reveals the next column. An artist’s album list opens with their portrait and biography excerpt. Tap …more for the full biography. Similar Artists appears below the albums. Album pages scroll from the cover, artist, genre, year and playback controls through the tracks to the Similar Albums cover grid and Similar Artists portraits. Hold Play beneath the artwork and choose Play Shuffled for a one-time shuffled album queue. The person icon on the left opens Artist Biography. The record icon on the right opens Album Info in a resizable sheet. Play Album Next, Add Album to Queue, the album favorite heart and Download sit alongside Back in compact navigation and in each column header in a wide iPad workspace. A completed download replaces the download arrow with a circled checkmark. Tap it for Remove Download. When space is tight, additional actions are in the toolbar’s More menu. Tap a list title to filter, use its
 header controls for playback and View Options, or close a column and its
 descendants with the × button. The bottom queue button hides or shows the queue
 beside Library or Now Playing. In the docked queue, choose Queue Tools → Edit Queue
 to reorder or remove tracks. Done exits editing. Now Playing places artwork beside
 the transport and waveform when both fit. Narrow panes and accessibility text
-sizes stack them vertically.
+sizes stack them vertically. The Visualizer button beside Lyrics opens Waveform, Spectrum, Spectrogram, Vectorscope, Landscape and Meters. The plots keep their signal colors across themes. The spectral modes use cached track analysis. The vectorscope and meters use live stereo samples when the output provides them. Closing the sheet or putting the app in the background stops frame updates.
 
 On iPhone and in narrow iPad windows, the Library navigation stack displays one column at a time. Both layouts use the same explicit navigation path. Source changes reset the path, and logical destinations replace the corresponding entries. Swipe back and the
 Back chevron return through its column chain. Touch and hold the chevron for
@@ -40,14 +41,14 @@ navigation history. Root categories use icons and
 disclosure arrows: tapping an arrow expands its children in place, while tapping
 the category name opens those destinations in a column. Groups with 1–512 items, including Playlists, have an arrow to expand or collapse them inline. Tapping a column title
 replaces it with its filter field. Swipe down in a list or form to dismiss the onscreen keyboard. Search queries, filters and unfinished form entries stay in place. Search opens a separate library-wide sheet.
-View Options contains sort, grouping and artwork choices. The command palette
+View Options contains sort, grouping and artwork choices. Artist and album columns support Grid and List. With artwork visible, use Decrease Artwork Size or Increase Artwork Size to resize list thumbnails and grid tiles. Textamp remembers the size for each column type. The command palette
 is directly available in the bottom bar and Settings. Search keeps its own focused toolbar.
 Settings is full screen. Its About section uses the Textamp block-letter logo in the active theme’s accent color.
 Settings uses SwiftUI forms, switches for independent options, navigation-link
 pickers for themes, artwork, web search and streaming quality, and a stepper for
 the Singles track limit. Streaming quality selects an explicit bitrate through
 the shared settings reducer; changing it takes effect on the next track.
-The Play Queue antenna menu lists queue types first, then Repeat and Continue with Related Tracks in its bottom Playback section. The bottom bar provides Play Queue, Search and the command palette. Available commands recently chosen from the palette appear first for ten subsequent openings, including across launches. They also remain in their normal menu groups. Available selection commands appear directly before the menu groups. Music searches also appear under Discover. Compact layouts also include Library to return to the root. Tapping the mini-player opens Now Playing in the wide iPad workspace. In compact windows, tap the transport bar to open Now Playing, or drag it upward. The panel follows the drag and opens fully when you release it after a swipe. Swipe up past the transport to read the playing song’s metadata, lyrics and Similar Tracks. Swipe down through the details to return to the artwork. From the top, a downward swipe minimizes the player. The handle and close button also return it to the bar. A short, slow drag settles back to full height. Lyrics supports both large and medium sheet heights.
+The Play Queue antenna menu lists queue types first, then Repeat and Continue with Related Tracks in its bottom Playback section. In compact windows the bottom bar provides Play Queue, Search and the command palette. Available commands recently chosen from the palette appear first for ten subsequent openings, including across launches. They also remain in their normal menu groups. Available selection commands appear directly before the menu groups. Music searches also appear under Discover. Compact layouts also include Library to return to the root. Tapping the mini-player opens Now Playing in the wide iPad workspace. In compact windows, tap the transport bar to open Now Playing, or drag it upward. The panel follows the drag and opens fully when you release it after a swipe. Open Track Info for metadata or Similar Tracks for recommendations. Tap a linked genre to browse its albums. From the top, a downward swipe minimizes the player. The handle and close button also return it to the bar. A short, slow drag settles back to full height. Lyrics supports both large and medium sheet heights.
 Failed Navidrome library loads retain existing cached data and offer Retry in the status area. The recovery notice stays visible until retried or dismissed. The command palette omits status notices so they cannot obscure commands; closing it restores the notice.
 
 The mini-player keeps artwork, title, artist and transport controls in a separate
@@ -61,7 +62,7 @@ cannot close a different sheet. Desktop-only commands are omitted from the mobil
 palette. Palette music searches use the selected row or focused details, including similar
 tracks, then the surrounding artist or album context, then playback. Search commands are
 disabled without a music subject. Apple Music and YouTube are enabled by default;
-Spotify is optional in Search settings. For a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. An ambiguous or missing match, or an unavailable catalog, falls back to the original search link. Music controls whether it displays search results after launch. Use ⌘⇧A for Search Apple Music. Spotify and YouTube prefer their installed app and use web results if no app accepts the handoff.
+Spotify is optional in Search settings. For a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Textamp cannot resolve an exact match, it sends the original query to the Music app. Use ⌘⇧A for Search Apple Music. Spotify and YouTube prefer their installed app and use web results if no app accepts the handoff.
 Long-press the Home Screen icon and choose Search to open library search. Matching playlists appear before tracks and open in the library.
 Available recent and selection-specific commands precede the shared menu groups. Tapping
 a group opens its commands and submenus; the navigation-bar Back button returns
@@ -70,14 +71,15 @@ can use Up/Down to select, Right/Left to enter or leave groups, and Return to ru
 the selected command.
 
 Catalog columns use a native UITableView with momentum scrolling, interactive
-scroll indicators. Lists longer than 270 items show an alphabet index to the right
+scroll indicators. Title-ordered lists and grids with at least 128 displayed catalog items show an alphabet index to the right
 of the scroll indicator. Each letter jumps to its first occurrence without changing
 the list's sorting. Scrubbing the index displays the selected letter at a larger size.
 Its full row count determines scrolling geometry, while Rust projects at most 300
 rows per column around the viewport. Visible artwork requests are batched, and
 playback-clock updates do not replace row data. Row heights scale with Dynamic
 Type; custom navigation and queue animations honor Reduce Motion. Background
-presentation polling is reduced while the shared playback runtime remains active.
+drains are throttled while playback continues. An idle mailbox schedules no
+repeating native poll.
 Image decoding and character-art preparation use a separate worker pool limited
 to two concurrent operations, leaving command delivery independent of image work.
 The native image cache is limited to 40 MiB of decoded pixels. The Navidrome
@@ -102,11 +104,10 @@ continued progress through a large library does not produce a premature timeout.
 
 Queue rows support long-press dragging, Edit-mode reordering, swipe deletion and
 contextual actions. A separate Queue Tools menu includes Save Queue as Playlist where supported
-by the source. Now Playing exposes artist, album and track navigation, seeking,
-volume and lyrics. Playback actions use icons with accessible labels. Column
+by the source. Now Playing exposes artist, album and track navigation, seeking
+and lyrics. Use the system volume controls on iPhone and iPad. Playback actions use icons with accessible labels. Column
 headers hold compact playback controls when they fit, with a second row at narrow
-widths. Filtering an album list matches album titles and artist names. Visualizers
-are not part of the mobile presentation.
+widths. Filtering an album list matches album titles and artist names.
 
 Long-press menus download playlists, albums and tracks through the shared download
 service. Track and album details also expose Download alongside their playback icons. Journey endpoints
@@ -193,7 +194,7 @@ restored after process termination. Network reachability updates offline state.
 Downloaded metadata and audio remain available; network-only discovery reports
 “Unavailable offline”.
 
-Long browser lists expose a persistent scroll thumb. Tap the scroll track to jump or drag the thumb to scrub. Alphabetically sorted lists also have a letter index. Drag two fingers across library rows to enter selection mode. Tap rows or drag again to change the selection, then tap Done. In an editable playlist the gesture opens playlist edit mode. Category headings use the system large title. Album, artist, playlist, and folder names use the smaller system headline. Column titles stay on one line and scroll after ten seconds when truncated, unless Reduce Motion is enabled.
+Long browser lists expose a persistent scroll thumb. Tap the scroll track to jump or drag the thumb to scrub. Long lists and grids show a letter index in a reserved gutter beside the scroll thumb. Hiding the index returns that width to the content. Drag two fingers across library rows to enter selection mode. Tap rows or drag again to change the selection, then tap Done. In an editable playlist the gesture opens playlist edit mode. Category headings use the system large title. Album, artist, playlist, and folder names use the smaller system headline. Column titles stay on one line and scroll after ten seconds when truncated, unless Reduce Motion is enabled.
 
 Library uses a large leading navigation title. In compact layouts its bottom-bar button returns to the root. Back moves up one hierarchy level; holding Back offers return to the prior explicit library location, when history is available. Library-location history retains six entries. Settings and Now Playing share the main bottom bar. Detail playback controls sit beneath artwork; holding Play offers Play and Play Next. Following-track operations are contextual menu commands. Now Playing uses one position scrubber in its main transport area, with a compact handle over the shared waveform and time labels underneath. Before samples are available, the same control displays a normal progress track; waveform arrival preserves the control, geometry and active drag. Waveform and transport seeking share the playback engine.
 
@@ -208,6 +209,6 @@ and VoiceOver announcements after twelve. Active progress remains visible.
 Play Random Albums starts continuous album playback. Go to Random Album opens an album for browsing without starting playback.
 
 
-Appearance uses a native Theme pop-up menu. Choosing a theme updates the current Settings page without leaving it. iOS icon colors follow the theme's accent. Now Playing keeps its volume row outside the scrolling artwork and transport area. Its Lyrics button opens lyrics for the current track. Follow Playback scrolls to lines as their timestamps pass and highlights words when word timing is available. The switch is disabled when the selected language has plain text lyrics. Switching follow off permits free reading; switching language reuses the loaded response. Track changes replace and cancel the prior request. Empty responses show No lyrics found; network errors offer Reload. An explicit web search is available when lyrics are missing. Requests use the existing Navidrome account and authenticated enhanced getLyricsBySongId form endpoint. The app does not persist lyrics or write music files.
+Appearance uses a native Theme pop-up menu. Choosing a theme updates the current Settings page without leaving it. iOS icon colors follow the theme's accent. Lyrics, Favorite Track, Visualizer, Track Info and Similar Tracks scroll with the transport in a centered row below the playback buttons. The heart reflects the current track’s Navidrome favorite status. The Lyrics button opens lyrics for the current track and dims when the track is marked instrumental. Follow Playback scrolls to lines as their timestamps pass and highlights words when word timing is available. The switch is disabled when the selected language has plain text lyrics. Switching follow off permits free reading; switching language reuses the loaded response. Track changes replace and cancel the prior request. Empty responses show No lyrics found; network errors offer Reload. An explicit web search is available when lyrics are missing. Requests use the existing Navidrome account and authenticated enhanced getLyricsBySongId form endpoint. The app does not persist lyrics or write music files.
 
 The Home Screen quick action Play Random Albums works through the shared radio command. It waits for the selected source to be available and runs once. It never contributes to command-palette recency.

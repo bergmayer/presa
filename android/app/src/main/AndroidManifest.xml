@@ -1,0 +1,111 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <application android:label="Textamp" android:icon="@mipmap/textamp" android:allowBackup="false" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar">
+        <service android:name=".PlaybackService" android:exported="true" android:foregroundServiceType="mediaPlayback">
+            <intent-filter><action android:name="androidx.media3.session.MediaSessionService"/></intent-filter>
+        </service>
+        <activity android:name=".PhoneActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize" android:exported="true">
+        </activity>
+        <activity-alias android:name=".Launcher_system" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="true" android:icon="@mipmap/textamp">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_amber" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_amber">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_black_and_white" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_black_and_white">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_brushed_aluminum" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_brushed_aluminum">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_dark" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_dark">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_dracula" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_dracula">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_hot_dog_stand" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_hot_dog_stand">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_nord" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_nord">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_norton" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_norton">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_phosphor_green" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_phosphor_green">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_platinum" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_platinum">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_solarized_dark" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_solarized_dark">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_solarized_light" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_solarized_light">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".Launcher_white_on_black" android:targetActivity=".PhoneActivity" android:exported="true" android:enabled="false" android:icon="@mipmap/textamp_white_on_black">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>

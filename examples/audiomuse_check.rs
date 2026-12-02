@@ -19,19 +19,8 @@ async fn run() -> Result<()> {
         "Select exactly one Navidrome account for this bounded check"
     );
     let source = config.navidrome_sources[0].clone();
-    let folder = source.canonical_folder(
-        config
-            .default_navidrome
-            .as_ref()
-            .filter(|s| s.source_id == source.id)
-            .and_then(|s| s.folder.clone()),
-    );
     let session = textamp::app::sources::navidrome::Session {
-        client: textamp::navidrome::Client::new(
-            &source,
-            "unused-for-cache-identity".into(),
-            folder,
-        )?,
+        client: textamp::navidrome::Client::new(&source, "unused-for-cache-identity".into(), None)?,
         source,
         extensions: Default::default(),
     };

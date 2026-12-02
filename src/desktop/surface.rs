@@ -11,10 +11,11 @@ pub enum Operation {
     Actions(Vec<Action>),
     Row(usize),
     ViewOption(SortPopupOption),
+    GridArtworkSize(u8),
     RadioSelect { column: usize, key: String },
     Tab(usize),
     Palette(PaletteCommandKind),
-    Confirm(bool),
+    Confirm { instance: u64, accept: bool },
     AdventureStep(AdventureStep),
     AdventureReverse,
     AdventureGenerate,
@@ -77,6 +78,7 @@ pub struct Surface {
     pub title: String,
     pub layout: WindowLayout,
     pub fixed_size: bool,
+    pub grid_artwork_size: Option<u8>,
     pub library_inspector: bool,
     pub player_reader: bool,
     pub playlist_file: Option<PlaylistFile>,
@@ -376,8 +378,8 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                             ),
                             ("# / %", "Go to numbers or symbols."),
                             (
-                                "Fast scrolling",
-                                "Show alphabet shortcuts; the neighboring scrollbar scrolls the main list.",
+                                "Alphabet strip",
+                                "Jump to a letter in the current alphabetical list.",
                             ),
                             ("⌘-click", "Toggle an item in a multiple selection."),
                             ("⇧-click", "Select a range of tracks."),
@@ -431,19 +433,12 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                         rows: &[
                             ("⌘1 / ⌘L", "Show the library."),
                             (
-                                "Window menu",
-                                "Use a single window or open a separate Now Playing window.",
-                            ),
-                            (
                                 "⌘3 / ⌘N",
                                 "Show Now Playing; resize smaller for the mini-player.",
                             ),
-                            ("⌘,", "Open Settings in its own window."),
+                            ("⌘,", "Open Settings."),
                             (": / ⇧⌘P", "Open the command palette from any window."),
-                            (
-                                "Escape",
-                                "Dismiss the command palette or a workflow window.",
-                            ),
+                            ("Escape", "Dismiss the command palette or active dialog."),
                             ("F1", "Open Textamp Help."),
                             ("F5", "Refresh the library."),
                             ("⌘W", "Close the current window."),
@@ -452,7 +447,7 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                             ("⌘Q", "Quit Textamp."),
                             (
                                 "Reset View",
-                                "Use View → Reset View to restore default pane proportions.",
+                                "Restore default pane sizes and library view options.",
                             ),
                             (
                                 "Sidebar sections",
@@ -576,10 +571,23 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
             m
         }
         Modal::Confirmation { dialog, .. } => {
-            let mut m = Surface::new(&format!("confirm:{}", dialog.title), state, &dialog.title);
+            let instance = state.popups.confirmation_instance()?;
+            let mut m = Surface::new(&format!("confirm:{instance}"), state, &dialog.title);
             m.text = dialog.message.clone();
-            m.button("Cancel", Operation::Confirm(false));
-            m.primary_button("Confirm", Operation::Confirm(true));
+            m.button(
+                "Cancel",
+                Operation::Confirm {
+                    instance,
+                    accept: false,
+                },
+            );
+            m.primary_button(
+                "Confirm",
+                Operation::Confirm {
+                    instance,
+                    accept: true,
+                },
+            );
             m
         }
         Modal::Sort(popup) => {
@@ -599,6 +607,9 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
             // View options are local controls, independent of library loading.
             m.loading = false;
             m.fixed_size = true;
+            m.grid_artwork_size =
+                crate::app::view_options::artwork_size_available(state, popup.column_idx)
+                    .then(|| crate::app::view_options::artwork_size(state, popup.column_idx));
             for choice in crate::app::view_options::choices(state, popup) {
                 m.toggles.push(Toggle {
                     disabled: false,
@@ -621,19 +632,7 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
             {
                 m.row(
                     choice.artwork_key().unwrap_or_else(|| choice.label()),
-                    match choice {
-                        crate::app::sources::LibraryChoice::Navidrome {
-                            source,
-                            folder: None,
-                            ..
-                        } => format!("{} — All Folders", source.name),
-                        crate::app::sources::LibraryChoice::Navidrome {
-                            source,
-                            folder: Some(_),
-                            name,
-                        } => format!("{} — Folder: {name}", source.name),
-                        _ => choice.label(),
-                    },
+                    choice.label(),
                     index == state.popups.library_picker_index,
                     index,
                 );
@@ -936,61 +935,21 @@ fn library(state: &AppState, dialog: &LibraryDialog) -> Surface {
             m.title = options.choice.label();
             let key = options.choice.artwork_key();
             if options.page == crate::app::sources::options::OptionsPage::Cache {
-                let metadata = state
-                    .settings_state
-                    .cache_entries
-                    .iter()
-                    .find(|(choice, _)| choice.artwork_key() == key)
-                    .map(|(_, value)| match value {
-                        Ok(bytes) => crate::util::format_bytes(*bytes),
-                        Err(error) => error.clone(),
-                    })
-                    .unwrap_or_else(|| "Measuring…".into());
-                let artwork = key
-                    .as_ref()
-                    .and_then(|key| state.settings_state.artwork_cache_entries.get(key))
-                    .map(|(count, bytes)| {
-                        format!("{count} images · {}", crate::util::format_bytes(*bytes))
-                    })
-                    .unwrap_or_else(|| "Measuring…".into());
+                use crate::app::sources::cache;
+                let cache = cache::summary(state, options.choice.clone());
                 let mut details = vec![
-                    format!("Metadata and analysis   {metadata}"),
-                    format!("Downloaded artwork   {artwork}"),
+                    format!("Metadata and analysis   {}", cache.metadata),
+                    format!("Downloaded artwork   {}", cache.artwork),
                 ];
                 if matches!(
                     options.choice,
                     crate::app::sources::LibraryChoice::Navidrome { .. }
                 ) {
-                    let timestamp = key
-                        .as_ref()
-                        .and_then(|k| state.settings_state.catalog_sync_times.get(k))
-                        .and_then(|t| {
-                            time::OffsetDateTime::from_unix_timestamp((*t).try_into().ok()?).ok()
-                        });
-                    let date = timestamp
-                        .map(|utc| {
-                            let local = utc.to_offset(
-                                time::UtcOffset::local_offset_at(utc)
-                                    .unwrap_or(time::UtcOffset::UTC),
-                            );
-                            format!(
-                                "{} at {:02}:{:02}",
-                                local.date(),
-                                local.hour(),
-                                local.minute()
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            if state.settings_state.cache_task.is_some() {
-                                "Checking…".into()
-                            } else {
-                                "No full sync recorded".into()
-                            }
-                        });
+                    let date = cache::last_full_sync(state, key.as_deref().unwrap_or_default());
                     details.insert(0, format!("Last full Navidrome sync   {date}"));
                 }
-                if crate::app::sources::cache::running(&options.choice, state) {
-                    details.push(crate::app::sources::cache::status(&options.choice, state));
+                if cache.running {
+                    details.push(cache.status);
                 }
                 m.text = details.join("\n");
             }
@@ -1259,7 +1218,7 @@ pub fn navigate(
         }
         state.palette.close();
         state.previous_view = None;
-        // Connection forms belong to the independent Settings window.
+        // Connection forms belong to the Settings dialog.
         let independent_form = state.popups.library_dialog().is_some();
         let mut actions = if !independent_form && project(state).is_some() {
             cancel(state, config)
@@ -1310,15 +1269,9 @@ pub fn apply(
             state.palette.close();
             navigate(command, state, config)
         }
-        Operation::Confirm(yes) => key(
-            if yes {
-                KeyCode::Char('y')
-            } else {
-                KeyCode::Esc
-            },
-            state,
-            config,
-        ),
+        Operation::Confirm { instance, accept } => {
+            crate::app::dialogs::answer(state, instance, accept)
+        }
         Operation::Key(code) => {
             if super::radio::visible(state) && project(state).is_none() {
                 if code == KeyCode::Esc {
@@ -1363,6 +1316,14 @@ pub fn apply(
             }
             vec![]
         }
+        Operation::GridArtworkSize(size) => state
+            .popups
+            .sort()
+            .and_then(|popup| {
+                crate::app::view_options::artwork_size_action(state, popup.column_idx, size)
+            })
+            .into_iter()
+            .collect(),
         Operation::ViewOption(option) => {
             if let Some(popup) = state.popups.sort_mut()
                 && let Some(index) = popup
@@ -1458,6 +1419,28 @@ fn key(code: KeyCode, state: &mut AppState, config: &crate::config::Config) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_picker_offers_a_single_navidrome_account_row_for_multiple_server_folders() {
+        let mut state = AppState::new();
+        state.sources.navidrome.push(crate::navidrome::Source {
+            id: "account".into(),
+            name: "My music".into(),
+            url: "https://example.test".into(),
+            username: "listener".into(),
+            libraries: ["first", "second"]
+                .into_iter()
+                .map(|id| crate::navidrome::MusicFolder {
+                    id: id.into(),
+                    name: id.into(),
+                })
+                .collect(),
+        });
+        state.popups.set_library_picker_active(true);
+        let picker = project(&state).unwrap();
+        assert_eq!(picker.rows.len(), 1);
+        assert_eq!(picker.rows[0].label, "My music");
+        assert_eq!(picker.rows[0].key, "navidrome:account:all");
+    }
     #[test]
     fn create_new_playlist_desktop_form_accepts_a_name() {
         use crate::app::sources::navidrome::playlist_edit::Addition;
@@ -1561,12 +1544,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adventure_opens_with_unavailable_analysis_in_both_window_modes() {
-        for multi in [false, true] {
+    async fn adventure_opens_with_unavailable_analysis() {
+        {
             let mut state = AppState::new();
             state.desktop_frontend = true;
             let mut config = crate::config::Config::default();
-            config.ui.desktop_separate_player = multi;
             let mut audio = crate::audio::AudioPlayer::new_without_audio();
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
             crate::app::dispatch::dispatch_action(
@@ -1780,10 +1762,9 @@ mod tests {
             BrowseColumn::new_with_tracks("Fixture", BrowseItem::from_tracks(&tracks), tracks),
         ];
         state.playlist_nav.focused_column = 1;
-        state.playlist_nav.columns[1].lazy = Some(LazyPlaylist {
-            key: "playlist".into(),
-            total: Some(2),
-            loading: false,
+        state.playlist_nav.columns[1].play_all_row = Some(PlayAllRow::Playlist {
+            rating_key: "playlist".into(),
+            title: "Fixture".into(),
         });
         let mut config = crate::config::Config::default();
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
@@ -1848,7 +1829,7 @@ mod tests {
                 expected
             );
             assert_ne!(before.revision, after.revision);
-            if state.playlist_nav.columns[1].grouped_by_album {
+            if state.playlist_nav.columns[1].grouped_by_album() {
                 assert!(
                     state.playlist_nav.columns[1]
                         .items
@@ -2107,7 +2088,7 @@ mod tests {
             model
                 .toggles
                 .iter()
-                .any(|t| t.label == "Show artwork" && matches!(t.control, ChoiceControl::Checkbox))
+                .any(|t| t.label == "Grid" && matches!(t.control, ChoiceControl::Radio))
         );
     }
     #[test]
@@ -2183,14 +2164,7 @@ pub(super) fn sidebar_group(state: &AppState, title: &str, selected: usize) -> O
     let mut model = Surface::new(&format!("sidebar-group:{title}"), state, title);
     model.layout = WindowLayout::Browser;
     model.loading = false;
-    let query = if title == "Playlists" {
-        let value = state.playlist_group_filter.as_deref().unwrap_or_default();
-        model.field("Filter Playlists", value, false);
-        value
-    } else {
-        ""
-    };
-    for (ordinal, (index, row)) in crate::app::sidebar::filtered_group_rows(state, title, query)
+    for (ordinal, (index, row)) in crate::app::sidebar::filtered_group_rows(state, title, "")
         .into_iter()
         .enumerate()
     {

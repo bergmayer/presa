@@ -139,14 +139,28 @@ pub(super) fn themed_artwork(id: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-pub fn content(cx: &App) -> AnyElement {
-    let artwork = div()
+pub fn content(
+    cx: &App,
+    activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    use gpui_kit::component::button::ButtonVariants;
+    let artwork = Button::new("about-activity")
+        .ghost()
+        .accessibility_label("Open activity log")
+        .on_click(activate)
         .w_full()
         .max_w(px(480.))
-        .h(px(140.))
+        .h_auto()
+        .p_0()
+        .aspect_ratio(480. / 140.)
         .flex()
         .flex_none()
-        .child(themed_artwork("about-ansi-logo", cx));
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .child(themed_artwork("about-ansi-logo", cx)),
+        );
     div()
         .flex()
         .flex_col()

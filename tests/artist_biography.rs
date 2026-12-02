@@ -107,7 +107,7 @@ fn biography_renders_readable_text_photos_and_shortcuts_at_small_sizes() {
         if width == 120 {
             assert!(text.contains("Band photo"));
             assert!(text.contains("Current bio"));
-            assert!(text.contains("B source"));
+            assert!(text.contains("Enter source"));
         }
     }
 }
@@ -389,42 +389,20 @@ async fn closed_biography_cannot_launch_a_browser() {
 }
 
 #[test]
-fn artist_info_radio_button_and_key_target_the_biography_artist() {
-    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::handlers::mouse_input;
+fn enter_opens_the_displayed_biography_source() {
     let mut state = common::navidrome_state();
-    state.popups.set_artist_bio(Some(popup()));
-    state.terminal_width = 120;
-    state.terminal_height = 40;
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
-        .unwrap();
-    let region = state.hit_regions.biography_radio.unwrap();
-    let actions = mouse_input::handle_mouse(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: region.x,
-            row: region.y,
-            modifiers: KeyModifiers::NONE,
-        },
-        &mut state,
-    );
-    assert!(
-        matches!(actions.as_slice(),[Action::Radio(textamp::app::action::RadioAction::StartArtistRadio{key,title})] if key=="fixture-artist" && title=="Tool")
-    );
-    state.popups.set_artist_bio(Some(popup()));
+    let mut bio = popup();
+    bio.document.source_url = Some("https://example.org/artist".into());
+    state.popups.set_artist_bio(Some(bio));
     let actions = key_input::handle_key(
-        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut state,
         &Config::default(),
     );
-    assert!(
-        matches!(actions.as_slice(),[Action::Radio(textamp::app::action::RadioAction::StartArtistRadio{key,..})] if key=="fixture-artist")
-    );
-    assert!(state.popups.artist_bio().is_none());
-    assert!(state.queue.tracks.is_empty());
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Search(SearchAction::OpenBiographySource)]
+    ));
 }
 
 #[tokio::test]

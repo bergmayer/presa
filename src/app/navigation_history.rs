@@ -211,6 +211,7 @@ fn restore(state: &mut AppState, allow_queue_undo: bool) -> Vec<Action> {
     ] {
         state.sources.nav_tasks.remove(slot);
     }
+    super::browse_drill::cancel_folder_listing_from(state, 0);
     state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
     state.tag_nav_request_id = state.tag_nav_request_id.wrapping_add(1);
     state.playlist_nav_request_id = state.playlist_nav_request_id.wrapping_add(1);
@@ -269,7 +270,10 @@ fn restore(state: &mut AppState, allow_queue_undo: bool) -> Vec<Action> {
     state.miller_scroll_col = entry.miller_col;
     state.miller_scroll_manual = entry.miller_manual;
     state.miller_reveal_right = false;
-    state.hit_regions.miller_viewport = None;
+    #[cfg(feature = "terminal-ui")]
+    {
+        state.hit_regions.miller_viewport = None;
+    }
     state.tui_sidebar_group = entry.sidebar_group;
     state.jump_history.restored = Some(entry.id);
     state.set_status("Returned to previous library location".into());

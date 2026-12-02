@@ -111,13 +111,15 @@ with tempfile.TemporaryDirectory(prefix="textamp-folder-tui-") as temporary:
         if browse_only:
             output.clear()
             os.write(master, b"\x06Silence")  # Ctrl+F: local search, without playback
-            wait_for(b"02 Silence")
-            os.write(master, b"\r\r")  # results -> details, not playback
-            redraw()
-            wait_for(b"Play Track++")
-            os.write(master, b"\x1b")  # details -> results
+            wait_for("Track · 02 Silence.wav".encode())
+            os.write(master, b"\x1b[B")  # focus first search result
             time.sleep(0.2)
-            os.write(master, b"\x1b")  # close search
+            os.write(master, b"\r")  # open the track details
+            redraw()
+            wait_for("▶ Play".encode())
+            wait_for("▹ Next".encode())
+            wait_for(b"+ Queue")
+            os.write(master, b"\x1b")  # close track details
             time.sleep(0.2)
             output.clear()
             os.write(master, b"\x1bOQ")  # F2: unified Libraries
@@ -134,11 +136,12 @@ with tempfile.TemporaryDirectory(prefix="textamp-folder-tui-") as temporary:
             # F10 focuses the flat category list; numbers jump to categories.
             os.write(master, b"\x1b[21~2\r")  # Appearance controls
             redraw()
-            wait_for(b"Highlight to preview")
+            wait_for(b"brushed aluminum")
             output.clear()
-            os.write(master, b"\x1b[21~5\r")  # Sidebar controls
+            os.write(master, b"\x1b[21~4\r")  # Sidebar controls
             redraw()
-            wait_for(b"show or hide this sidebar entry")
+            wait_for(b"Visible in your library sidebar")
+            wait_for(b"Show / Hide")
             output.clear()
             os.write(master, b"\x1b[21~1\r\x1b[H\r")  # Libraries -> first library options
             redraw()
@@ -150,7 +153,8 @@ with tempfile.TemporaryDirectory(prefix="textamp-folder-tui-") as temporary:
             redraw()
             wait_for(b"Fixture Library")
             wait_for(b"Metadata:")
-            wait_for(b"Clear library cache")
+            wait_for(b"Clear metadata cache")
+            wait_for(b"Clear downloaded artwork")
             os.write(master, b"\x1b")
             time.sleep(0.2)
         os.write(master, b"\x1bOR")  # F3 library switcher

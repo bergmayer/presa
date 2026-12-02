@@ -1,0 +1,4 @@
+<resources>
+    <string name="search_shortcut">Search</string>
+    <string name="radio_shortcut">Play Random Albums</string>
+</resources>

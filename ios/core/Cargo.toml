@@ -8,5 +8,5 @@ license = "Unlicense"
 crate-type = ["staticlib"]
 
 [dependencies]
-textamp = { path = "../..", features = ["mobile"] }
+textamp = { path = "../..", default-features = false, features = ["mobile"] }
 serde_json = "1"

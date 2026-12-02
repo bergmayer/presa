@@ -77,6 +77,11 @@ pub(super) struct Presentation {
     pub artwork: Option<std::sync::Arc<Vec<u8>>>,
 }
 
+pub(super) enum PendingInspection {
+    Actions(Vec<Action>),
+    AlbumGrid,
+}
+
 #[derive(Default)]
 pub(super) enum Inspection {
     #[default]
@@ -84,7 +89,7 @@ pub(super) enum Inspection {
     Waiting {
         selection: Selection,
         until: Instant,
-        actions: Vec<Action>,
+        pending: PendingInspection,
         retained: Presentation,
     },
     Resolving {
@@ -108,6 +113,25 @@ impl Inspection {
         now: Instant,
         retained: Presentation,
     ) {
+        self.wait(state, PendingInspection::Actions(actions), now, retained);
+    }
+
+    pub fn schedule_album_grid(
+        &mut self,
+        state: &mut AppState,
+        now: Instant,
+        retained: Presentation,
+    ) {
+        self.wait(state, PendingInspection::AlbumGrid, now, retained);
+    }
+
+    fn wait(
+        &mut self,
+        state: &mut AppState,
+        pending: PendingInspection,
+        now: Instant,
+        retained: Presentation,
+    ) {
         let Some(selection) = Selection::current(state) else {
             *self = Self::Idle;
             return;
@@ -116,7 +140,7 @@ impl Inspection {
         *self = Self::Waiting {
             selection,
             until: now + PAUSE,
-            actions,
+            pending,
             retained,
         };
     }
@@ -195,7 +219,7 @@ impl Inspection {
         }
         let Self::Waiting {
             selection,
-            actions,
+            pending,
             retained,
             ..
         } = std::mem::take(self)
@@ -207,7 +231,25 @@ impl Inspection {
             selection,
             retained,
         };
-        Some(actions)
+        Some(match pending {
+            PendingInspection::Actions(actions) => actions,
+            PendingInspection::AlbumGrid => {
+                let column_index = state.browse_nav()?.focused_column;
+                let item_index = state.browse_nav()?.focused()?.selected_index;
+                let actions = crate::app::browse_drill::plan_drill(
+                    state,
+                    crate::app::browse_drill::ClickContext {
+                        column_index,
+                        item_index,
+                        activate: true,
+                    },
+                );
+                if let Some(nav) = state.browse_nav_mut() {
+                    nav.focused_column = column_index;
+                }
+                actions
+            }
+        })
     }
 }
 
@@ -319,6 +361,51 @@ mod tests {
         assert_eq!(ready.preview.unwrap().title, "New album");
         assert!(inspection.pending_column().is_none());
     }
+    #[test]
+    fn album_grid_inspection_waits_for_the_last_highlighted_album() {
+        use crate::app::state::BrowseItem;
+        let mut state = browser();
+        state.artist_nav.columns[0] = BrowseColumn::new(
+            "Albums",
+            (0..3)
+                .map(|i| BrowseItem::Album {
+                    key: i.to_string(),
+                    title: format!("Album {i}"),
+                    artist: String::new(),
+                    year: None,
+                    thumb: None,
+                    is_placeholder: false,
+                })
+                .collect(),
+        );
+        let now = Instant::now();
+        let retained = presentation(&state, "Album 0");
+        let mut inspection = Inspection::default();
+        state.artist_nav.columns.truncate(1);
+        state.artist_nav.columns[0].selected_index = 1;
+        inspection.schedule_album_grid(&mut state, now, retained.clone());
+        state.artist_nav.columns[0].selected_index = 2;
+        inspection.schedule_album_grid(&mut state, now + PAUSE / 2, retained);
+        assert!(inspection.take(&mut state, now + PAUSE, false).is_none());
+        assert_eq!(
+            inspection
+                .project(presentation(&state, "Album 2"))
+                .preview
+                .unwrap()
+                .title,
+            "Album 0"
+        );
+        let actions = inspection
+            .take(&mut state, now + PAUSE + PAUSE / 2, false)
+            .unwrap();
+        assert!(
+            matches!(actions.as_slice(), [Action::Miller(crate::app::action::MillerAction::LoadAlbumTracksForMiller {
+            album_key, replace_child: true,
+        })] if album_key == "2")
+        );
+        assert_eq!(state.artist_nav.focused_column, 0);
+    }
+
     #[test]
     fn another_key_during_loading_keeps_panels_and_supersedes_the_request() {
         let mut state = browser();

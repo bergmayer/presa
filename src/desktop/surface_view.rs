@@ -1,4 +1,4 @@
-//! Kit workflow content hosted in temporary dialogs or persistent native windows.
+//! Kit workflow content for dialogs and embedded panels.
 use super::{
     engine::{Command, Snapshot},
     surface::{Operation, Surface, WindowLayout},
@@ -38,6 +38,7 @@ pub struct SurfaceView {
     artwork_mode: crate::app::state::ArtworkMode,
     inline_detail: Option<Entity<SurfaceView>>,
     fields: Vec<Entity<InputState>>,
+    grid_artwork_slider: Entity<SliderState>,
     commands: super::engine::CommandPort,
     updates: watch::Receiver<Snapshot>,
     palette: Entity<CommandState>,
@@ -51,7 +52,6 @@ pub struct SurfaceView {
     lyrics_scroll: ScrollHandle,
     radio_scroll: std::collections::HashMap<String, UniformListScrollHandle>,
     reveal_selection: bool,
-    auto_fit: Option<Size<Pixels>>,
     _subscriptions: Vec<Subscription>,
     _refresh: Task<()>,
 }
@@ -127,6 +127,22 @@ impl SurfaceView {
                 input
             })
             .collect::<Vec<_>>();
+        let grid_artwork_slider = cx.new(|cx| {
+            let mut slider = SliderState::new()
+                .min(0.)
+                .max(f32::from(crate::app::view_options::MAX_GRID_ARTWORK_SIZE))
+                .step(1.);
+            slider.set_value(f32::from(model.grid_artwork_size.unwrap_or(0)), window, cx);
+            slider
+        });
+        let mut previous = model.grid_artwork_size.unwrap_or(0);
+        subscriptions.push(cx.observe(&grid_artwork_slider, move |this, slider, cx| {
+            let value = slider.read(cx).value().end().round() as u8;
+            if value != previous {
+                previous = value;
+                this.send(Operation::GridArtworkSize(value));
+            }
+        }));
         let palette = cx.new(|cx| {
             let mut state = CommandState::new(window, cx);
             state.set_query(model.query.clone(), window, cx);
@@ -163,12 +179,6 @@ impl SurfaceView {
                                 .is_some_and(|model| model.id == this.model.id)
                             {
                                 snapshot.radio_browser
-                            } else if snapshot.separate_player {
-                                snapshot
-                                    .surfaces
-                                    .iter()
-                                    .find(|model| model.id == this.model.id)
-                                    .cloned()
                             } else {
                                 snapshot.surface
                             };
@@ -215,30 +225,7 @@ impl SurfaceView {
                                     {
                                         field.read(cx).focus_handle(cx).focus(window, cx);
                                     }
-                                    if let Some(previous) = this.auto_fit {
-                                        let actual = window.viewport_size();
-                                        if (actual.width - previous.width).abs() < px(2.)
-                                            && (actual.height - previous.height).abs() < px(2.)
-                                        {
-                                            let preferred =
-                                                fit_window_size(preferred_size(&model), cx);
-                                            let grown = if model.title == "Journey" {
-                                                preferred
-                                            } else {
-                                                size(
-                                                    actual.width.max(preferred.width),
-                                                    actual.height.max(preferred.height),
-                                                )
-                                            };
-                                            if grown != actual {
-                                                window.resize(grown);
-                                            }
-                                            this.auto_fit = Some(grown);
-                                        } else {
-                                            // Respect a user resize instead of fighting it on every refresh.
-                                            this.auto_fit = None;
-                                        }
-                                    }
+
                                     for (index, field) in model.fields.iter().enumerate() {
                                         if field.label != this.model.fields[index].label {
                                             this.fields[index].update(cx, |input, cx| {
@@ -351,6 +338,7 @@ impl SurfaceView {
             artwork_mode,
             inline_detail: None,
             fields,
+            grid_artwork_slider,
             commands,
             updates,
             palette,
@@ -364,7 +352,6 @@ impl SurfaceView {
             lyrics_scroll: ScrollHandle::new(),
             radio_scroll: Default::default(),
             reveal_selection: false,
-            auto_fit: None,
             _subscriptions: subscriptions,
             _refresh: refresh,
         }
@@ -397,33 +384,28 @@ impl SurfaceView {
         }
     }
     fn dismiss(&self, window: &mut Window, cx: &mut App) {
-        if self
-            .updates
-            .borrow()
+        let updates = self.updates.borrow();
+        let in_browser = updates
             .workspace
             .as_ref()
             .is_some_and(|model| model.id == self.model.id)
             || (self.model.radio.is_some()
-                && self
-                    .updates
-                    .borrow()
+                && updates
                     .radio_browser
                     .as_ref()
-                    .is_some_and(|model| model.id == self.model.id))
+                    .is_some_and(|model| model.id == self.model.id));
+        drop(updates);
+
+        if self.embedded
+            && !(in_browser || self.model.player_reader && !window.has_active_dialog(cx))
         {
-            let _ = self
-                .commands
-                .try_send(Command::CloseSurface(self.model.id.clone()));
-        } else if self.embedded && self.model.player_reader && !window.has_active_dialog(cx) {
-            let _ = self
-                .commands
-                .try_send(Command::CloseSurface(self.model.id.clone()));
-        } else if self.embedded {
             window.close_dialog(cx);
-        } else {
-            let _ = self
-                .commands
-                .try_send(Command::CloseSurface(self.model.id.clone()));
+            return;
+        }
+        let _ = self
+            .commands
+            .try_send(Command::CloseSurface(self.model.id.clone()));
+        if !self.embedded && !in_browser {
             window.remove_window();
         }
     }
@@ -845,6 +827,12 @@ impl Render for SurfaceView {
                                 if this.model.multiple_choice {
                                     return Some(
                                         div()
+                                            .bg(super::theme::library_row_background(
+                                                this.updates.borrow().theme,
+                                                index,
+                                                cx.theme().background,
+                                                cx.theme().foreground,
+                                            ))
                                             .h(row_height(&this.model))
                                             .px_2()
                                             .flex()
@@ -862,11 +850,21 @@ impl Render for SurfaceView {
                                 }
                                 Some(
                                     ListItem::new(index)
-                                        .bg(super::theme::aluminum_list_stripe(
-                                            this.updates.borrow().theme,
-                                            index,
+                                        .bg(cx.theme().background)
+                                        .when(
+                                            this.model.layout
+                                                == super::surface::WindowLayout::Browser
+                                                && (!this.model.id.contains(":sidebar-group:")
+                                                    || this.model.title == crate::app::sidebar::SidebarGroup::Playlists.label()),
+                                            |row| {
+                                                row.bg(super::theme::library_row_background(
+                                                    this.updates.borrow().theme,
+                                                    index,
+                                                    cx.theme().background,
+                                                    cx.theme().foreground,
+                                                ))
+                                            },
                                         )
-                                        .unwrap_or(cx.theme().background))
                                         .role(Role::ListItem)
                                         .accessibility_label(row.label.clone())
                                         .aria_selected(row.selected)
@@ -1327,49 +1325,81 @@ impl Render for SurfaceView {
             .when(!endpoint_form && !self.model.rows.is_empty(), |d| {
                 d.child(div().flex_1().min_h(px(120.)).children(result_area.take()))
             })
-            .child(
-                div()
-                    .when(self.model.fixed_size, |grid| {
-                        grid.grid().grid_cols(2).gap_x_6().gap_y_3()
-                    })
-                    .when(!self.model.fixed_size, |column| {
-                        column.flex().flex_col().gap_3()
-                    })
-                    .children(
-                        self.model
-                            .toggles
-                            .iter()
-                            .enumerate()
-                            .map(|(index, toggle)| {
-                                let operation = toggle.operation.clone();
-                                match toggle.control {
-                                    super::surface::ChoiceControl::Checkbox => {
-                                        Checkbox::new(("view-option-toggle", index))
-                                            .label(toggle.label.clone())
-                                            .checked(toggle.checked)
-                                            .disabled(toggle.disabled)
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                this.send(operation.clone())
-                                            }))
-                                            .into_any_element()
-                                    }
-                                    super::surface::ChoiceControl::Radio => {
-                                        gpui_kit::component::radio::Radio::new((
-                                            "view-option-radio",
-                                            index,
-                                        ))
-                                        .label(toggle.label.clone())
-                                        .checked(toggle.checked)
-                                        .disabled(toggle.disabled)
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.send(operation.clone())
-                                        }))
-                                        .into_any_element()
-                                    }
-                                }
-                            }),
-                    ),
-            )
+            .child({
+                let mut index = 0_usize;
+                let mut render_toggle = |toggle: &super::surface::Toggle| {
+                    let id = index;
+                    index += 1;
+                    let operation = toggle.operation.clone();
+                    match toggle.control {
+                        super::surface::ChoiceControl::Checkbox => {
+                            Checkbox::new(("view-option-toggle", id))
+                                .label(toggle.label.clone())
+                                .checked(toggle.checked)
+                                .disabled(toggle.disabled)
+                                .on_click(
+                                    cx.listener(move |this, _, _, _| this.send(operation.clone())),
+                                )
+                                .into_any_element()
+                        }
+                        super::surface::ChoiceControl::Radio => {
+                            gpui_kit::component::radio::Radio::new(("view-option-radio", id))
+                                .label(toggle.label.clone())
+                                .checked(toggle.checked)
+                                .disabled(toggle.disabled)
+                                .on_click(
+                                    cx.listener(move |this, _, _, _| this.send(operation.clone())),
+                                )
+                                .into_any_element()
+                        }
+                    }
+                };
+                let mut groups = div().flex().flex_col().gap_3();
+                if self.model.fixed_size {
+                    let group = |toggle: &super::surface::Toggle| match toggle.operation {
+                        Operation::ViewOption(option) => {
+                            Some(crate::app::view_options::group(option))
+                        }
+                        _ => None,
+                    };
+                    for toggles in self.model.toggles.chunk_by(|a, b| group(a) == group(b)) {
+                        if let Some(group) = group(&toggles[0]) {
+                            groups = groups.child(
+                                gpui_kit::component::separator::Separator::horizontal()
+                                    .label(group.label()),
+                            );
+                        }
+                        groups = groups.child(
+                            div()
+                                .grid()
+                                .grid_cols(2)
+                                .gap_x_6()
+                                .gap_y_3()
+                                .children(toggles.iter().map(&mut render_toggle)),
+                        );
+                    }
+                } else {
+                    groups = groups.children(self.model.toggles.iter().map(render_toggle));
+                }
+                groups.when(self.model.grid_artwork_size.is_some(), |groups| {
+                    groups.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .child("Artwork Size")
+                            .child(
+                                div().flex_1().min_w_0().px_2().child(
+                                    gpui_kit::component::slider::Slider::new(
+                                        &self.grid_artwork_slider,
+                                    )
+                                    .accessibility_label("Artwork Size"),
+                                ),
+                            ),
+                    )
+                })
+            })
             .when_some(photo, |d, image| {
                 d.child(
                     img(image)
@@ -1500,9 +1530,7 @@ impl Render for SurfaceView {
                     view.child(
                         div()
                             .flex_none()
-                            .h(super::theme::column_header_height(
-                                self.updates.borrow().theme,
-                            ))
+                            .h(super::theme::COLUMN_HEADER_HEIGHT)
                             .px_3()
                             .flex()
                             .items_center()
@@ -1753,23 +1781,6 @@ pub fn open_overlay(
     window.on_next_frame(|window, _| window.refresh());
 }
 
-/// Clamp initial content to the usable screen instead of opening under the Dock.
-pub(super) fn fit_window_size(preferred: Size<Pixels>, cx: &App) -> Size<Pixels> {
-    if let Some(display) = cx.primary_display() {
-        let available = display.visible_bounds().size;
-        size(
-            preferred
-                .width
-                .min((available.width - px(48.)).max(px(320.))),
-            preferred
-                .height
-                .min((available.height - px(48.)).max(px(180.))),
-        )
-    } else {
-        preferred
-    }
-}
-
 fn row_height(model: &Surface) -> Pixels {
     px(if model.rows.iter().any(|row| row.label.contains('\n')) {
         48.
@@ -1820,7 +1831,7 @@ fn preferred_size(model: &Surface) -> Size<Pixels> {
         return size(px(608.), px(460.));
     }
     if model.fixed_size {
-        return size(px(540.), px(300.));
+        return size(px(540.), px(420.));
     }
     if !model.help.is_empty() {
         return size(px(680.), px(612.));
@@ -1867,74 +1878,6 @@ fn preferred_size(model: &Surface) -> Size<Pixels> {
             720.,
         )),
     )
-}
-
-/// Native title bar and traffic lights own close, drag, resize and window movement.
-pub fn open_native(
-    model: Surface,
-    commands: super::engine::CommandPort,
-    updates: watch::Receiver<Snapshot>,
-    cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
-    let title = model.title.clone();
-    let auto_fit = !model.fixed_size;
-    let initial = fit_window_size(preferred_size(&model), cx);
-    let minimum = size(
-        px(if model.title == "Search" {
-            480.
-        } else if model.layout == WindowLayout::Browser {
-            620.
-        } else {
-            360.
-        }),
-        px(if model.radio.is_some() {
-            420.
-        } else if !model.rows.is_empty() {
-            280.
-        } else {
-            160.
-        }),
-    );
-    let (handle, _) = gpui_kit::open_window(
-        WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..TitleBar::title_bar_options()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(super::cascade_bounds(initial, cx))),
-            window_min_size: Some(minimum.min(&initial)),
-            is_resizable: !model.fixed_size,
-            ..TitleBar::window_options()
-        },
-        cx,
-        |window, cx| {
-            let entity = cx.new(|cx| SurfaceView::new(model, false, commands, updates, window, cx));
-            entity.update(cx, |this, _| {
-                this.auto_fit = auto_fit.then(|| window.viewport_size())
-            });
-            let owner = entity.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                let _ = owner.update(cx, |this, _| {
-                    let _ = this
-                        .commands
-                        .try_send(Command::CloseSurface(this.model.id.clone()));
-                });
-                true
-            });
-            let view = entity.read(cx);
-            let focus = if view.model.palette {
-                view.palette.read(cx).focus_handle(cx)
-            } else {
-                view.fields
-                    .first()
-                    .map(|field| field.read(cx).focus_handle(cx))
-                    .unwrap_or_else(|| view.focus.clone())
-            };
-            focus.focus(window, cx);
-            entity
-        },
-    )?;
-    Ok(handle)
 }
 
 /// macOS owns filename entry, location selection and overwrite confirmation.
@@ -2003,15 +1946,13 @@ pub(super) fn prompt_playlist_file(
             ),
         };
         if let Some(action) = action {
-            let _ = commands
-                .send(Command::Surface {
-                    id: id.clone(),
-                    revision,
-                    operation: Operation::Actions(vec![action]),
-                })
-                .await;
+            let _ = commands.try_send(Command::Surface {
+                id: id.clone(),
+                revision,
+                operation: Operation::Actions(vec![action]),
+            });
         }
-        let _ = commands.send(Command::CloseSurface(id)).await;
+        let _ = commands.try_send(Command::CloseSurface(id));
     })
     .detach();
 }
@@ -2078,7 +2019,7 @@ mod sizing_tests {
         assert!(preferred_size(&no_results).width <= px(600.));
     }
     #[test]
-    fn workflow_windows_fit_short_prompts_and_allocate_space_for_results_and_reading() {
+    fn workflow_dialogs_fit_short_prompts_and_allocate_space_for_results_and_reading() {
         let mut prompt = Surface::default();
         prompt.fields.push(super::super::surface::Field {
             label: String::new(),

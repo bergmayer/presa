@@ -20,6 +20,7 @@ struct MtpTarget {
     session: std::sync::Mutex<super::mtp::session::Session>,
     volume: Volume,
     source: Option<String>,
+    incremental: bool,
 }
 pub struct Target {
     mtp: Option<std::sync::Arc<MtpTarget>>,
@@ -47,6 +48,12 @@ impl Target {
         })
     }
     pub async fn for_volume(volume: &Volume, source: Option<&str>) -> Result<Self> {
+        Self::open_volume(volume, source, false).await
+    }
+    pub(crate) async fn for_sync(volume: &Volume, source: &str) -> Result<Self> {
+        Self::open_volume(volume, Some(source), true).await
+    }
+    async fn open_volume(volume: &Volume, source: Option<&str>, incremental: bool) -> Result<Self> {
         if !volume.is_mtp() {
             return Self::open(&volume.mount).await;
         }
@@ -54,7 +61,7 @@ impl Target {
         let source = source.map(str::to_owned);
         let (session, volume, source) = crate::app::tasks::spawn_blocking(move || {
             let mut s = super::mtp::session::Session::open(&volume)?;
-            s.snapshot(source.as_deref())?;
+            s.snapshot(source.as_deref(), incremental)?;
             Ok::<_, anyhow::Error>((s, volume, source))
         })
         .await??;
@@ -63,6 +70,7 @@ impl Target {
             session: std::sync::Mutex::new(session),
             volume,
             source,
+            incremental,
         }));
         Ok(target)
     }
@@ -86,7 +94,11 @@ impl Target {
             })
         };
         let mut result = run().await?;
-        for delay in [1, 2, 4] {
+        // A Y2 can take several seconds to reopen a timed-out PTP session and
+        // rebuild its object handles, especially while the SD card is busy.
+        // Keep retrying long enough for that recovery to finish; the caller's
+        // sync cancellation still drops this future between attempts.
+        for delay in [1, 2, 4, 8, 16, 30] {
             let Err(error) = &result else { break };
             if !super::mtp::session::reconnectable(error) {
                 break;
@@ -111,6 +123,17 @@ impl Target {
     pub(super) async fn hydrate(&self, path: &Path) -> Result<()> {
         let p = path.to_owned();
         self.object_io(move |s| s.hydrate(&p)).await
+    }
+    pub(super) fn uses_indexed_audio(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|target| target.incremental)
+    }
+    pub(super) async fn inspect(&self, path: &Path) -> Result<()> {
+        if self.uses_indexed_audio() {
+            let path = path.to_owned();
+            self.object_io(move |session| session.inspect(&path))
+                .await?;
+        }
+        Ok(())
     }
     pub(super) async fn publish(&self, file: &Path, dest: &Path) -> Result<()> {
         let (f, d) = (file.to_owned(), dest.to_owned());
@@ -239,7 +262,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
-    async fn reconnects_and_resumes_publication_after_partial_upload() {
+    async fn incremental_mtp_reconnects_without_scanning_untouched_folders() {
         let dir = tempfile::tempdir().unwrap();
         let worker = dir.path().join("worker");
         let storage = dir.path().join("storage");
@@ -250,6 +273,11 @@ mod tests {
             serde_json::json!({"volume_uuid":uuid}).to_string(),
         )
         .unwrap();
+        let album = storage.join("Textamp fixture/Artist/Album");
+        let untouched = storage.join("Textamp fixture/Artist/Untouched");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::create_dir_all(&untouched).unwrap();
+        std::fs::write(untouched.join("other.mp3"), b"untouched audio").unwrap();
         std::fs::write(
             &worker,
             r#"#!/usr/bin/python3
@@ -265,21 +293,28 @@ def handle(path):
 for line in sys.stdin:
     q = json.loads(line)
     op = q["op"]
-    entries = list(store.iterdir())
-    obj = next((p for p in entries if handle(p) == q.get("id")), None)
+    objects = list(store.rglob("*"))
+    obj = next((p for p in objects if handle(p) == q.get("id")), None)
+    parent = next((p for p in objects if handle(p) == q.get("parent")), store)
     if op == "storage":
         reply = dict(device="player",name="card",capacity=1000000,available=900000)
     elif op == "stores":
         reply = [1]
     elif op == "list":
-        reply = [dict(id=handle(p),name=p.name,folder=False,size=p.stat().st_size) for p in entries]
+        with (root / "listed").open("a") as log:
+            print(parent.relative_to(store), file=log)
+        reply = [dict(id=handle(p),name=p.name,folder=p.is_dir(),size=p.stat().st_size) for p in parent.iterdir()]
     elif op == "read":
         Path(q["path"]).write_bytes(obj.read_bytes())
         reply = True
     elif op == "create":
-        path = store / q["name"]
+        path = parent / q["name"]
         data = Path(q["path"]).read_bytes()
-        if generation == 1 and path.suffix == ".new":
+        if generation == 1 and path.suffix == ".txn":
+            path.write_bytes(data)
+            print(json.dumps(dict(error="Truncated MTP object creation reply",reconnect=True)),flush=True)
+            sys.exit(2)
+        if generation == 2 and path.suffix == ".new":
             path.write_bytes(data[:1])
             print(json.dumps(dict(error="Incomplete transfer",reconnect=True)),flush=True)
             sys.exit(2)
@@ -289,7 +324,7 @@ for line in sys.stdin:
         obj.unlink()
         reply = True
     elif op == "rename":
-        obj.rename(store / q["name"])
+        obj.rename(obj.with_name(q["name"]))
         reply = True
     else:
         raise ValueError(op)
@@ -306,29 +341,42 @@ for line in sys.stdin:
             available: 900000,
             capacity: 1000000,
         };
-        std::fs::write(storage.join("track.mp3"), b"old audio").unwrap();
-        let session =
+        std::fs::write(album.join("track.mp3"), b"old audio").unwrap();
+        let mut session =
             super::super::mtp::session::Session::open_verified(&volume, None, &worker).unwrap();
+        session.snapshot(Some("fixture"), true).unwrap();
+        let listed = dir.path().join("listed");
+        assert_eq!(
+            std::fs::read_to_string(&listed).unwrap(),
+            ".\n.\nTextamp fixture\n"
+        );
         let mut target = Target::open(session.work.path()).await.unwrap();
         target.mtp = Some(std::sync::Arc::new(MtpTarget {
             session: std::sync::Mutex::new(session),
             volume,
-            source: None,
+            source: Some("fixture".into()),
+            incremental: true,
         }));
+        let destination = target.path.join("Textamp fixture/Artist/Album/track.mp3");
         let input = dir.path().join("input");
         std::fs::write(&input, b"complete audio").unwrap();
-        target
-            .publish(&input, &target.path.join("track.mp3"))
-            .await
-            .unwrap();
+        target.publish(&input, &destination).await.unwrap();
         assert_eq!(
-            std::fs::read(storage.join("track.mp3")).unwrap(),
+            std::fs::read(album.join("track.mp3")).unwrap(),
             b"complete audio"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("opens")).unwrap(),
-            "2"
+            "3"
         );
-        assert_eq!(std::fs::read_dir(storage).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&album).unwrap().count(), 1);
+        assert!(
+            !std::fs::read_to_string(listed)
+                .unwrap()
+                .contains("Untouched")
+        );
+        target.remove(&destination).await.unwrap();
+        assert!(!album.join("track.mp3").exists());
+        assert!(untouched.join("other.mp3").exists());
     }
 }
