@@ -31,7 +31,7 @@ fn sidebar_glyph(
     frame: &PresentedFrame,
     x: usize,
     y: usize,
-) -> Option<(ratatui::layout::Rect, gpui_kit::assets::IconName)> {
+) -> Option<(ratatui::layout::Rect, SharedString, Option<&'static [u8]>)> {
     let cell = frame.frame.cells.get(y)?.get(x)?;
     if cell.text.is_empty() || cell.text == " " {
         return None;
@@ -40,16 +40,26 @@ fn sidebar_glyph(
     let (area, symbol) = frame.sidebar_symbols.iter().find(|(area, symbol)| {
         cell.text == *symbol && area.contains(ratatui::layout::Position::new(x as u16, y as u16))
     })?;
+    use crate::ui::pane_icons::PaneIcon::*;
+    for icon in [
+        SidebarClosed,
+        SidebarOpen,
+        QueueClosed,
+        QueueOpen,
+        HistoryClosed,
+        HistoryOpen,
+    ] {
+        if icon.symbol() == *symbol {
+            return Some((*area, (*symbol).into(), Some(icon.svg())));
+        }
+    }
     let glyph = match *symbol {
-        "♫" => IconName::ListMusic,
-        "◷" => IconName::ClockArrowLeft,
         "◉" => IconName::ListStart,
         "✎" => IconName::ClipboardPenLine,
         "×" => IconName::Trash,
         "⌃" => IconName::ChevronUp,
         "⌄" => IconName::ChevronDown,
         "‹" => IconName::ChevronLeft,
-        "◧" => IconName::PanelLeft,
         "≋" => IconName::Radio,
         "⚙" => IconName::Settings2,
         "/" => IconName::Search,
@@ -57,7 +67,7 @@ fn sidebar_glyph(
         "←" => IconName::ChevronLeft,
         _ => return None,
     };
-    Some((*area, glyph))
+    Some((*area, glyph.path(), None))
 }
 
 fn transport_glyph(
@@ -74,6 +84,8 @@ fn transport_glyph(
         TransportControl::Previous => Some(IconName::SkipBack),
         TransportControl::Next => Some(IconName::SkipForward),
         TransportControl::Menu => Some(IconName::Ellipsis),
+        TransportControl::Info => Some(IconName::Info),
+        TransportControl::Similar => Some(IconName::Network),
         TransportControl::Lyrics => Some(IconName::MessageSquareQuote),
         TransportControl::Mute => Some(if muted {
             IconName::VolumeX
@@ -616,10 +628,8 @@ impl TextSurface {
             px(f32::from(frame.viewport.metrics.cell_height) / scale),
         );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_layer(bounds, |window| {
-                self.paint_images(0, bounds, cell, scale, &frame, window)
-            });
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| self.paint_images(0, bounds, cell, scale, &frame, window));
+            window.paint_layer(|window| {
                 for (y, row) in frame.frame.cells.iter().enumerate() {
                     for (x, item) in row.iter().enumerate() {
                         let mut background = item.background;
@@ -642,10 +652,8 @@ impl TextSurface {
                     }
                 }
             });
-            window.paint_layer(bounds, |window| {
-                self.paint_images(1, bounds, cell, scale, &frame, window)
-            });
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| self.paint_images(1, bounds, cell, scale, &frame, window));
+            window.paint_layer(|window| {
                 for (y, row) in frame.frame.cells.iter().enumerate() {
                     for (x, item) in row.iter().enumerate() {
                         let foreground = if item.flags & 16 != 0 {
@@ -653,7 +661,7 @@ impl TextSurface {
                         } else {
                             item.foreground
                         };
-                        if let Some((area, glyph)) = sidebar_glyph(&frame, x, y) {
+                        if let Some((area, path, data)) = sidebar_glyph(&frame, x, y) {
                             let extent = cell.height.min(px(14.));
                             let origin = bounds.origin
                                 + point(
@@ -668,8 +676,8 @@ impl TextSurface {
                             });
                             if let Err(error) = window.paint_svg(
                                 Bounds::new(origin, size(extent, extent)),
-                                glyph.path(),
-                                None,
+                                path,
+                                data,
                                 Default::default(),
                                 color,
                                 cx,
@@ -741,9 +749,7 @@ impl TextSurface {
                     }
                 }
             });
-            window.paint_layer(bounds, |window| {
-                self.paint_images(2, bounds, cell, scale, &frame, window)
-            });
+            window.paint_layer(|window| self.paint_images(2, bounds, cell, scale, &frame, window));
             if let Some(area) = frame.graphical_visualizer {
                 let plot = Bounds::new(
                     bounds.origin
@@ -756,7 +762,7 @@ impl TextSurface {
                         cell.height * f32::from(area.height),
                     ),
                 );
-                window.paint_layer(plot, |window| {
+                window.paint_layer(|window| {
                     window.paint_quad(fill(plot, rgb_color(frame.viewport.appearance.background)));
                     let position = if frame.duration_ms > 0 {
                         frame.position_ms as f32 / frame.duration_ms as f32
@@ -890,7 +896,7 @@ impl TextSurface {
                         bounds: input_bounds,
                     }),
                     |window| {
-                        window.paint_layer(input_bounds, |window| {
+                        window.paint_layer(|window| {
                             window.paint_quad(fill(input_bounds, background));
                             let _ = line.paint(
                                 input_bounds.origin,
@@ -1002,7 +1008,7 @@ impl Render for TextSurface {
         div()
             .id("embedded-text")
             .debug_selector(|| "embedded-text".into())
-            .key_context("TextampText")
+            .key_context("PresaText")
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
@@ -1513,8 +1519,8 @@ impl EntityInputHandler for TextSurface {
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests {
     use super::{Appearance, Arc, Identity, Metrics, PresentedFrame, TextSurface, Viewport};
-    use gpui_test_support::{Bounds, TestAppContext, point, px, size};
-    #[gpui_test_support::test]
+    use gpui::{Bounds, TestAppContext, point, px, size};
+    #[gpui::test]
     fn mode_cycle_shortcut_reaches_the_application_in_embedded_text(cx: &mut TestAppContext) {
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed = count.clone();
@@ -1546,7 +1552,7 @@ mod tests {
                 .any(|command| matches!(command, super::super::engine::Command::TextInput { .. }))
         );
     }
-    #[gpui_test_support::test]
+    #[gpui::test]
     fn queue_shortcuts_dispatch_the_same_command_in_embedded_text(cx: &mut TestAppContext) {
         use super::super::{NativeCommand, engine::Command};
         use crate::app::state::PaletteCommandKind;
@@ -1588,7 +1594,7 @@ mod tests {
             );
         }
     }
-    #[gpui_test_support::test]
+    #[gpui::test]
     fn embedded_artwork_opens_the_shared_mini_player(cx: &mut TestAppContext) {
         use super::super::{Desktop, MainWindow, PlayerPage};
         use gpui_kit::{AppContext, Context, Entity};
@@ -1676,7 +1682,7 @@ mod tests {
         assert!(host.read_with(cx, |host, _| host.text_surface.is_some()
             && host.mini_return_size.is_none()));
     }
-    #[gpui_test_support::test]
+    #[gpui::test]
     fn wide_graphemes_reserve_two_cells_without_shifting_the_following_text(
         cx: &mut TestAppContext,
     ) {
@@ -1742,7 +1748,7 @@ mod tests {
             .unwrap();
         assert_eq!(following.origin.x, px(27.));
     }
-    #[gpui_test_support::test]
+    #[gpui::test]
     fn native_input_ranges_and_marked_text_use_the_visible_field(cx: &mut TestAppContext) {
         use crate::app::terminal_text::{Document, Target};
         use gpui_kit::EntityInputHandler;

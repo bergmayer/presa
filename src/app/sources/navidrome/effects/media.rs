@@ -40,9 +40,11 @@ pub fn play(state: &mut AppState, audio: &mut AudioPlayer, tx: &mpsc::Sender<Eve
             track_key: Some(track.rating_key.clone()),
             ..Default::default()
         };
-        let url = session.client.stream_url(song_id, state.transcode_kbps)?;
-        audio.play_url_with_headers(
-            url.as_str(),
+        let client = session.client.clone();
+        let id = song_id.clone();
+        let rate = state.transcode_kbps;
+        audio.play_stream(
+            std::sync::Arc::new(move || Ok(client.stream_url(&id, rate)?.into())),
             Default::default(),
             None,
             helpers::audio_event_adapter(tx),
@@ -176,6 +178,21 @@ pub fn artwork(state: &mut AppState, tx: &mpsc::Sender<Event>, session: &Session
         })])
     });
 }
+fn valid_cover(data: &[u8]) -> bool {
+    image::guess_format(data).is_ok()
+}
+async fn image_bytes(session: &Session, url: reqwest::Url) -> anyhow::Result<Vec<u8>> {
+    let data = session.client.bytes(url, 8 * 1024 * 1024).await?;
+    if !valid_cover(&data) {
+        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&data)
+            && let Some(code) = body["subsonic-response"]["error"]["code"].as_u64()
+        {
+            anyhow::bail!("Cover art request failed (code {code})");
+        }
+        anyhow::bail!("Invalid artwork response");
+    }
+    Ok(data)
+}
 pub(in crate::app::sources::navidrome) async fn cover(
     session: &Session,
     key: &str,
@@ -192,11 +209,15 @@ pub(in crate::app::sources::navidrome) async fn cover(
         .filter(|key| key != library_key)
         .collect();
     if let Some(data) = crate::app::tasks::spawn_blocking(move || {
-        read.load(&cache_key, 32 * 86400).or_else(|| {
-            legacy_keys.iter().find_map(|key| {
-                crate::media::ArtworkCache::for_library(key).load(&cache_key, 32 * 86400)
+        read.load(&cache_key, 32 * 86400)
+            .filter(|data| valid_cover(data))
+            .or_else(|| {
+                legacy_keys.iter().find_map(|key| {
+                    crate::media::ArtworkCache::for_library(key)
+                        .load(&cache_key, 32 * 86400)
+                        .filter(|data| valid_cover(data))
+                })
             })
-        })
     })
     .await?
     {
@@ -208,8 +229,11 @@ pub(in crate::app::sources::navidrome) async fn cover(
         .await;
     let cache_key = key.to_owned();
     let read = cache.clone();
-    if let Some(data) =
-        crate::app::tasks::spawn_blocking(move || read.load(&cache_key, 32 * 86400)).await?
+    if let Some(data) = crate::app::tasks::spawn_blocking(move || {
+        read.load(&cache_key, 32 * 86400)
+            .filter(|data| valid_cover(data))
+    })
+    .await?
     {
         return Ok(data);
     }
@@ -228,11 +252,37 @@ pub(in crate::app::sources::navidrome) async fn download_cover(
     session: &Session,
     key: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let url = session.client.url(
-        "getCoverArt",
-        &[("id", session.id(key)?), ("size", "600".into())],
-    )?;
-    session.client.bytes(url, 8 * 1024 * 1024).await
+    let id = if let Some(spec) = key.strip_prefix(super::super::PORTRAIT_PREFIX) {
+        let (owner, name) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("Invalid artist portrait key"))?;
+        let artist = session
+            .artist_record(&urlencoding::decode(owner)?, &urlencoding::decode(name)?)
+            .await?;
+        let artist = artist.ok_or_else(|| anyhow::anyhow!("Artist portrait unavailable"))?;
+        if let Some(cover) = artist.cover_art.filter(|cover| !cover.is_empty()) {
+            cover
+        } else {
+            let response = session
+                .client
+                .call(
+                    "getArtistInfo2",
+                    &[("id", artist.id), ("count", "0".into())],
+                )
+                .await?;
+            let url = crate::app::handlers::helpers::biography::artist_photo_url(
+                &response["artistInfo2"],
+            )
+            .ok_or_else(|| anyhow::anyhow!("No artist portrait supplied"))?;
+            return image_bytes(session, url).await;
+        }
+    } else {
+        session.id(key)?
+    };
+    let url = session
+        .client
+        .url("getCoverArt", &[("id", id), ("size", "600".into())])?;
+    image_bytes(session, url).await
 }
 async fn mosaic_cover(session: &Session, spec: &str, library_key: &str) -> anyhow::Result<Vec<u8>> {
     static COMPOSITIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -498,10 +548,7 @@ pub fn prefetch_waveform(state: &mut AppState, tx: &mpsc::Sender<Event>) {
         .store
         .find(&track)
         .map(|(id, _)| state.downloads.store.root.join(id).join("audio"));
-    if state.downloads.is_offline() && saved.is_none() {
-        return;
-    }
-    let Some(session) = state.sources.active.navidrome().cloned() else {
+    let Some(saved) = saved else {
         return;
     };
     let key = track.rating_key.clone();
@@ -519,21 +566,9 @@ pub fn prefetch_waveform(state: &mut AppState, tx: &mpsc::Sender<Event>) {
             {
                 return Ok(());
             }
-            let input = if let Some(path) = saved {
-                crate::media::analysis::AnalysisAudio::File(crate::library::MediaFile::local(path))
-            } else {
-                let id = session.id(&key)?;
-                let url = session.client.stream_url(&id, 0)?;
-                crate::app::analysis_download::prepare_analysis_audio(
-                    None,
-                    url.as_str(),
-                    session.client.http(),
-                    crate::app::analysis_download::ANALYSIS_DOWNLOAD_TIMEOUT,
-                    None,
-                )
-                .await
-                .map_err(anyhow::Error::msg)?
-            };
+            let input = crate::media::analysis::AnalysisAudio::File(
+                crate::library::MediaFile::local(saved),
+            );
             let analysis_key = key.clone();
             crate::app::tasks::analyze(move || -> anyhow::Result<()> {
                 let waveform =

@@ -178,6 +178,7 @@ pub fn handle(event: RadioEvent, state: &mut AppState) -> Vec<Action> {
             let added = unique_tracks.len();
             if added > 0 {
                 tracing::info!("Radio: adding {} new unique tracks", added);
+                crate::app::queue_edit::invalidate_shuffle(state);
                 state.radio.tracks.extend(unique_tracks);
             }
 

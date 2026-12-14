@@ -1,13 +1,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     AppState,
     lyrics::{Content, Document, Line, Panel},
 };
+use ratatui::{Terminal, backend::TestBackend};
 fn render(state: &mut AppState) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     terminal
         .backend()
@@ -51,7 +51,7 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
     assert!(text.contains("Verse 25"));
     assert!(!text.contains("Verse 00"));
     let press = |key, state: &mut AppState| {
-        textamp::app::handlers::key_input::handle_key(
+        presa::app::handlers::key_input::handle_key(
             KeyEvent::new(key, KeyModifiers::NONE),
             state,
             &Default::default(),
@@ -61,15 +61,15 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
     assert!(render(&mut state).contains("Search Lyrics on the Web"));
     assert!(matches!(
         press(KeyCode::Enter, &mut state).as_slice(),
-        [textamp::app::Action::System(
-            textamp::app::action::SystemAction::OpenBrowser(_)
+        [presa::app::Action::System(
+            presa::app::action::SystemAction::OpenBrowser(_)
         )]
     ));
     press(KeyCode::Right, &mut state);
     assert!(matches!(
         press(KeyCode::Enter, &mut state).as_slice(),
-        [textamp::app::Action::Playback(
-            textamp::app::action::PlaybackAction::ToggleLyricsSync
+        [presa::app::Action::Playback(
+            presa::app::action::PlaybackAction::ToggleLyricsSync
         )]
     ));
     state.playback.position_ms = 0;
@@ -78,7 +78,7 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
         documents[0].synced = false;
     }
     for _ in 0..15 {
-        textamp::app::handlers::key_input::handle_key(
+        presa::app::handlers::key_input::handle_key(
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
             &mut state,
             &Default::default(),
@@ -87,7 +87,7 @@ fn terminal_lyrics_follow_seeks_and_plain_text_scrolls_without_following() {
     let text = render(&mut state);
     assert!(text.contains("Verse 15"));
     assert!(!text.contains("Verse 00"));
-    textamp::app::handlers::key_input::handle_key(
+    presa::app::handlers::key_input::handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut state,
         &Default::default(),

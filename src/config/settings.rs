@@ -53,8 +53,6 @@ pub struct Config {
     pub default_folder_source: Option<String>,
 
     #[serde(default)]
-    pub general: GeneralConfig,
-    #[serde(default)]
     pub playback: PlaybackConfig,
     #[serde(default)]
     pub ui: UiConfig,
@@ -130,24 +128,11 @@ impl Config {
     }
 }
 
-/// General application settings.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct GeneralConfig {
-    #[serde(default)]
-    pub default_library: Option<String>,
-}
-
 /// Playback settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackConfig {
     #[serde(default = "default_volume")]
     pub default_volume: f32,
-
-    #[serde(default)]
-    pub gapless: bool,
-
-    #[serde(default = "default_buffer_size")]
-    pub buffer_size_kb: u32,
 
     /// Maximum server streaming bitrate in kbps; 0 requests the original file.
     /// Useful for remote connections where bandwidth is limited.
@@ -159,8 +144,6 @@ impl Default for PlaybackConfig {
     fn default() -> Self {
         Self {
             default_volume: default_volume(),
-            gapless: true,
-            buffer_size_kb: default_buffer_size(),
             transcode_kbps: 0,
         }
     }
@@ -168,10 +151,6 @@ impl Default for PlaybackConfig {
 
 fn default_volume() -> f32 {
     0.8
-}
-
-fn default_buffer_size() -> u32 {
-    1024
 }
 
 /// UI settings.
@@ -184,9 +163,6 @@ pub struct UiConfig {
     pub last_windowed_mode: crate::app::launch::WindowedMode,
     #[serde(default = "default_show_album_art")]
     pub show_album_art: bool,
-
-    #[serde(default = "default_album_art_size")]
-    pub album_art_size: u16,
 
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -335,7 +311,6 @@ impl Default for UiConfig {
             library_radio_station: None,
             last_windowed_mode: Default::default(),
             show_album_art: default_show_album_art(),
-            album_art_size: default_album_art_size(),
             theme: default_theme(),
             artwork_mode: default_artwork_mode(),
             window: WindowConfig::default(),
@@ -385,12 +360,6 @@ fn default_ui_scale() -> f32 {
     }
 }
 
-/// Clamp bounds for the user-settable UI scale. Keep the UI within
-/// reach of the cursor at both ends.
-pub const UI_SCALE_MIN: f32 = 0.75;
-pub const UI_SCALE_MAX: f32 = 2.0;
-pub const UI_SCALE_STEP: f32 = 0.1;
-
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
@@ -402,10 +371,6 @@ impl Default for WindowConfig {
 
 fn default_show_album_art() -> bool {
     true
-}
-
-fn default_album_art_size() -> u16 {
-    40
 }
 
 fn default_theme() -> String {

@@ -253,7 +253,7 @@ pub fn apply(choice: LibraryChoice, action: OptionAction, state: &mut AppState) 
         }
         Remove => {
             if let LibraryChoice::Navidrome { source, .. } = &choice {
-                state.popups.set_confirm_dialog(Some(crate::app::state::ConfirmDialog { title: "Remove Navidrome account?".into(), message: "Remove this account and its saved password from Textamp? Server files and playlists are not deleted.".into(), selected_yes: false, on_confirm: crate::app::state::ConfirmAction::RemoveNavidrome(source.id.clone()) }));
+                state.popups.set_confirm_dialog(Some(crate::app::state::ConfirmDialog { title: "Remove Navidrome account?".into(), message: "Remove this account and its saved password from Presa? Server files and playlists are not deleted.".into(), selected_yes: false, on_confirm: crate::app::state::ConfirmAction::RemoveNavidrome(source.id.clone()) }));
                 return vec![];
             }
             if let LibraryChoice::Folder(source) = &choice {
@@ -262,7 +262,7 @@ pub fn apply(choice: LibraryChoice, action: OptionAction, state: &mut AppState) 
                     .set_confirm_dialog(Some(crate::app::state::ConfirmDialog {
                         title: "Remove library?".into(),
                         message: format!(
-                            "Remove {} from Textamp? Music files are not deleted.",
+                            "Remove {} from Presa? Music files are not deleted.",
                             source.name
                         ),
                         selected_yes: false,

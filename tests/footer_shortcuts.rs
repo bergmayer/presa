@@ -1,20 +1,20 @@
 mod common;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     Action, AppState,
     action::SearchAction,
     handlers::{key_input, mouse_input},
     state::View,
 };
-use textamp::config::Config;
+use presa::config::Config;
+use ratatui::{Terminal, backend::TestBackend};
 
 fn draw(app: &mut AppState, width: u16) {
     app.terminal_width = width;
     app.terminal_height = 32;
     Terminal::new(TestBackend::new(width, 32))
         .unwrap()
-        .draw(|frame| app.apply_render_feedback(textamp::ui::render(frame, app)))
+        .draw(|frame| app.apply_render_feedback(presa::ui::render(frame, app)))
         .unwrap();
 }
 
@@ -22,7 +22,7 @@ fn draw(app: &mut AppState, width: u16) {
 fn footer_search_is_keyboard_and_mouse_accessible_and_modals_block_click_through() {
     let mut app = AppState::new();
     app.view = View::Browse;
-    app.tui_footer_focus = textamp::app::tui_navigation::FOOTER
+    app.tui_footer_focus = presa::app::tui_navigation::FOOTER
         .iter()
         .position(|entry| entry.0 == KeyCode::Char('f'));
     let actions = key_input::handle_key(
@@ -39,7 +39,7 @@ fn footer_search_is_keyboard_and_mouse_accessible_and_modals_block_click_through
         .hit_regions
         .footer_controls
         .iter()
-        .find(|(_, index)| textamp::app::tui_navigation::FOOTER[*index].0 == KeyCode::Char('f'))
+        .find(|(_, index)| presa::app::tui_navigation::FOOTER[*index].0 == KeyCode::Char('f'))
         .unwrap()
         .0;
     let click = MouseEvent {
@@ -52,7 +52,7 @@ fn footer_search_is_keyboard_and_mouse_accessible_and_modals_block_click_through
         mouse_input::handle_mouse(click, &mut app).as_slice(),
         [Action::Search(SearchAction::OpenSearchPopup)]
     ));
-    textamp::app::command_palette::open(&mut app);
+    presa::app::command_palette::open(&mut app);
     draw(&mut app, 100);
     assert!(mouse_input::handle_mouse(click, &mut app).is_empty());
     assert!(!app.popups.search_active());
@@ -88,7 +88,7 @@ fn queue_rows_are_centered_and_footer_has_its_own_separator() {
         app.terminal_height = 32;
         let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
         terminal
-            .draw(|frame| app.apply_render_feedback(textamp::ui::render(frame, &app)))
+            .draw(|frame| app.apply_render_feedback(presa::ui::render(frame, &app)))
             .unwrap();
         let transport = app.hit_regions.transport.as_ref().unwrap();
         let controls = &app.hit_regions.queue_menus;
@@ -115,7 +115,7 @@ fn queue_rows_are_centered_and_footer_has_its_own_separator() {
 
 #[test]
 fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
-    use textamp::app::action::NavigationAction;
+    use presa::app::action::NavigationAction;
     let config = Config::default();
     for desktop in [false, true] {
         for view in [View::Browse, View::NowPlaying, View::Settings] {
@@ -134,7 +134,7 @@ fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
                         actions.as_slice(),
                         [Action::Navigation(NavigationAction::ToggleQueuePanel)]
                     ));
-                    textamp::app::handlers::dispatch_navigation::dispatch(
+                    presa::app::handlers::dispatch_navigation::dispatch(
                         &tokio::sync::mpsc::channel(1).0,
                         NavigationAction::ToggleQueuePanel,
                         &mut app,
@@ -161,20 +161,20 @@ fn numbered_navigation_and_queue_shortcuts_work_from_every_workspace() {
 
 #[test]
 fn sidebar_trash_targets_the_visible_queue_tab() {
-    use textamp::app::action::QueueAction;
+    use presa::app::action::QueueAction;
     let mut app = AppState::new();
     app.docked_queue.set_visible(true);
     app.set_view(View::Queue);
     app.queue.tracks = vec![Default::default()].into();
-    app.listening_history = vec![textamp::app::listening_history::Play::from_track(
+    app.listening_history = vec![presa::app::listening_history::Play::from_track(
         &app.queue.tracks[0],
     )]
     .into();
     for history in [false, true] {
         app.docked_queue = if history {
-            textamp::app::state::DockedQueue::History
+            presa::app::state::DockedQueue::History
         } else {
-            textamp::app::state::DockedQueue::Next
+            presa::app::state::DockedQueue::Next
         };
         draw(&mut app, 120);
         let rect = app.hit_regions.queue_clear.unwrap();
@@ -197,10 +197,10 @@ fn sidebar_trash_targets_the_visible_queue_tab() {
 
 #[test]
 fn history_track_click_selects_the_occurrence_for_keyboard_commands() {
-    use textamp::app::{action::QueueAction, listening_history::Play, track_context::ContextKind};
+    use presa::app::{action::QueueAction, listening_history::Play, track_context::ContextKind};
     let mut app = AppState::new();
     app.docked_queue.set_visible(true);
-    app.docked_queue = textamp::app::state::DockedQueue::History;
+    app.docked_queue = presa::app::state::DockedQueue::History;
     let plays = vec![
         Play::from_track(&Default::default()),
         Play::from_track(&Default::default()),
@@ -225,7 +225,7 @@ fn history_track_click_selects_the_occurrence_for_keyboard_commands() {
             &Config::default(),
         );
         assert!(
-            matches!(actions.as_slice(),[Action::Queue(QueueAction::HistoryTrack(target,command))] if target==&id && matches!((key,command),(KeyCode::Enter,ContextKind::PlayTrack)|(KeyCode::Right,ContextKind::ShowDetails(textamp::app::library_details::Destination::Track))|(KeyCode::Char('+'),ContextKind::PlayNextInQueue)))
+            matches!(actions.as_slice(),[Action::Queue(QueueAction::HistoryTrack(target,command))] if target==&id && matches!((key,command),(KeyCode::Enter,ContextKind::PlayTrack)|(KeyCode::Right,ContextKind::ShowDetails(presa::app::library_details::Destination::Track))|(KeyCode::Char('+'),ContextKind::PlayNextInQueue)))
         );
     }
 }
@@ -241,7 +241,7 @@ fn queue_type_header_is_clickable_and_keyboard_reachable() {
         .hit_regions
         .queue_menus
         .iter()
-        .find(|(_, menu)| *menu == textamp::app::queue_controls::Menu::QueueType)
+        .find(|(_, menu)| *menu == presa::app::queue_controls::Menu::QueueType)
         .unwrap()
         .0;
     assert_eq!(rect.height, 1);
@@ -268,7 +268,7 @@ fn queue_type_header_is_clickable_and_keyboard_reachable() {
 
 #[test]
 fn queue_tools_menu_supports_arrows_mouse_and_live_capabilities() {
-    use textamp::app::{
+    use presa::app::{
         queue_controls::Menu,
         state::{NowPlayingFocus, PaletteCommandKind},
     };
@@ -284,7 +284,7 @@ fn queue_tools_menu_supports_arrows_mouse_and_live_capabilities() {
     );
     assert_eq!(app.now_playing_focus, NowPlayingFocus::Tools);
     assert_eq!(
-        textamp::app::tui_navigation::status(&app).as_deref(),
+        presa::app::tui_navigation::status(&app).as_deref(),
         Some("Queue Tools")
     );
     key_input::handle_key(
@@ -303,7 +303,7 @@ fn queue_tools_menu_supports_arrows_mouse_and_live_capabilities() {
     assert_eq!(tools.first().unwrap().label, "Shuffle");
     assert_eq!(tools.last().unwrap().label, "Clear Queue");
     assert!(
-        textamp::app::command_catalog::disabled_reason(&app, &tools.last().unwrap().command)
+        presa::app::command_catalog::disabled_reason(&app, &tools.last().unwrap().command)
             .is_some()
     );
     app.palette.close();
@@ -330,11 +330,11 @@ fn queue_tools_menu_supports_arrows_mouse_and_live_capabilities() {
 
 #[test]
 fn downloaded_size_does_not_hide_focused_transport_help() {
-    use textamp::app::{downloads, transport_controls::TransportControl};
-    use textamp::services::downloads::{Entry, Store};
+    use presa::app::{downloads, transport_controls::TransportControl};
+    use presa::services::downloads::{Entry, Store};
     for width in [100, 140] {
         let mut app = AppState::new();
-        let track = textamp::library::models::Track::from_folder("fixture", "song.wav");
+        let track = presa::library::models::Track::from_folder("fixture", "song.wav");
         app.downloads.store.insert_entry(
             Store::id("fixture", &track),
             Entry {
@@ -352,7 +352,7 @@ fn downloaded_size_does_not_hide_focused_transport_help() {
         app.terminal_height = 32;
         let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
         terminal
-            .draw(|frame| app.apply_render_feedback(textamp::ui::render(frame, &app)))
+            .draw(|frame| app.apply_render_feedback(presa::ui::render(frame, &app)))
             .unwrap();
         let footer = (0..width)
             .map(|x| terminal.backend().buffer()[(x, 31)].symbol())
@@ -365,15 +365,15 @@ fn downloaded_size_does_not_hide_focused_transport_help() {
 
 #[test]
 fn pending_download_rows_and_notification_have_distinct_click_targets() {
-    use textamp::app::{
+    use presa::app::{
         downloads,
         state::{BrowseColumn, BrowseItem, NotificationTarget},
     };
     for width in [80, 140] {
         let mut app = AppState::new();
         app.view = View::Browse;
-        app.library_navigation = textamp::app::navigation_history::LibraryNavigation::Columns(None);
-        let track = textamp::library::models::Track::from_folder("fixture", "Pending Song.wav");
+        app.library_navigation = presa::app::navigation_history::LibraryNavigation::Columns(None);
+        let track = presa::library::models::Track::from_folder("fixture", "Pending Song.wav");
         let mut items = BrowseItem::from_tracks(std::slice::from_ref(&track));
         if let BrowseItem::Track { download_id, .. } = &mut items[0] {
             *download_id = Some("transfer".into());
@@ -397,7 +397,7 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
         key(KeyCode::Right, &mut app);
         assert_eq!(app.tui_cancel_download.as_deref(), Some("transfer"));
         assert!(
-            matches!(key(KeyCode::Enter, &mut app).as_slice(), [Action::System(textamp::app::action::SystemAction::Downloads(downloads::Command::Cancel(id)))] if id == "transfer")
+            matches!(key(KeyCode::Enter, &mut app).as_slice(), [Action::System(presa::app::action::SystemAction::Downloads(downloads::Command::Cancel(id)))] if id == "transfer")
         );
         let cancel = app.hit_regions.download_cancel[0].0;
         let click = MouseEvent {
@@ -408,7 +408,7 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
         };
         assert!(
             matches!(mouse_input::handle_mouse(click, &mut app).as_slice(),
-            [Action::System(textamp::app::action::SystemAction::Downloads(downloads::Command::Cancel(id)))] if id == "transfer")
+            [Action::System(presa::app::action::SystemAction::Downloads(downloads::Command::Cancel(id)))] if id == "transfer")
         );
         assert!(matches!(
             key_input::handle_key(
@@ -417,11 +417,11 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
                 &Config::default()
             )
             .as_slice(),
-            [Action::System(
-                textamp::app::action::SystemAction::Downloads(downloads::Command::Cancel(_))
-            )]
+            [Action::System(presa::app::action::SystemAction::Downloads(
+                downloads::Command::Cancel(_)
+            ))]
         ));
-        app.tui_footer_focus = textamp::app::tui_navigation::FOOTER
+        app.tui_footer_focus = presa::app::tui_navigation::FOOTER
             .iter()
             .position(|entry| entry.0 == KeyCode::Char('f'));
         draw(&mut app, width);
@@ -443,9 +443,9 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
         key(KeyCode::Right, &mut app);
         assert!(matches!(
             key(KeyCode::Enter, &mut app).as_slice(),
-            [Action::System(
-                textamp::app::action::SystemAction::Downloads(downloads::Command::Open)
-            )]
+            [Action::System(presa::app::action::SystemAction::Downloads(
+                downloads::Command::Open
+            ))]
         ));
     }
 }
@@ -453,20 +453,20 @@ fn pending_download_rows_and_notification_have_distinct_click_targets() {
 #[test]
 fn saved_play_in_a_sibling_music_folder_requires_current_catalog_membership() {
     let mut state = common::navidrome_state();
-    let textamp::app::sources::ActiveSource::Navidrome(session) = &mut state.sources.active else {
+    let presa::app::sources::ActiveSource::Navidrome(session) = &mut state.sources.active else {
         unreachable!()
     };
     session.client.folder = Some("B".into());
     state.active_library = Some("navidrome:fixture:B".into());
-    let track = textamp::library::models::Track {
-        origin: textamp::library::track::TrackOrigin::Navidrome {
+    let track = presa::library::models::Track {
+        origin: presa::library::track::TrackOrigin::Navidrome {
             source_id: "fixture".into(),
             song_id: "song".into(),
         },
         rating_key: "fixture-song".into(),
         ..Default::default()
     };
-    let mut play = textamp::app::listening_history::Play::from_track(&track);
+    let mut play = presa::app::listening_history::Play::from_track(&track);
     play.library = Some("navidrome:fixture:A".into());
     assert!(play.resolve(&state).is_none());
     state.library.all_tracks = vec![track].into();

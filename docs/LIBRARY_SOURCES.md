@@ -1,6 +1,6 @@
 # Library sources
 
-Textamp supports Subsonic/Navidrome, local folders and WebDAV. AudioMuse adds
+Presa supports Subsonic/Navidrome, local folders and WebDAV. AudioMuse adds
 optional analysis and discovery to server libraries.
 
 ## Ownership
@@ -67,13 +67,13 @@ perform this cleanup. Up to eight playlist requests and four artwork requests ru
 browsing can read saved contents while refresh runs. These caches are not offline
 audio downloads.
 
-AudioMuse results follow the same weekly/manual policy. An interrupted sync page gets one retry. If the refresh still fails, Textamp keeps the available analysis and records the cause in the activity log. Opening an analysis category retries the failed refresh.
-During a first import, Textamp saves groups of eight metadata pages. After a restart
+AudioMuse results follow the same weekly/manual policy. An interrupted sync page gets one retry. If the refresh still fails, Presa keeps the available analysis and records the cause in the activity log. Opening an analysis category retries the failed refresh.
+During a first import, Presa saves groups of eight metadata pages. After a restart
 it reads the first full page to establish the page size, then checks saved rows
 against the server’s current IDs and fingerprints. Changed pages and the remaining
 tail are fetched in full. These temporary files belong to the library and connection,
 expire for reuse after a week, and are evicted first under cache pressure.
-Saving the finished index removes them. Textamp consumes analysis;
+Saving the finished index removes them. Presa consumes analysis;
 it does not start or alter server scans. Standard file tags remain separate from
 inferred labels. Missing analysis does not prevent ordinary browsing/playback or
 metadata-only radio. Folder radio uses accessible leaf folders as albums.

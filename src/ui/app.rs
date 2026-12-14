@@ -605,10 +605,12 @@ fn sidebar_header(frame: &mut Frame, state: &AppState, col_area: Rect) {
     if !col_area.is_empty() {
         let toggle = Rect::new(col_area.x, col_area.y, 3.min(col_area.width), 1);
         frame.render_widget(
-            Paragraph::new(" ◧ ").style(if focus == Some(SidebarButton::Toggle) {
+            Paragraph::new(
+                crate::ui::pane_icons::PaneIcon::sidebar(state.tui_sidebar_visible).symbol(),
+            )
+            .centered()
+            .style(if focus == Some(SidebarButton::Toggle) {
                 t.colors.focused_row().reversed().bold()
-            } else if state.tui_sidebar_visible {
-                t.colors.focused_row()
             } else {
                 Style::default().fg(t.colors.fg_secondary)
             }),
@@ -623,20 +625,16 @@ fn sidebar_header(frame: &mut Frame, state: &AppState, col_area: Rect) {
         }
     }
 
-    let rail_back = col_area.width < 10 && state.tui_player_raised() && col_area.height >= 2;
-    if col_area.width >= 10 || rail_back {
-        let enabled = state.tui_player_raised() || state.jump_history.head().is_some();
-        let back = if rail_back {
-            Rect::new(col_area.x, col_area.y + 1, 3.min(col_area.width), 1)
-        } else {
-            Rect::new(col_area.right() - 3, col_area.y, 3, 1)
-        };
-        let style = if enabled && focus == Some(SidebarButton::Back) {
+    let rail_back = !state.tui_sidebar_visible
+        && col_area.width < 10
+        && state.tui_player_raised()
+        && col_area.height >= 2;
+    if rail_back {
+        let back = Rect::new(col_area.x, col_area.y + 1, 3.min(col_area.width), 1);
+        let style = if focus == Some(SidebarButton::Back) {
             t.colors.focused_row().underlined().bold()
-        } else if enabled {
-            Style::default().fg(t.colors.fg_secondary)
         } else {
-            Style::default().fg(t.colors.fg_muted).dim()
+            Style::default().fg(t.colors.fg_secondary)
         };
         frame.render_widget(Paragraph::new(" ‹ ").style(style), back);
         state.hit_regions.borrow_mut().sidebar_back = Some(back);
@@ -1175,6 +1173,17 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
         return;
     }
 
+    if ribbon_total == 0 && !single {
+        let panel = Rect::new(
+            full_area.x + sidebar_width,
+            full_area.y,
+            full_area.width.saturating_sub(sidebar_width),
+            full_area.height,
+        );
+        widgets::logo::render_themed(frame, panel, &t.colors);
+        return;
+    }
+
     let cat_w = if cat_col_renders { sidebar_width } else { 0 };
 
     let pane_renders = n_pane > 0
@@ -1224,7 +1233,7 @@ fn render_browse_in(frame: &mut Frame, state: &AppState, area: Rect, single: boo
                                 crate::audiomuse::Feature::Describe,
                             )
                         {
-                            "Description history"
+                            crate::app::sources::audiomuse::DESCRIBE_MUSIC_TITLE
                         } else {
                             kind.label()
                         }
@@ -1885,11 +1894,12 @@ pub(crate) fn compute_art_grid_row(
     cell_width: f32,
     artwork_size: u8,
 ) -> (u16, u16) {
-    let cover_height = ((super::layout::SMALL_ARTWORK / 20.).round() as u16
-        + u16::from(artwork_size))
-    .max(1)
-    .min(inner_height.saturating_sub(2))
-    .min((f32::from(inner_width.saturating_sub(2)) * cell_width / 20.) as u16);
+    let cover_height =
+        (crate::app::view_options::cover_points(false, artwork_size) / 20.).round() as u16;
+    let cover_height = cover_height
+        .max(1)
+        .min(inner_height.saturating_sub(2))
+        .min((f32::from(inner_width.saturating_sub(2)) * cell_width / 20.) as u16);
 
     (
         (cover_height + 1).min(inner_height).max(1),
@@ -2124,11 +2134,7 @@ pub(crate) fn render_track_details_pane(
         truncate_middle(&track.title, max_w),
     ));
 
-    let artist_line = lines.len();
-    lines.push((
-        Style::default().fg(t.colors.fg_secondary),
-        truncate_middle(&state.library.compilations.artist_label(track), max_w),
-    ));
+    let mut artist_lines = std::collections::HashMap::new();
     lines.push((Style::default(), String::new()));
     let rows =
         crate::app::details::track_rows(track, &state.library.compilations.artist_label(track));
@@ -2138,11 +2144,14 @@ pub(crate) fn render_track_details_pane(
         .max()
         .unwrap_or(0)
         .min(max_w / 2);
-    for (label, value) in rows.into_iter().filter(|(label, _)| label != "Artist") {
-        for (i, line) in wrap_text(&value, max_w.saturating_sub(indent))
+    for (label, value) in &rows {
+        for (i, line) in wrap_text(value, max_w.saturating_sub(indent))
             .into_iter()
             .enumerate()
         {
+            if matches!(label.as_str(), "Artist" | "Album Artist") {
+                artist_lines.insert(lines.len(), value.as_str());
+            }
             let prefix = if i == 0 { label.as_str() } else { "" };
             lines.push((
                 Style::default().fg(t.colors.fg_primary),
@@ -2301,12 +2310,12 @@ pub(crate) fn render_track_details_pane(
             break;
         };
         if let Some(sy) = to_screen(cy) {
-            if i == artist_line {
+            if let Some(artist) = artist_lines.get(&i) {
                 crate::ui::artist_links::text(
                     state,
                     Rect::new(inner.x, sy, body_w, 1),
                     text,
-                    track.track_artist(),
+                    artist,
                     track.grandparent_rating_key.as_deref(),
                 );
             }
@@ -2698,11 +2707,6 @@ fn render_browse_miller_columns(
                     artist_key,
                     artist_name,
                     ..
-                }
-                | BrowseItem::CompilationTracks {
-                    artist_key,
-                    artist_name,
-                    ..
                 } => Some((artist_key.as_str(), artist_name.as_str())),
                 _ => None,
             };
@@ -2881,19 +2885,17 @@ fn render_browse_miller_columns(
         }
 
         let grid = crate::app::view_options::library_grid(state, col_idx);
-        let columns = if grid && inner.width >= 12 && inner.height >= 2 {
-            crate::app::view_options::terminal_album_grid_columns(
-                inner.width,
+        let columns = (grid && inner.width >= 12 && inner.height >= 2).then(|| {
+            crate::app::view_options::artwork_grid_columns(
+                f32::from(inner.width) * state.cell_width(),
                 crate::app::view_options::artwork_size(state, col_idx),
             )
-        } else {
-            1
-        };
+        });
         state
             .hit_regions
             .borrow_mut()
             .album_grids
-            .push((col_idx, columns, inner));
+            .push((col_idx, columns.unwrap_or(1), inner));
         if (col.artwork_visible && !col.has_album_details()) || grid {
             let col_filter = per_col_result;
             render_album_art_grid(
@@ -2906,6 +2908,7 @@ fn render_browse_miller_columns(
                 col_idx,
                 col_filter,
                 album.as_ref(),
+                columns,
             );
             continue;
         }
@@ -3045,7 +3048,7 @@ fn render_browse_miller_columns(
                         let is_pinned = matches!(item,
                             BrowseItem::AllArtists | BrowseItem::Compilations |
                             BrowseItem::AllTracks { .. } | BrowseItem::ArtistInfo { .. } |
-                            BrowseItem::CompilationTracks { .. }
+                            BrowseItem::CompilationTracks { .. } | BrowseItem::Appearances { .. }
                         );
                         let prefix = match item {
                             BrowseItem::Track { .. } | BrowseItem::Album { .. } if col.playlist_editing => if is_multi_selected { "☑ " } else { "☐ " },
@@ -3471,6 +3474,7 @@ fn render_album_art_grid(
     col_idx: usize,
     filter_results: Option<&crate::app::state::ListFilterResults>,
     album: Option<&widgets::album_page::AlbumViewport>,
+    grid_columns: Option<usize>,
 ) {
     use crate::app::state::BrowseItem;
     use crate::util::truncate_middle;
@@ -3506,27 +3510,23 @@ fn render_album_art_grid(
     fn is_one_row(item: &BrowseItem) -> bool {
         matches!(
             item,
-            BrowseItem::ArtistInfo { .. }
+            BrowseItem::AllArtists
+                | BrowseItem::ArtistInfo { .. }
                 | BrowseItem::AllTracks { .. }
                 | BrowseItem::CompilationTracks { .. }
+                | BrowseItem::Appearances { .. }
                 | BrowseItem::Compilations
         )
     }
 
-    if crate::app::view_options::library_grid(state, col_idx)
-        && inner.width >= 12
-        && inner.height >= 2
-    {
+    if let Some(columns) = grid_columns {
         let grid = crate::app::view_options::AlbumGrid {
             first: (0..total_items)
                 .take_while(|&i| {
                     item_at(i).is_some_and(|(_, item)| !crate::app::view_options::grid_item(item))
                 })
                 .count(),
-            columns: crate::app::view_options::terminal_album_grid_columns(
-                inner.width,
-                crate::app::view_options::artwork_size(state, col_idx),
-            ),
+            columns,
         };
         let album_bands = grid.band(total_items - 1) + 1;
         let artists = col
@@ -3534,22 +3534,34 @@ fn render_album_art_grid(
             .as_ref()
             .filter(|_| display_indices.is_none())
             .map_or(&[][..], |header| header.document.related_artists.as_slice());
-        let bands = album_bands + artists.len().div_ceil(grid.columns);
+        let portrait_columns = crate::app::view_options::terminal_grid_columns(inner.width);
+        let bands = album_bands + artists.len().div_ceil(portrait_columns);
         let height = if col.artwork_visible {
-            inner.height.min(
-                crate::ui::layout::ALBUM_TILE_ROWS
-                    + 3 * u16::from(crate::app::view_options::artwork_size(state, col_idx)),
-            )
+            let cover = crate::app::view_options::cover_points(
+                true,
+                crate::app::view_options::artwork_size(state, col_idx),
+            );
+            let tile_width = f32::from(inner.width / grid.columns as u16) * state.cell_width();
+            let cover_rows = (cover.min((tile_width - 8.).max(24.)) / 20.).round() as u16;
+            inner.height.min(cover_rows.max(1) + 3)
         } else {
             inner.height.min(3)
         };
         let selected = display_indices
             .and_then(|v| v.iter().position(|&i| i == col.selected_index))
             .unwrap_or(col.selected_index);
+        let portrait_height = inner.height.min(if col.artwork_visible {
+            crate::ui::layout::ALBUM_TILE_ROWS
+        } else {
+            3
+        });
         let band_y = |band: usize| {
             band.min(grid.first)
-                + band.saturating_sub(grid.first) * usize::from(height)
-                + usize::from(!artists.is_empty() && band > album_bands && height < inner.height)
+                + band.min(album_bands).saturating_sub(grid.first) * usize::from(height)
+                + band.saturating_sub(album_bands) * usize::from(portrait_height)
+                + usize::from(
+                    !artists.is_empty() && band > album_bands && portrait_height < inner.height,
+                )
         };
         let viewport = usize::from(inner.height);
         let first_fitting = |end| super::layout::first_fitting_band(end, viewport, band_y);
@@ -3557,7 +3569,7 @@ fn render_album_art_grid(
             .recommendation_focus
             .filter(|(section, item)| *section == 1 && *item < artists.len())
             .map_or(grid.band(selected.min(total_items - 1)), |(_, item)| {
-                album_bands + item / grid.columns
+                album_bands + item / portrait_columns
             });
         let first = state
             .scroll
@@ -3577,10 +3589,36 @@ fn render_album_art_grid(
                 |(_, pos)| grid.band(pos),
             )
             .min(first_fitting(bands));
-        state.hit_regions.borrow_mut().grid_scroll_neighbors.push((
+        let total_lines = band_y(bands);
+        let max_line = total_lines.saturating_sub(viewport);
+        let line = col
+            .grid_scroll_line
+            .filter(|line| {
+                state.scroll.browse.is_none_or(|(index, item)| {
+                    let band = grid.band(item);
+                    index != col_idx || (band_y(band)..band_y(band + 1)).contains(line)
+                })
+            })
+            .unwrap_or_else(|| band_y(first))
+            .min(max_line);
+        let mut low = 0;
+        let mut high = bands;
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if band_y(middle) <= line {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let first = low;
+        state.hit_regions.borrow_mut().grid_scroll.push((
             col_idx,
-            grid.start(first.saturating_sub(1)),
-            grid.start((first + 1).min(first_fitting(bands))),
+            crate::app::presentation::AlbumScroll {
+                first: line,
+                bands: total_lines,
+                max_first: max_line,
+            },
         ));
         state
             .hit_regions
@@ -3591,38 +3629,46 @@ fn render_album_art_grid(
         for band in first..bands {
             let pinned = band < grid.first;
             let full_height = (band_y(band + 1) - band_y(band)) as u16;
+            let height = if band >= album_bands {
+                portrait_height
+            } else {
+                height
+            };
             let heading = u16::from(band == album_bands && full_height > height);
             let art_height = if col.artwork_visible {
                 height.saturating_sub(3).max(1)
             } else {
                 0
             };
-            let minimum = if pinned { 1 } else { heading + art_height + 1 };
-            let h = full_height.min(inner.bottom() - y);
-            if h < minimum {
+            let skip = line.saturating_sub(band_y(band)) as u16;
+            let h = (full_height - skip).min(inner.bottom() - y);
+            if h == 0 {
                 break;
             }
             if band >= album_bands {
-                if heading != 0 {
+                let visible_heading = if skip == 0 { heading } else { 0 };
+                if visible_heading != 0 {
                     frame.render_widget(
                         Paragraph::new("Similar Artists"),
                         Rect::new(inner.x, y, inner.width, 1),
                     );
                 }
-                let base = (band - album_bands) * grid.columns;
-                let width = inner.width / grid.columns as u16;
-                for (offset, artist) in artists.iter().skip(base).take(grid.columns).enumerate() {
+                let base = (band - album_bands) * portrait_columns;
+                let width = inner.width / portrait_columns as u16;
+                for (offset, artist) in artists.iter().skip(base).take(portrait_columns).enumerate()
+                {
                     let tile = Rect::new(
                         inner.x + offset as u16 * width,
-                        y + heading,
+                        y + visible_heading,
                         width,
-                        h - heading,
+                        h - visible_heading,
                     );
-                    widgets::album_page::render_related_artist(
+                    widgets::album_page::render_related_artist_slice(
                         frame,
                         state,
                         tile,
                         art_height,
+                        skip.saturating_sub(heading),
                         artist,
                         col.recommendation_focus == Some((1, base + offset))
                             && !state.category_column_focused
@@ -3651,23 +3697,36 @@ fn render_album_art_grid(
                     Style::default().fg(t.colors.fg_primary)
                 };
                 frame.render_widget(Block::default().style(style), tile);
-                if !pinned && art_height > 0 && h > 1 {
-                    let art_width = width.min(art_height * 2);
+                let visible_art = if pinned {
+                    0
+                } else {
+                    art_height.saturating_sub(skip).min(h)
+                };
+                if visible_art > 0 {
+                    let art_width = width
+                        .min((f32::from(art_height) * 20. / state.cell_width()).round() as u16);
                     let art = Rect::new(
                         tile.x + (width - art_width) / 2,
                         tile.y,
                         art_width,
-                        art_height,
+                        visible_art,
                     );
                     if !state
                         .artwork
                         .grid_cache
                         .get(item.key())
                         .is_some_and(|bytes| {
-                            super::artwork::render_grid_image(frame, art, item.key(), bytes)
+                            super::artwork::render_grid_image_slice(
+                                frame,
+                                art,
+                                item.key(),
+                                bytes,
+                                skip,
+                                art_height,
+                            )
                         })
                     {
-                        super::artwork::render_placeholder(
+                        super::artwork::render_placeholder_slice(
                             frame,
                             art,
                             if matches!(item, BrowseItem::Artist { .. }) {
@@ -3675,10 +3734,12 @@ fn render_album_art_grid(
                             } else {
                                 super::artwork::Placeholder::Album
                             },
+                            skip,
+                            art_height,
                         );
                     }
                 }
-                let lines = if pinned { 1 } else { h - art_height };
+                let lines = h - visible_art;
                 let gutter = u16::from(!pinned && width >= 8);
                 let caption = Rect::new(
                     tile.x + gutter,
@@ -3697,6 +3758,14 @@ fn render_album_art_grid(
                 frame.render_widget(
                     Paragraph::new(text)
                         .wrap(Wrap { trim: true })
+                        .scroll((
+                            if pinned {
+                                0
+                            } else {
+                                skip.saturating_sub(art_height)
+                            },
+                            0,
+                        ))
                         .style(style)
                         .alignment(if pinned {
                             ratatui::layout::Alignment::Left
@@ -3713,14 +3782,7 @@ fn render_album_art_grid(
             }
             y += h;
         }
-        render_scrollbar(
-            frame,
-            col_area,
-            band_y(bands),
-            usize::from(y - inner.y),
-            band_y(first),
-            None,
-        );
+        render_scrollbar(frame, col_area, band_y(bands), viewport, line, None);
         return;
     }
     // Artwork cards share their height with pointer hit-testing.
@@ -4717,8 +4779,8 @@ fn render_confirm_dialog(frame: &mut Frame, state: &AppState, dialog: &ConfirmDi
 
     // Button row at bottom of inner area
     let btn_y = inner.y + inner.height.saturating_sub(1);
-    let yes_text = "  Yes  ";
-    let no_text = "  No  ";
+    let yes_text = format!("  {}  ", dialog.on_confirm.label());
+    let no_text = "  Cancel  ";
     let yes_x = inner.x + 1;
     let no_x = yes_x + yes_text.len() as u16 + 2;
 

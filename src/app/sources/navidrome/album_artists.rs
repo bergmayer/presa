@@ -80,13 +80,13 @@ pub(crate) fn reconcile(state: &mut AppState, events: &mpsc::Sender<Event>) {
         });
         return;
     }
-    let mbid = state
+    let cached_artist = state
         .library
         .artists
         .iter()
         .chain(&state.library.track_artists)
         .find(|item| item.rating_key == artist)
-        .and_then(|item| item.music_brainz_id.clone());
+        .cloned();
     let session = session.clone();
     state.sources.album_artists = Some(Related {
         generation: state.library_generation,
@@ -98,7 +98,12 @@ pub(crate) fn reconcile(state: &mut AppState, events: &mpsc::Sender<Event>) {
     let tx = events.clone();
     effects::spawn(state, events, "album-artists", async move {
         let document = crate::app::handlers::helpers::biography::load_navidrome(
-            &session, &artist, &name, mbid, generation, &tx,
+            &session,
+            &artist,
+            &name,
+            cached_artist.as_ref(),
+            generation,
+            &tx,
         )
         .await
         .unwrap_or_else(|error| Biography {

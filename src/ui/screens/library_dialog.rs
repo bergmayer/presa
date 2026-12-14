@@ -180,10 +180,10 @@ pub fn render(frame: &mut Frame, state: &RenderState) {
                         crate::app::sources::LibraryChoice::Navidrome { .. }
                     ) =>
                 {
-                    "Changes the account label in Textamp. Server library names are managed on the server."
+                    "Changes the account label in Presa. Server library names are managed on the server."
                 }
                 Some(OptionAction::Rename) => {
-                    "Changes the name shown in Textamp. The music folder stays in place."
+                    "Changes the name shown in Presa. The music folder stays in place."
                 }
                 Some(OptionAction::Connection) => {
                     "Edit the saved server address and sign-in. Changes are checked before saving."
@@ -192,7 +192,7 @@ pub fn render(frame: &mut Frame, state: &RenderState) {
                     "Show or hide analysis and discovery features for this library. Existing analysis is kept."
                 }
                 Some(OptionAction::AudioMuse) => {
-                    "Connect an AudioMuse analysis server for this library. Textamp reads existing analysis."
+                    "Connect an AudioMuse analysis server for this library. Presa reads existing analysis."
                 }
                 Some(OptionAction::Rescan)
                     if crate::app::sources::cache::running(&options.choice, state) =>
@@ -214,10 +214,10 @@ pub fn render(frame: &mut Frame, state: &RenderState) {
                         crate::app::sources::LibraryChoice::Navidrome { .. }
                     ) =>
                 {
-                    "Remove the entire account and its libraries from Textamp. Server music and playlists are kept."
+                    "Remove the entire account and its libraries from Presa. Server music and playlists are kept."
                 }
                 Some(OptionAction::Remove) => {
-                    "Remove this library from Textamp. Music files are kept."
+                    "Remove this library from Presa. Music files are kept."
                 }
                 _ => "Return to the library list. Changes already applied are saved.",
             };

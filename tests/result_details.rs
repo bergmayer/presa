@@ -1,15 +1,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     Action, AppState,
     action::{BrowseAction, QueueAction, SearchAction},
     handlers::{key_input, mouse_input},
-    state::{SearchFocus, SearchTab, SimilarMode, View},
+    state::{SearchFocus, SimilarMode, View},
 };
-use textamp::{
+use presa::{
     config::Config,
     library::models::{SearchResults, Track},
 };
+use ratatui::{Terminal, backend::TestBackend};
 
 fn tracks() -> Vec<Track> {
     serde_json::from_value(serde_json::json!([
@@ -30,7 +30,7 @@ fn draw(state: &mut AppState, label: &str, width: u16, height: u16) {
     state.terminal_height = height;
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     let text: String = terminal
         .backend()
@@ -43,7 +43,7 @@ fn draw(state: &mut AppState, label: &str, width: u16, height: u16) {
     if width >= 100 {
         assert!(text.contains("Second Artist"));
     }
-    if let Ok(dir) = std::env::var("TEXTAMP_SETTINGS_PREVIEW_DIR") {
+    if let Ok(dir) = std::env::var("PRESA_SETTINGS_PREVIEW_DIR") {
         let cells:Vec<_>=terminal.backend().buffer().content.iter().map(|c|serde_json::json!({"s":c.symbol(),"fg":format!("{:?}",c.fg),"bg":format!("{:?}",c.bg)})).collect();
         std::fs::write(
             std::path::Path::new(&dir).join(format!("{label}-{width}x{height}.json")),
@@ -65,10 +65,10 @@ fn assert_following(actions: &[Action]) {
 }
 #[tokio::test]
 async fn search_selection_opens_the_actual_library_detail_without_playing() {
-    for tab in [SearchTab::Tracks, SearchTab::Global] {
+    {
         let mut state = AppState::new();
         state.popups.set_search_active(true);
-        state.search.tab = tab;
+
         state.search.query = "Second".into();
         state.search.focus = SearchFocus::Results;
         state.search.results = Some(SearchResults {
@@ -77,16 +77,16 @@ async fn search_selection_opens_the_actual_library_detail_without_playing() {
         });
         state.list_state.search_item_index = 1;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let actions = textamp::app::handlers::dispatch_search::dispatch(
+        let actions = presa::app::handlers::dispatch_search::dispatch(
             &tx,
             SearchAction::SelectSearchResult,
             &mut state,
         )
         .unwrap();
         assert!(
-            matches!(actions.as_slice(), [Action::Settings(textamp::app::action::SettingsAction::RememberSearchResult(result)), Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:textamp::app::library_details::Destination::Track})] if result.key == "second" && track.rating_key=="second")
+            matches!(actions.as_slice(), [Action::Settings(presa::app::action::SettingsAction::RememberSearchResult(result)), Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:presa::app::library_details::Destination::Track})] if result.key == "second" && track.rating_key=="second")
         );
-        let Action::Settings(textamp::app::action::SettingsAction::RememberSearchResult(result)) =
+        let Action::Settings(presa::app::action::SettingsAction::RememberSearchResult(result)) =
             &actions[0]
         else {
             panic!("expected a saved result");
@@ -100,14 +100,14 @@ async fn search_selection_opens_the_actual_library_detail_without_playing() {
             key(&mut state, KeyCode::Enter).as_slice(),
             [Action::Search(SearchAction::SelectSearchResult)]
         ));
-        let actions = textamp::app::handlers::dispatch_search::dispatch(
+        let actions = presa::app::handlers::dispatch_search::dispatch(
             &tx,
             SearchAction::SelectSearchResult,
             &mut state,
         )
         .unwrap();
         assert!(
-            matches!(actions.as_slice(), [Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:textamp::app::library_details::Destination::Track})] if track.rating_key=="second")
+            matches!(actions.as_slice(), [Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:presa::app::library_details::Destination::Track})] if track.rating_key=="second")
         );
         assert!(state.search.query.is_empty());
         assert!(state.queue.tracks.is_empty());
@@ -122,7 +122,7 @@ fn similar_selection_opens_the_actual_track_detail_without_playing() {
     state.list_state.similar_index = 1;
     let actions = key(&mut state, KeyCode::Enter);
     assert!(
-        matches!(actions.as_slice(),[Action::Browse(textamp::app::action::BrowseAction::OpenDetailsInLibrary{track,destination:textamp::app::library_details::Destination::Track})] if track.rating_key=="second")
+        matches!(actions.as_slice(),[Action::Browse(presa::app::action::BrowseAction::OpenDetailsInLibrary{track,destination:presa::app::library_details::Destination::Track})] if track.rating_key=="second")
     );
     assert!(state.queue.tracks.is_empty());
 }
@@ -135,17 +135,17 @@ fn queue_enter_opens_library_track_details_without_changing_playback() {
     assert!(matches!(
         key(&mut state, KeyCode::Enter).as_slice(),
         [Action::Browse(BrowseAction::OpenDetailsInLibrary {
-            destination: textamp::app::library_details::Destination::Track,
+            destination: presa::app::library_details::Destination::Track,
             ..
         })]
     ));
 }
 
 fn browse_state() -> AppState {
-    use textamp::app::sources::{ActiveSource, navidrome::Session};
-    use textamp::app::state::{BrowseColumn, BrowseItem};
+    use presa::app::sources::{ActiveSource, navidrome::Session};
+    use presa::app::state::{BrowseColumn, BrowseItem};
     let mut state = AppState::new();
-    let source = textamp::navidrome::Source {
+    let source = presa::navidrome::Source {
         id: "details-fixture".into(),
         name: "Fixture".into(),
         url: "http://example.invalid".into(),
@@ -153,7 +153,7 @@ fn browse_state() -> AppState {
         libraries: vec![],
     };
     state.sources.active = ActiveSource::Navidrome(Box::new(Session {
-        client: textamp::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
+        client: presa::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
         source,
         extensions: Default::default(),
     }));
@@ -184,7 +184,7 @@ fn browse_state() -> AppState {
 
 #[test]
 fn related_details_reuse_one_column_and_keep_parent_and_ranked_playback() {
-    use textamp::app::sonic_details;
+    use presa::app::sonic_details;
     let mut state = browse_state();
     assert!(key(&mut state, KeyCode::Enter).is_empty());
     assert!(!state.palette.open);
@@ -260,13 +260,13 @@ fn related_details_mouse_opens_replaces_and_closes_only_child() {
     };
     assert!(mouse_input::handle_mouse(event, &mut state).is_empty());
     assert_eq!(
-        textamp::app::sonic_details::visible(&state).unwrap().tracks[0].rating_key,
+        presa::app::sonic_details::visible(&state).unwrap().tracks[0].rating_key,
         "third"
     );
     assert!(!state.palette.open);
     let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
     terminal
-        .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+        .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
         .unwrap();
     let close = state
         .hit_regions
@@ -289,7 +289,7 @@ fn related_details_mouse_opens_replaces_and_closes_only_child() {
 
 #[test]
 fn jump_commands_target_queue_search_related_and_playback_fallback() {
-    use textamp::app::{action::BrowseAction, command_palette};
+    use presa::app::{action::BrowseAction, command_palette};
     let mut tracks = tracks();
     for t in &mut tracks {
         t.grandparent_rating_key = Some(format!("{}-artist", t.rating_key));
@@ -298,7 +298,7 @@ fn jump_commands_target_queue_search_related_and_playback_fallback() {
     let mut state = browse_state();
     state.queue.tracks = tracks.clone();
     state.queue.index = Some(0);
-    state.set_playback_mode(textamp::app::state::PlaybackMode::Queue);
+    state.set_playback_mode(presa::app::state::PlaybackMode::Queue);
     for (view, search, expected) in [
         (View::Queue, false, "second"),
         (View::Queue, true, "third"),
@@ -308,7 +308,7 @@ fn jump_commands_target_queue_search_related_and_playback_fallback() {
         state.view = view;
         state.popups.set_search_active(search);
         state.list_state.queue_index = 1;
-        state.search.tab = SearchTab::Tracks;
+
         state.search.results = Some(SearchResults {
             tracks: tracks.clone(),
             ..Default::default()
@@ -325,7 +325,7 @@ fn jump_commands_target_queue_search_related_and_playback_fallback() {
         let actions = command_palette::run(cmd, &mut state);
         assert!(
             matches!(actions.as_slice(), [Action::Browse(BrowseAction::OpenDetailsInLibrary {
-            track, destination: textamp::app::library_details::Destination::Track
+            track, destination: presa::app::library_details::Destination::Track
         })] if track.rating_key == expected),
             "{view:?} {search}: {actions:?}"
         );
@@ -342,15 +342,14 @@ fn jump_commands_target_queue_search_related_and_playback_fallback() {
         .unwrap()
         .command;
     assert!(
-        matches!(command_palette::run(cmd,&mut state).as_slice(), [Action::Browse(BrowseAction::OpenDetailsInLibrary { track, destination: textamp::app::library_details::Destination::Track })] if track.rating_key == "second")
+        matches!(command_palette::run(cmd,&mut state).as_slice(), [Action::Browse(BrowseAction::OpenDetailsInLibrary { track, destination: presa::app::library_details::Destination::Track })] if track.rating_key == "second")
     );
     assert_eq!(state.queue.index, Some(0));
 }
 
 #[tokio::test]
 async fn related_track_jump_rebuilds_ancestors_and_back_restores_the_previous_view() {
-    use std::sync::Arc;
-    use textamp::{
+    use presa::{
         app::{
             action::{BrowseAction, MillerAction},
             handlers::{dispatch_browse, dispatch_miller},
@@ -360,6 +359,7 @@ async fn related_track_jump_rebuilds_ancestors_and_back_restores_the_previous_vi
         audio::AudioPlayer,
         library::models::{Album, Artist},
     };
+    use std::sync::Arc;
     let mut state = browse_state();
     let album = Album {
         rating_key: "related-album".into(),

@@ -1,21 +1,21 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::action::SettingsAction;
-use textamp::app::handlers::{dispatch_settings, key_input, mouse_input};
-use textamp::app::sources::{
+use presa::app::action::SettingsAction;
+use presa::app::handlers::{dispatch_settings, key_input, mouse_input};
+use presa::app::sources::{
     ActiveSource, audiomuse,
     navidrome::{Session, commands::CollectionKind},
 };
-use textamp::app::state::{
+use presa::app::state::{
     BrowseCategory, CategoryRow, InputDialog, InputDialogAction, SettingsFocus, SettingsSection,
     SidebarSection, View,
 };
-use textamp::app::{Action, AppState};
-use textamp::audiomuse::Feature;
-use textamp::config::Config;
+use presa::app::{Action, AppState};
+use presa::audiomuse::Feature;
+use presa::config::Config;
+use ratatui::{Terminal, backend::TestBackend};
 
 fn nav_state() -> AppState {
-    let source = textamp::navidrome::Source {
+    let source = presa::navidrome::Source {
         id: "fixture".into(),
         name: "Music".into(),
         url: "http://example.invalid".into(),
@@ -23,14 +23,14 @@ fn nav_state() -> AppState {
         libraries: vec![],
     };
     let session = Session {
-        client: textamp::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
+        client: presa::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
         source,
         extensions: Default::default(),
     };
     let mut state = AppState::new();
     state.sources.audiomuse.connections.insert(
         audiomuse::key(&session),
-        textamp::audiomuse::Connection {
+        presa::audiomuse::Connection {
             url: "http://example.invalid".into(),
             username: "listener".into(),
             server: "Navidrome".into(),
@@ -38,7 +38,7 @@ fn nav_state() -> AppState {
     );
     state.sources.active = ActiveSource::Navidrome(Box::new(session));
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.focus = SettingsFocus::Content;
     state
 }
@@ -71,7 +71,7 @@ fn sidebar_shows_navigation_controls_and_disclosure_headings() {
         let mut terminal = Terminal::new(TestBackend::new(160, 70)).unwrap();
         terminal
             .draw(|frame| {
-                state.apply_render_feedback(textamp::ui::render(frame, &state));
+                state.apply_render_feedback(presa::ui::render(frame, &state));
             })
             .unwrap();
         let region = state.hit_regions.category_column.as_ref().unwrap();
@@ -80,12 +80,13 @@ fn sidebar_shows_navigation_controls_and_disclosure_headings() {
             .map(|x| buffer[(x, region.area.y)].symbol())
             .collect();
         assert!(
-            border.contains("◧ Library") && border.contains('‹'),
+            border.contains('◧') && border.contains("Library"),
             "{border}"
         );
+        assert!(!border.contains('‹'), "{border}");
         assert_eq!(state.hit_regions.sidebar_toggle.unwrap().y, region.area.y);
-        assert_eq!(state.hit_regions.sidebar_back.unwrap().y, region.area.y);
-        let sidebar = textamp::app::sidebar::sidebar(&state);
+        assert!(state.hit_regions.sidebar_back.is_none());
+        let sidebar = presa::app::sidebar::sidebar(&state);
         for (index, row) in state.category_rows().iter().enumerate() {
             if let CategoryRow::Header(label) = row {
                 let y = region.inner.y + index as u16;
@@ -95,7 +96,7 @@ fn sidebar_shows_navigation_controls_and_disclosure_headings() {
                 assert!(line.contains(*label), "{provider}: {line}");
                 assert_eq!(
                     line.contains('▾'),
-                    textamp::app::sidebar::allows_disclosure(&sidebar, label),
+                    presa::app::sidebar::allows_disclosure(&sidebar, label),
                     "{provider}: {line}"
                 );
             }
@@ -114,7 +115,7 @@ fn saved_audiomuse_features_render_after_startup_without_a_loaded_analysis_index
     };
     let config: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
     let mut state = AppState::new();
-    textamp::app::sources::manager::initialize(&mut state, &config);
+    presa::app::sources::manager::initialize(&mut state, &config);
     state.sources.active = ActiveSource::Navidrome(Box::new(session));
     state.view = View::Browse;
     assert!(state.sources.audiomuse.snapshot.is_none());
@@ -131,7 +132,7 @@ fn saved_audiomuse_features_render_after_startup_without_a_loaded_analysis_index
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal
         .draw(|frame| {
-            textamp::ui::render(frame, &state);
+            presa::ui::render(frame, &state);
         })
         .unwrap();
     let text: String = terminal
@@ -141,7 +142,7 @@ fn saved_audiomuse_features_render_after_startup_without_a_loaded_analysis_index
         .iter()
         .map(|c| c.symbol())
         .collect();
-    let commands = textamp::app::sources::navidrome::commands::entries(&state);
+    let commands = presa::app::sources::navidrome::commands::entries(&state);
     for feature in Feature::ALL {
         assert!(
             text.contains(if feature == Feature::Describe {
@@ -160,32 +161,32 @@ fn saved_audiomuse_features_render_after_startup_without_a_loaded_analysis_index
                 )))
         );
         assert_eq!(commands.iter().any(|entry| matches!(entry.command,
-            textamp::app::state::PaletteCommandKind::Navidrome(
-                textamp::app::sources::navidrome::commands::Command::Collection(CollectionKind::AudioMuse(f))
+            presa::app::state::PaletteCommandKind::Navidrome(
+                presa::app::sources::navidrome::commands::Command::Collection(CollectionKind::AudioMuse(f))
             ) if f == feature)), true);
     }
 }
 
 #[tokio::test]
 async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
-    use textamp::app::state::TextampSetting;
-    use textamp::services::external_search::SearchTarget;
+    use presa::app::state::PresaSetting;
+    use presa::services::external_search::SearchTarget;
     for provider in ["navidrome", "folder"] {
         let mut state = nav_state();
-        state.settings_state.section = SettingsSection::Textamp;
+        state.settings_state.section = SettingsSection::Presa;
         if provider == "folder" {
             state.sources.active = ActiveSource::Folder("fixture".into());
         }
-        state.settings_state.page = textamp::app::state::SettingsPage::Behavior;
-        let rows = state.textamp_settings();
+        state.settings_state.page = presa::app::state::SettingsPage::Behavior;
+        let rows = state.presa_settings();
         assert_eq!(
-            rows.contains(&TextampSetting::Transcode),
+            rows.contains(&PresaSetting::Transcode),
             provider != "folder"
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 80)).unwrap();
         terminal
             .draw(|frame| {
-                state.apply_render_feedback(textamp::ui::render(frame, &state));
+                state.apply_render_feedback(presa::ui::render(frame, &state));
             })
             .unwrap();
         let text: String = terminal
@@ -200,7 +201,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         let mut config = Config::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
 
-        let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+        let mut audio = presa::audio::AudioPlayer::new_without_audio();
         for target in [
             SearchTarget::AppleMusic,
             SearchTarget::Spotify,
@@ -208,7 +209,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         ] {
             state.settings_state.item_index = rows
                 .iter()
-                .position(|row| *row == TextampSetting::ExternalSearch(target))
+                .position(|row| *row == PresaSetting::ExternalSearch(target))
                 .unwrap();
             let actions = dispatch_settings::dispatch(
                 &tx,
@@ -231,7 +232,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         }
         let youtube = rows
             .iter()
-            .position(|r| *r == TextampSetting::ExternalSearch(SearchTarget::YouTube))
+            .position(|r| *r == PresaSetting::ExternalSearch(SearchTarget::YouTube))
             .unwrap();
         assert_eq!(
             state.settings_state.item_index,
@@ -241,15 +242,15 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         terminal = Terminal::new(TestBackend::new(70, 14)).unwrap();
         terminal
             .draw(|frame| {
-                state.apply_render_feedback(textamp::ui::render(frame, &state));
+                state.apply_render_feedback(presa::ui::render(frame, &state));
             })
             .unwrap();
-        let region = state.hit_regions.settings_textamp.clone().unwrap();
+        let region = state.hit_regions.settings_presa.clone().unwrap();
         assert!(!region.rows.is_empty());
         let (rect, index) = *region
             .rows
             .iter()
-            .find(|(_, i)| rows[*i] == TextampSetting::ExternalSearch(SearchTarget::AppleMusic))
+            .find(|(_, i)| rows[*i] == PresaSetting::ExternalSearch(SearchTarget::AppleMusic))
             .unwrap();
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -264,13 +265,13 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
         assert_eq!(state.settings_state.item_index, index);
         terminal
             .draw(|frame| {
-                state.apply_render_feedback(textamp::ui::render(frame, &state));
+                state.apply_render_feedback(presa::ui::render(frame, &state));
             })
             .unwrap();
         assert_eq!(
             state
                 .hit_regions
-                .settings_textamp
+                .settings_presa
                 .as_ref()
                 .unwrap()
                 .scroll_offset,
@@ -299,7 +300,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
             &mut state,
             &config,
         );
-        assert!(state.scroll.settings_textamp.is_none());
+        assert!(state.scroll.settings_presa.is_none());
         let selected = state.settings_state.item_index;
         mouse_input::handle_mouse(
             MouseEvent {
@@ -309,7 +310,7 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
             &mut state,
         );
         assert_eq!(
-            state.scroll.settings_textamp,
+            state.scroll.settings_presa,
             Some(region.scroll_offset.saturating_sub(3))
         );
         assert_eq!(state.settings_state.item_index, selected);
@@ -330,9 +331,9 @@ async fn settings_rows_and_keyboard_actions_follow_the_active_provider() {
 
 #[test]
 fn palette_keeps_analysis_commands_and_omits_duplicate_catalog_destinations() {
-    use textamp::app::command_palette;
+    use presa::app::command_palette;
     let mut state = nav_state();
-    state.queue.tracks = vec![textamp::library::track::Track {
+    state.queue.tracks = vec![presa::library::track::Track {
         rating_key: "navidrome:fixture:song".into(),
         title: "Song".into(),
         ..Default::default()
@@ -411,16 +412,16 @@ async fn native_views_share_browse_and_visibility_persists_without_palette_short
     let rows = state.category_rows();
     assert_eq!(
         rows[0],
-        CategoryRow::Root(textamp::app::state::LibraryRoot::Artists)
+        CategoryRow::Root(presa::app::state::LibraryRoot::Artists)
     );
     assert_eq!(rows[1], CategoryRow::Header("Albums"));
     assert!(!rows.contains(&CategoryRow::Header("Navidrome")));
     let target = SidebarSection::Collection(CollectionKind::FavoriteArtists);
-    state.settings_state.page = textamp::app::state::SettingsPage::Sidebar;
+    state.settings_state.page = presa::app::state::SettingsPage::Sidebar;
     state.settings_state.item_index = state
-        .textamp_settings()
+        .presa_settings()
         .iter()
-        .position(|s| *s == textamp::app::state::TextampSetting::Sidebar(target))
+        .position(|s| *s == presa::app::state::PresaSetting::Sidebar(target))
         .unwrap();
     assert!(
         !state
@@ -438,7 +439,7 @@ async fn native_views_share_browse_and_visibility_persists_without_palette_short
     ));
     let (tx, _rx) = tokio::sync::mpsc::channel(10);
 
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let actions = dispatch_settings::dispatch(
         &tx,
         &mut config,
@@ -471,7 +472,7 @@ async fn native_views_share_browse_and_visibility_persists_without_palette_short
             ))
     );
     assert!(
-        !textamp::app::sources::navidrome::commands::entries(&state)
+        !presa::app::sources::navidrome::commands::entries(&state)
             .iter()
             .any(|entry| entry.label == "Favorite artists")
     );
@@ -501,20 +502,20 @@ fn small_settings_scroll_and_mouse_selection_preserve_the_viewport() {
     );
     assert_eq!(
         state.settings_state.item_index,
-        state.textamp_settings().len() - 1
+        state.presa_settings().len() - 1
     );
     state.settings_state.item_index = state
-        .textamp_settings()
+        .presa_settings()
         .iter()
-        .rposition(|setting| matches!(setting, textamp::app::state::TextampSetting::Theme(_)))
+        .rposition(|setting| matches!(setting, presa::app::state::PresaSetting::Theme(_)))
         .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(90, 14)).unwrap();
     terminal
         .draw(|frame| {
-            state.apply_render_feedback(textamp::ui::render(frame, &state));
+            state.apply_render_feedback(presa::ui::render(frame, &state));
         })
         .unwrap();
-    let region = state.hit_regions.settings_textamp.clone().unwrap();
+    let region = state.hit_regions.settings_presa.clone().unwrap();
     assert!(region.scroll_offset > 0);
     let (rect, index) = region.rows[0];
     let mouse = MouseEvent {
@@ -527,13 +528,13 @@ fn small_settings_scroll_and_mouse_selection_preserve_the_viewport() {
     assert_eq!(state.settings_state.item_index, index);
     terminal
         .draw(|frame| {
-            state.apply_render_feedback(textamp::ui::render(frame, &state));
+            state.apply_render_feedback(presa::ui::render(frame, &state));
         })
         .unwrap();
     assert_eq!(
         state
             .hit_regions
-            .settings_textamp
+            .settings_presa
             .as_ref()
             .unwrap()
             .scroll_offset,
@@ -561,13 +562,13 @@ fn small_settings_scroll_and_mouse_selection_preserve_the_viewport() {
         &config,
     );
     assert_eq!(state.settings_state.item_index, 0);
-    assert!(state.scroll.settings_textamp.is_none());
+    assert!(state.scroll.settings_presa.is_none());
     terminal
         .draw(|frame| {
-            state.apply_render_feedback(textamp::ui::render(frame, &state));
+            state.apply_render_feedback(presa::ui::render(frame, &state));
         })
         .unwrap();
-    let region = state.hit_regions.settings_textamp.as_ref().unwrap();
+    let region = state.hit_regions.settings_presa.as_ref().unwrap();
     let mouse = MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: region.inner.x,
@@ -575,7 +576,7 @@ fn small_settings_scroll_and_mouse_selection_preserve_the_viewport() {
         modifiers: KeyModifiers::NONE,
     };
     mouse_input::handle_mouse(mouse, &mut state);
-    assert_eq!(state.scroll.settings_textamp, Some(3));
+    assert_eq!(state.scroll.settings_presa, Some(3));
     assert_eq!(
         state.settings_state.item_index, 0,
         "wheel does not move keyboard focus"
@@ -604,7 +605,7 @@ fn search_dialogs_offer_search_and_storage_dialogs_still_offer_save() {
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let text: String = terminal
@@ -640,7 +641,7 @@ fn source_specific_choices_and_empty_groups_do_not_leave_unselectable_focus() {
     state.hidden_sections.push(BrowseCategory::Folders);
     state.browse_category = BrowseCategory::Folders;
     state.focus_category_column();
-    use textamp::app::state::LibraryRoot;
+    use presa::app::state::LibraryRoot;
     let mut expected = vec![CategoryRow::Root(LibraryRoot::Downloads)];
     if cfg!(target_os = "macos") {
         expected.push(CategoryRow::Root(LibraryRoot::Mp3Players));
@@ -686,16 +687,16 @@ fn right_reenters_audiomuse_search_results_while_enter_starts_a_new_search() {
                 .unwrap();
             state.category_column_focused = true;
             state.artist_nav =
-                textamp::app::state::BrowseNavigationState::with_root("Existing search", vec![]);
-            let tracks: Vec<textamp::library::models::Track> =
+                presa::app::state::BrowseNavigationState::with_root("Existing search", vec![]);
+            let tracks: Vec<presa::library::models::Track> =
                 serde_json::from_value(serde_json::json!([
                     {"ratingKey":"result-one", "title":"One"},
                     {"ratingKey":"result-two", "title":"Two"}
                 ]))
                 .unwrap();
-            state.artist_nav.columns[0] = textamp::app::state::BrowseColumn::new_with_tracks(
+            state.artist_nav.columns[0] = presa::app::state::BrowseColumn::new_with_tracks(
                 "Existing search",
-                textamp::app::state::BrowseItem::from_tracks(&tracks),
+                presa::app::state::BrowseItem::from_tracks(&tracks),
                 tracks,
             );
             state.artist_nav.columns[0].selected_index = 1;
@@ -750,7 +751,7 @@ fn right_reenters_audiomuse_search_results_while_enter_starts_a_new_search() {
 
 #[test]
 fn playlists_always_live_in_sidebar_and_legacy_grouping_is_ignored() {
-    use textamp::app::state::{BrowseColumn, BrowseItem, LibraryRoot, SettingsPage};
+    use presa::app::state::{BrowseColumn, BrowseItem, LibraryRoot, SettingsPage};
     let mut state = nav_state();
     state.library.playlists = std::sync::Arc::new(vec![serde_json::from_value(
         serde_json::json!({"ratingKey":"playlist","key":"/playlists/playlist","title":"My Playlist","type":"audio"}),
@@ -783,7 +784,7 @@ fn playlists_always_live_in_sidebar_and_legacy_grouping_is_ignored() {
     assert_eq!(state.browse_column_offset(), 1);
     assert!(
         !state
-            .textamp_settings_for(SettingsPage::Sidebar)
+            .presa_settings_for(SettingsPage::Sidebar)
             .iter()
             .any(|setting| format!("{setting:?}").contains("GroupPlaylists"))
     );
@@ -797,7 +798,7 @@ fn playlists_always_live_in_sidebar_and_legacy_grouping_is_ignored() {
 
 #[test]
 fn playlist_names_preserve_order_and_ignore_obsolete_disclosure_state() {
-    use textamp::app::sidebar::{self, SidebarGroup};
+    use presa::app::sidebar::{self, SidebarGroup};
     let mut state = nav_state();
     state.view = View::Browse;
     state.desktop_collapsed_sections = vec!["Mu Playlists".into()];
@@ -814,12 +815,12 @@ fn playlist_names_preserve_order_and_ignore_obsolete_disclosure_state() {
             })
             .collect(),
     );
-    state.station_nav.columns = vec![textamp::app::state::StationColumn::new(
+    state.station_nav.columns = vec![presa::app::state::StationColumn::new(
         None,
         "Radio".into(),
-        textamp::library::station::standard_stations(
+        presa::library::station::standard_stations(
             "nav-radio",
-            textamp::library::capabilities::NAVIDROME,
+            presa::library::capabilities::NAVIDROME,
         ),
     )];
     let rows = sidebar::visible_rows(&state);
@@ -918,12 +919,12 @@ fn terminal_playlist_filter_opens_the_matching_original_row() {
         &config,
     );
     assert!(actions.iter().any(|action| matches!(action,
-        Action::Miller(textamp::app::action::MillerAction::LoadPlaylistTracksForMiller { playlist_key, .. }) if playlist_key == "Second")));
+        Action::Miller(presa::app::action::MillerAction::LoadPlaylistTracksForMiller { playlist_key, .. }) if playlist_key == "Second")));
 }
 
 #[test]
 fn select_all_shortcuts_use_the_filtered_rows_in_the_focused_column() {
-    use textamp::app::state::{BrowseColumn, BrowseItem};
+    use presa::app::state::{BrowseColumn, BrowseItem};
     let config = Config::default();
     for modifier in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
         let mut state = nav_state();
@@ -945,7 +946,7 @@ fn select_all_shortcuts_use_the_filtered_rows_in_the_focused_column() {
         )];
         state.list_filter.active = true;
         state.list_filter.query = "ir".into();
-        state.list_filter.results = Some(textamp::services::ListFilterResults {
+        state.list_filter.results = Some(presa::services::ListFilterResults {
             matched_indices: vec![2, 0],
             total_matches: 2,
             has_more: false,

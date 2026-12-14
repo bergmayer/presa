@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 
 // Called on the app thread after the active theme's image has been rendered.
-unsigned int textamp_set_theme_icon(const unsigned char *bytes, size_t length) {
+unsigned int presa_set_theme_icon(const unsigned char *bytes, size_t length) {
     @autoreleasepool {
         if (![NSThread isMainThread] || !bytes || !length) return 0;
         NSData *data = [NSData dataWithBytes:bytes length:length];
@@ -18,7 +18,7 @@ unsigned int textamp_set_theme_icon(const unsigned char *bytes, size_t length) {
     }
 }
 
-unsigned int textamp_system_theme_colors(float *rgba) {
+unsigned int presa_system_theme_colors(float *rgba) {
     @autoreleasepool {
         if (![NSThread isMainThread] || !NSApp || !rgba) return 0;
         [NSApp.effectiveAppearance performAsCurrentDrawingAppearance:^{
@@ -43,7 +43,7 @@ unsigned int textamp_system_theme_colors(float *rgba) {
     }
 }
 
-unsigned int textamp_platform_modal_active(void) {
+unsigned int presa_platform_modal_active(void) {
     if (![NSThread isMainThread]) return 1;
     if (NSApp.modalWindow) return 1;
     for (NSWindow *window in NSApp.windows) {

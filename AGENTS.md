@@ -1,4 +1,4 @@
-# Textamp Project Instructions
+# Presa Project Instructions
 
 ## Build and verification
 
@@ -25,8 +25,8 @@ it reuses the development/test feature graph and the existing Preview bundle.
 Do not perform optimized builds for routine previews. Build optimized artifacts
 when explicitly requested for release, distribution, installation of a release
 build, or optimization/performance verification. Release verification uses
-`cargo build --release --bin textamp` and, for desktop delivery,
-`cargo build --release --features desktop --bin textamp`.
+`cargo build --release --bin presa` and, for desktop delivery,
+`cargo build --release --features desktop --bin presa`.
 
 For documentation or build-workflow-only changes, validate the edited documents,
 configuration and scripts directly; a full application rebuild/test cycle is not
@@ -42,7 +42,7 @@ Direct executable/native interaction checks must also set all four XDG paths. Li
 use the dedicated loopback fixture, never a personal music server. Audio tests
 use `DummyBackend` or explicitly opt into native hardware.
 
-The optional development desktop target is `cargo build --features desktop-tests --bin textamp`.
+The optional development desktop target is `cargo build --features desktop-tests --bin presa`.
 Keep the default TUI build and behavior intact when changing shared code.
 
 ## Build artifact hygiene
@@ -94,6 +94,11 @@ not depend on GPUI, Ratatui or native windowing APIs. Test domain changes withou
 enabling desktop features as well as through the affected frontend. Pure windowing, animation,
 layout and platform controls may remain frontend-specific. Verify interaction
 behavior in both frontends and document any concrete capability limitation.
+
+Corresponding GUI and TUI dialogs must open in the same place and follow the
+same progression as input, results and focus change. Share presentation rules
+for placement, size and control visibility. When either frontend changes a
+dialog, check its counterpart and cover the transition with a focused test.
 
 ### iOS and Android parity
 
@@ -179,7 +184,7 @@ support both mouse and arrows; opening it must not switch libraries or play.
 
 ## Architecture
 
-Textamp retains its complete terminal frontend and has an optional GPUI desktop frontend. Supported sources are Subsonic/Navidrome,
+Presa retains its complete terminal frontend and has an optional GPUI desktop frontend. Supported sources are Subsonic/Navidrome,
 local folders and WebDAV, with optional AudioMuse analysis.
 
 ```text
@@ -230,7 +235,7 @@ to individual libraries, alongside metadata and analysis caches.
 Artwork rendering and default album-column visibility are per library; restore
 both on source switches and show the active library in Artwork settings. Legacy
 global values are fallback defaults. The downloaded image cache is per library.
-Sidebar visibility belongs in Textamp settings. Theme artwork uses the active
+Sidebar visibility belongs in Presa settings. Theme artwork uses the active
 theme unless a different theme row has content focus. Cache sizes are measured
 on disk per library (including AudioMuse), not estimated from in-memory structs.
 
@@ -252,24 +257,31 @@ part of a cache scan or replace a complete tree with a partial failed scan. Fail
 caches, not offline music downloads.
 
 Honor XDG overrides before platform defaults. macOS configuration, credentials and
-logs default to `~/Library/Application Support/textamp`; caches to
-`~/Library/Caches/textamp`. Credentials are separate private files. Do not print
+logs default to `~/Library/Application Support/presa`; caches to
+`~/Library/Caches/presa`. Credentials are separate private files. Do not print
 secrets, alter personal credentials during tests, or delete music when removing
 an account/library.
 
 ## Installation
 
+Update Presa in place on every platform. Preserve the existing app data,
+including accounts, credentials and preferences. Routine installs must not
+archive the previous app bundle, export settings or create device backups.
+
 When asked to update the installed macOS build, verify and replace
-`~/Applications/Textamp.app` with the self-contained desktop-enabled `textamp`
+`~/Applications/Presa.app` with the self-contained desktop-enabled `presa`
 bundle. Preserve the standalone cross-platform TUI build. The installed bundle
 supports `--gui`, `--text` and `--terminal`; do not install a second independent
 GUI or external-terminal launcher. Remove verified superseded installations only
 after the replacement works. Do not commit or publish without instruction.
 
-On a personal iPhone or iPad, update Textamp in place. Before installing, make
-a private device-specific backup of the saved library configuration and its
-credential files. Read those files back after installation and verify that the
-library records survived. Keep the backup until verification succeeds. Never
-uninstall Textamp or use container replacement to install a build or clean up
+On a personal iPhone or iPad, update Presa in place and confirm it launches.
+Skip backups and configuration or credential exports for routine installs. Never
+uninstall Presa or use container replacement to install a build or clean up
 test data. Run automated fixture tests in the simulator or under a separate
 test app bundle identifier on hardware.
+
+For physical iOS and iPadOS installs of `local.textamp.ios`, use the existing
+Presa signing setup on this Mac. Pass `DEVELOPMENT_TEAM=2T9LB27UWT` and
+`CODE_SIGN_STYLE=Automatic` to Xcode without forcing a signing identity.
+Follow the [physical device installation steps](docs/IOS.md#physical-device-installation).

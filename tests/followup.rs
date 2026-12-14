@@ -1,19 +1,19 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use std::time::Duration;
-use textamp::app::action::QueueAction;
-use textamp::app::dispatch::handle_core_event;
-use textamp::app::event::RadioEvent;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::state::{
+use presa::app::action::QueueAction;
+use presa::app::dispatch::handle_core_event;
+use presa::app::event::RadioEvent;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::state::{
     ActiveStation, BrowseCategory, BrowseColumn, BrowseItem, PlaybackMode, View,
 };
-use textamp::app::tasks::{TaskLease, TaskSession};
-use textamp::app::{Action, AppState, Event};
+use presa::app::tasks::{TaskLease, TaskSession};
+use presa::app::{Action, AppState, Event};
+use ratatui::{Terminal, backend::TestBackend};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-fn track(key: &str) -> textamp::library::models::Track {
+fn track(key: &str) -> presa::library::models::Track {
     serde_json::from_value(serde_json::json!({"ratingKey": key, "title": key})).unwrap()
 }
 
@@ -40,7 +40,7 @@ async fn background_panics_reach_the_event_loop() {
     let session = TaskSession::new(tx);
     session
         .run(async {
-            let task = textamp::app::tasks::spawn(async { panic!("intentional worker failure") });
+            let task = presa::app::tasks::spawn(async { panic!("intentional worker failure") });
             assert!(task.await.unwrap_err().is_panic());
         })
         .await;
@@ -71,7 +71,7 @@ fn rendering_is_read_only_and_click_preserves_the_viewport() {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut feedback = None;
     terminal
-        .draw(|frame| feedback = Some(textamp::ui::render(frame, &state)))
+        .draw(|frame| feedback = Some(presa::ui::render(frame, &state)))
         .unwrap();
     assert!(state.hit_regions.miller_columns.is_none());
     assert!(state.marquee.selection_key.is_empty());
@@ -93,7 +93,7 @@ fn rendering_is_read_only_and_click_preserves_the_viewport() {
     );
     let pinned = state.scroll.browse;
     terminal
-        .draw(|frame| feedback = Some(textamp::ui::render(frame, &state)))
+        .draw(|frame| feedback = Some(presa::ui::render(frame, &state)))
         .unwrap();
     state.apply_render_feedback(feedback.take().unwrap());
     let after = terminal.backend().buffer();
@@ -121,9 +121,9 @@ async fn radio_conversion_and_undo_preserve_current_track_and_station() {
     state.set_playback_mode(PlaybackMode::Radio);
     state.radio.tracks = vec![track("first"), track("second")];
     state.radio.track_index = Some(1);
-    state.radio.refill = textamp::app::state::RadioRefill::Prefetching;
+    state.radio.refill = presa::app::state::RadioRefill::Prefetching;
     state.radio.active_station = Some(ActiveStation {
-        source: textamp::library::models::RadioSource::Station("station".into()),
+        source: presa::library::models::RadioSource::Station("station".into()),
         title: "Station".into(),
     });
     state.queue.undo_snapshot = Some(state.convert_radio_to_queue("reorder"));
@@ -131,11 +131,11 @@ async fn radio_conversion_and_undo_preserve_current_track_and_station() {
     assert!(state.radio.tracks.is_empty());
     state.queue.tracks.reverse();
     let (tx, _rx) = mpsc::channel(8);
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::UndoLastRemix,
         &mut state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
     )
     .unwrap();
     assert_eq!(state.playback_mode, PlaybackMode::Radio);
@@ -152,7 +152,7 @@ async fn radio_conversion_and_undo_preserve_current_track_and_station() {
     );
     assert!(state.queue.tracks.is_empty());
     assert!(
-        state.radio.refill == textamp::app::state::RadioRefill::Idle,
+        state.radio.refill == presa::app::state::RadioRefill::Idle,
         "undo must not resurrect a cancelled in-flight refill"
     );
 }
@@ -167,7 +167,7 @@ fn old_station_results_cannot_interrupt_a_new_queue_and_empty_station_nav_is_saf
     state.queue.index = Some(0);
     let event = || RadioEvent::StationTracksLoaded {
         station: ActiveStation {
-            source: textamp::library::models::RadioSource::Station("station".into()),
+            source: presa::library::models::RadioSource::Station("station".into()),
             title: "Station".into(),
         },
         tracks: vec![track("radio")],
@@ -200,12 +200,12 @@ async fn queue_moves_preserve_block_order_playing_track_and_boundaries() {
     state.list_state.queue_index = 2;
     let (tx, _rx) = mpsc::channel(8);
 
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     for action in [
         QueueAction::MoveSelectedTracksUp,
         QueueAction::MoveSelectedTracksUp,
     ] {
-        textamp::app::handlers::dispatch_queue::dispatch(&tx, action, &mut state, &mut audio)
+        presa::app::handlers::dispatch_queue::dispatch(&tx, action, &mut state, &mut audio)
             .unwrap();
         let keys: Vec<_> = state
             .queue
@@ -216,7 +216,7 @@ async fn queue_moves_preserve_block_order_playing_track_and_boundaries() {
         assert_eq!(keys, ["b", "c", "a", "d", "e"]);
         assert_eq!(state.current_track().unwrap().rating_key, "c");
     }
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::MoveSelectedTracksDown,
         &mut state,
@@ -225,9 +225,9 @@ async fn queue_moves_preserve_block_order_playing_track_and_boundaries() {
     .unwrap();
     assert_eq!(state.queue.tracks[2].rating_key, "c");
     assert_eq!(state.current_track().unwrap().rating_key, "c");
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
-        QueueAction::MoveQueueTrack { from: 2, to: 4 },
+        QueueAction::ReorderSelection { from: 2, to: 5 },
         &mut state,
         &mut audio,
     )
@@ -242,16 +242,16 @@ async fn backing_out_of_station_navigation_does_not_cancel_active_radio_refill()
     state.set_playback_mode(PlaybackMode::Radio);
     state.radio.tracks = vec![track("first")];
     state.radio.track_index = Some(0);
-    state.radio.refill = textamp::app::state::RadioRefill::Prefetching;
+    state.radio.refill = presa::app::state::RadioRefill::Prefetching;
     let playback_generation = state.radio_generation;
     let old_navigation = state.station_navigation_generation;
     let (tx, _rx) = mpsc::channel(8);
 
-    textamp::app::handlers::dispatch_radio::dispatch(
+    presa::app::handlers::dispatch_radio::dispatch(
         &tx,
-        textamp::app::action::RadioAction::NavigateStationsBack,
+        presa::app::action::RadioAction::NavigateStationsBack,
         &mut state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
     )
     .unwrap();
     assert_eq!(state.radio_generation, playback_generation);
@@ -271,7 +271,10 @@ async fn backing_out_of_station_navigation_does_not_cancel_active_radio_refill()
     );
     assert!(state.station_nav.columns.is_empty());
     let refill = RadioEvent::RadioTracksLoaded {
-        result: Ok(vec![track("second")]),
+        result: Ok(vec![presa::library::models::Track {
+            parent_rating_key: Some("second-album".into()),
+            ..track("second")
+        }]),
         time_travel_index: None,
     };
     handle_core_event(
@@ -284,7 +287,7 @@ async fn backing_out_of_station_navigation_does_not_cancel_active_radio_refill()
         &tx,
     );
     assert_eq!(state.radio.tracks.len(), 2);
-    assert!(state.radio.refill == textamp::app::state::RadioRefill::Idle);
+    assert!(state.radio.refill == presa::app::state::RadioRefill::Idle);
 }
 
 #[tokio::test]
@@ -296,7 +299,7 @@ async fn accepted_blocking_work_survives_session_cancel_and_has_a_bounded_drain(
     let worker_completed = completed.clone();
     session
         .run(async {
-            textamp::app::tasks::spawn_blocking(move || {
+            presa::app::tasks::spawn_blocking(move || {
                 let _ = started_tx.send(());
                 release_rx.recv().unwrap();
                 worker_completed.store(true, std::sync::atomic::Ordering::Release);
@@ -305,30 +308,28 @@ async fn accepted_blocking_work_survives_session_cancel_and_has_a_bounded_drain(
         .await;
     started_rx.await.unwrap();
     drop(session);
-    assert!(!textamp::app::tasks::finish_blocking(Duration::from_millis(20)).await);
+    assert!(!presa::app::tasks::finish_blocking(Duration::from_millis(20)).await);
     release_tx.send(()).unwrap();
-    assert!(textamp::app::tasks::finish_blocking(Duration::from_secs(1)).await);
+    assert!(presa::app::tasks::finish_blocking(Duration::from_secs(1)).await);
     assert!(completed.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[test]
 fn queue_drag_rotation_matches_documented_order_for_every_small_move() {
-    use textamp::app::state::QueueState;
     for from in 0..7 {
         for to in 0..7 {
             for playing in 0..5 {
                 let original = ["a", "b", "c", "d", "e"];
                 let mut expected = original.to_vec();
-                if from < expected.len() && from != to {
+                if from < expected.len() && to <= expected.len() && from != to {
                     let item = expected.remove(from);
-                    expected.insert(to.min(expected.len()), item);
+                    expected.insert(to - usize::from(from < to), item);
                 }
-                let mut queue = QueueState {
-                    tracks: original.into_iter().map(track).collect(),
-                    index: Some(playing),
-                    ..Default::default()
-                };
-                queue.move_track(from, to);
+                let mut state = AppState::new();
+                state.queue.tracks = original.into_iter().map(track).collect();
+                state.queue.index = Some(playing);
+                presa::app::queue_edit::reorder(&mut state, from, to);
+                let queue = state.queue;
                 let keys: Vec<_> = queue
                     .tracks
                     .iter()
@@ -346,20 +347,20 @@ fn queue_drag_rotation_matches_documented_order_for_every_small_move() {
 
 #[tokio::test]
 async fn clear_queue_undo_restores_order_and_selection_without_autoplay() {
-    use textamp::app::state::{PlayStatus, PlaybackMode};
+    use presa::app::state::{PlayStatus, PlaybackMode};
     let mut state = AppState::new();
     let tracks = vec![track("one"), track("two"), track("three")];
     state.queue.tracks = tracks.clone();
     state.queue.index = Some(1);
     state.set_playback_mode(PlaybackMode::Queue);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = mpsc::channel(8);
     for action in [
         QueueAction::ClearQueue,
         QueueAction::ClearQueue,
         QueueAction::UndoLastRemix,
     ] {
-        textamp::app::handlers::dispatch_queue::dispatch(&tx, action, &mut state, &mut audio)
+        presa::app::handlers::dispatch_queue::dispatch(&tx, action, &mut state, &mut audio)
             .unwrap();
     }
     assert_eq!(
@@ -378,7 +379,7 @@ async fn clear_queue_undo_restores_order_and_selection_without_autoplay() {
 
 #[test]
 fn repeat_track_applies_to_natural_completion_not_explicit_next() {
-    use textamp::app::{
+    use presa::app::{
         action::PlaybackAction,
         event::PlaybackEvent,
         state::{PlayStatus, RepeatMode},
@@ -400,13 +401,13 @@ fn repeat_track_applies_to_natural_completion_not_explicit_next() {
 
 #[tokio::test]
 async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_playing() {
-    use textamp::app::state::{PlayStatus, RadioRefill, StationStart};
+    use presa::app::state::{PlayStatus, RadioRefill, StationStart};
     let mut state = AppState::new();
     state.set_playback_mode(PlaybackMode::Radio);
     state.radio.tracks = vec![track("first"), track("second")];
     state.radio.track_index = Some(1);
     state.radio.active_station = Some(ActiveStation {
-        source: textamp::library::models::RadioSource::Station("station".into()),
+        source: presa::library::models::RadioSource::Station("station".into()),
         title: "Station".into(),
     });
     state.radio.refill = RadioRefill::Prefetching;
@@ -419,16 +420,16 @@ async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_pla
     let old_generation = state.radio_generation;
     state.playback.status = PlayStatus::Playing;
     assert!(
-        textamp::app::command_palette::materialize_entries(&state)
+        presa::app::command_palette::materialize_entries(&state)
             .iter()
             .any(|entry| matches!(
                 entry.command,
-                textamp::app::state::PaletteCommandKind::StopRadio
+                presa::app::state::PaletteCommandKind::StopRadio
             ))
     );
     let (tx, _rx) = mpsc::channel(8);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-    textamp::app::handlers::dispatch_queue::dispatch(
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::ClearQueue,
         &mut state,
@@ -442,9 +443,9 @@ async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_pla
     assert!(state.radio_task.is_none());
     assert!(state.playback_tracks().is_empty());
     assert!(
-        textamp::app::command_catalog::disabled_reason(
+        presa::app::command_catalog::disabled_reason(
             &state,
-            &textamp::app::state::PaletteCommandKind::StopRadio
+            &presa::app::state::PaletteCommandKind::StopRadio
         )
         .is_some()
     );
@@ -462,7 +463,7 @@ async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_pla
         },
         RadioEvent::StationTracksLoaded {
             station: ActiveStation {
-                source: textamp::library::models::RadioSource::Station("late".into()),
+                source: presa::library::models::RadioSource::Station("late".into()),
                 title: "Late Station".into(),
             },
             tracks: vec![track("late start")],
@@ -484,7 +485,7 @@ async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_pla
         );
         assert!(state.playback_tracks().is_empty());
     }
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::UndoLastRemix,
         &mut state,
@@ -499,14 +500,14 @@ async fn clearing_radio_exits_mode_cancels_refills_and_undo_restores_without_pla
 
 #[tokio::test]
 async fn undo_replaced_queue_invalidates_incompatible_audio_and_restores_the_saved_queue() {
-    use textamp::app::state::PlayStatus;
+    use presa::app::state::PlayStatus;
     let mut state = AppState::new();
     state.queue.tracks = vec![track("original-one"), track("original-two")];
     state.queue.index = Some(1);
     state.set_playback_mode(PlaybackMode::Queue);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = mpsc::channel(32);
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::PlayTracksNow(vec![track("replacement")]),
         &mut state,
@@ -516,7 +517,7 @@ async fn undo_replaced_queue_invalidates_incompatible_audio_and_restores_the_sav
     state.playback.status = PlayStatus::Playing;
     let old_audio = audio.playback_id();
     let old_preparation = state.playback.preparation_id;
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::UndoLastRemix,
         &mut state,
@@ -545,7 +546,7 @@ async fn undo_replaced_queue_invalidates_incompatible_audio_and_restores_the_sav
 
 #[tokio::test]
 async fn undo_queue_edit_preserves_current_audio_when_its_track_is_restored() {
-    use textamp::app::state::{PlayStatus, QueueContents, QueueSnapshot};
+    use presa::app::state::{PlayStatus, QueueContents, QueueSnapshot};
     let mut state = AppState::new();
     state.queue.tracks = vec![track("one"), track("two")];
     state.queue.index = Some(0);
@@ -560,10 +561,10 @@ async fn undo_queue_edit_preserves_current_audio_when_its_track_is_restored() {
             index: Some(0),
         },
     });
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let old_audio = audio.playback_id();
     let (tx, _rx) = mpsc::channel(32);
-    textamp::app::handlers::dispatch_queue::dispatch(
+    presa::app::handlers::dispatch_queue::dispatch(
         &tx,
         QueueAction::UndoLastRemix,
         &mut state,
@@ -579,13 +580,13 @@ async fn undo_queue_edit_preserves_current_audio_when_its_track_is_restored() {
 
 #[tokio::test]
 async fn advancing_consumes_only_the_played_occurrence_and_previous_restores_it() {
-    use textamp::app::{action::PlaybackAction, handlers::dispatch_playback};
+    use presa::app::{action::PlaybackAction, handlers::dispatch_playback};
     let mut state = AppState::new();
     state.set_playback_mode(PlaybackMode::Queue);
     state.queue.tracks = vec![track("A"), track("B"), track("A")];
     state.queue.index = Some(0);
     let (tx, _rx) = mpsc::channel(8);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     dispatch_playback::dispatch(&tx, PlaybackAction::Next, &mut state, &mut audio).unwrap();
     let titles = |state: &AppState| {
         state

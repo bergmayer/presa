@@ -4,7 +4,6 @@
 
 use crate::ui::theme::theme;
 use ratatui::prelude::*;
-use ratatui::widgets::Paragraph;
 
 /// Render a scrollbar on the right border of a bordered area.
 ///
@@ -19,38 +18,15 @@ pub fn render_scrollbar(
     scroll_offset: usize,
     border_override: Option<Color>,
 ) {
-    let t = theme();
-
-    // Scrollbar occupies the right border column, between top and bottom borders
-    let track_height = col_area.height.saturating_sub(2) as usize; // exclude top/bottom border
-    if track_height == 0 || total_items == 0 || visible_items >= total_items {
-        return;
-    }
-
-    let (thumb_size, thumb_pos) =
-        calc_thumb(total_items, visible_items, scroll_offset, track_height);
-
-    let bar_x = col_area.x + col_area.width - 1; // Right border column
-    let bar_y_start = col_area.y + 1; // Skip top border
-
-    let thumb_style = Style::default().fg(t.colors.fg_secondary);
-    let border_color = border_override.unwrap_or(t.colors.border);
-    let track_style = Style::default().fg(border_color);
-
-    for row in 0..track_height {
-        let y = bar_y_start + row as u16;
-        if row >= thumb_pos && row < thumb_pos + thumb_size {
-            frame.render_widget(
-                Paragraph::new("█").style(thumb_style),
-                Rect::new(bar_x, y, 1, 1),
-            );
-        } else {
-            frame.render_widget(
-                Paragraph::new("│").style(track_style),
-                Rect::new(bar_x, y, 1, 1),
-            );
-        }
-    }
+    let track = col_area.inner(Margin::new(0, 1));
+    draw_track(
+        frame,
+        track,
+        total_items,
+        visible_items,
+        scroll_offset,
+        border_override,
+    );
 }
 
 /// Render a scrollbar for a borderless area (e.g., popup content areas).
@@ -63,34 +39,32 @@ pub fn render_scrollbar_borderless(
     visible_items: usize,
     scroll_offset: usize,
 ) {
-    let t = theme();
+    draw_track(frame, area, total_items, visible_items, scroll_offset, None);
+}
 
-    let track_height = area.height as usize;
-    if track_height == 0 || total_items == 0 || visible_items >= total_items {
+fn draw_track(
+    frame: &mut Frame,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    first: usize,
+    border: Option<Color>,
+) {
+    if area.is_empty() || visible >= total {
         return;
     }
-
-    let (thumb_size, thumb_pos) =
-        calc_thumb(total_items, visible_items, scroll_offset, track_height);
-
-    let bar_x = area.x + area.width.saturating_sub(1);
-    let bar_y_start = area.y;
-
-    let thumb_style = Style::default().fg(t.colors.fg_secondary);
-    let track_style = Style::default().fg(t.colors.border);
-
-    for row in 0..track_height {
-        let y = bar_y_start + row as u16;
-        if row >= thumb_pos && row < thumb_pos + thumb_size {
-            frame.render_widget(
-                Paragraph::new("█").style(thumb_style),
-                Rect::new(bar_x, y, 1, 1),
-            );
+    let colors = theme().colors;
+    let (size, start) = calc_thumb(total, visible, first, usize::from(area.height));
+    let thumb = start..start + size;
+    let x = area.right() - 1;
+    for offset in 0..area.height {
+        let (symbol, color) = if thumb.contains(&usize::from(offset)) {
+            ("█", colors.fg_secondary)
         } else {
-            frame.render_widget(
-                Paragraph::new("│").style(track_style),
-                Rect::new(bar_x, y, 1, 1),
-            );
+            ("│", border.unwrap_or(colors.border))
+        };
+        if let Some(cell) = frame.buffer_mut().cell_mut((x, area.y + offset)) {
+            cell.set_symbol(symbol).set_fg(color);
         }
     }
 }

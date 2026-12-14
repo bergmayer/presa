@@ -196,8 +196,9 @@ pub fn start(choice: LibraryChoice, manual: bool, state: &mut AppState, tx: &mps
             .flatten()
     });
     let target = choice.clone();
+    let sessions = state.sources.audiomuse.sessions.clone();
     launch_scan(choice, key, manual, state, tx, Work::Scan, async move {
-        rescan(&target, analysis, manual).await
+        rescan(&target, analysis, manual, sessions).await
     });
 }
 
@@ -266,7 +267,6 @@ fn launch_scan(
     );
 }
 pub fn clear(choice: LibraryChoice, state: &mut AppState, tx: &mpsc::Sender<Event>) {
-    cancel(&choice, state);
     let Some(key) = scope(&choice) else { return };
     if state
         .settings_state
@@ -278,12 +278,12 @@ pub fn clear(choice: LibraryChoice, state: &mut AppState, tx: &mpsc::Sender<Even
     }
     cancel(&choice, state);
     if active(&choice, state) {
+        crate::app::catalog_loading::failed(state);
         state.sources.listing = None;
         state.sources.list_id = state.sources.list_id.wrapping_add(1);
         state.library_loading = false;
         state.library.artists_loading = false;
         state.library.playlists_loading = false;
-        state.library.albums_loading = false;
         state.artist_nav.loading = false;
         state.playlist_nav.loading = false;
         if let Some(folders) = &mut state.folder_state {
@@ -406,29 +406,31 @@ async fn rescan(
     choice: &LibraryChoice,
     analysis: Option<(String, crate::audiomuse::Connection)>,
     manual: bool,
+    sessions: std::sync::Arc<super::audiomuse::Sessions>,
 ) -> anyhow::Result<ScanResult> {
     let store = choice.cache_store()?;
     match choice {
         LibraryChoice::Folder(source) => {
             let ticket = store.ticket(KEY);
             let read = ticket.clone();
-            let cached = if manual {
-                None
-            } else {
-                crate::app::tasks::spawn_blocking(move || read.read::<Tree>(REFRESH_INTERVAL))
-                    .await??
-                    .filter(|hit| {
-                        !hit.stale
-                            && (hit.value.radio.is_some()
-                                || matches!(
-                                    source.location,
-                                    crate::library::FolderLocation::Webdav { .. }
-                                ))
-                    })
-            };
             let reader = store.clone();
-            let mut known =
-                crate::app::tasks::spawn_blocking(move || reader.observed_radio()).await??;
+            let (cached, mut known) = crate::app::tasks::spawn_blocking(move || {
+                let cached = if manual {
+                    None
+                } else {
+                    read.read::<Tree>(REFRESH_INTERVAL)?
+                };
+                Ok::<_, anyhow::Error>((cached, reader.observed_radio()?))
+            })
+            .await??;
+            let cached = cached.filter(|hit| {
+                !hit.stale
+                    && (hit.value.radio.is_some()
+                        || matches!(
+                            source.location,
+                            crate::library::FolderLocation::Webdav { .. }
+                        ))
+            });
             if let Some(hit) = cached {
                 if let Some(scanned) = hit.value.radio {
                     known.albums.extend(scanned.albums);
@@ -458,6 +460,7 @@ async fn rescan(
         }
         LibraryChoice::Navidrome { source } => {
             let ticket = store.ticket("catalog");
+            let browse_ticket = store.ticket("browse-catalog-v1");
             let analysis_ticket = analysis
                 .as_ref()
                 .map(|(_, connection)| {
@@ -480,20 +483,23 @@ async fn rescan(
                 )?,
                 extensions: Default::default(),
             };
-            let catalog = navidrome::catalog::fetch(&mut session, None)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            let ids = catalog.track_ids(&session);
-            let playlists = catalog.playlists.clone();
-            let albums = catalog.albums.clone();
-            let browse = store.ticket("browse-catalog-v1");
-            let save_catalog = crate::app::tasks::spawn_blocking(move || {
-                let timestamp = crate::library::cache::now();
-                ticket.write_at(&catalog, timestamp)?;
-                navidrome::observations::compact(&store, catalog.observed_before);
-                catalog.prepare().save_browse(Some(browse), timestamp);
-                Ok::<_, anyhow::Error>(())
-            });
+            let saved = navidrome::catalog::streaming::refresh(
+                &mut session,
+                ticket,
+                None,
+                analysis.is_some(),
+            )
+            .await?;
+            let ids = saved.song_ids;
+            let playlists = saved.catalog.playlists.clone();
+            let albums = saved.catalog.albums.clone();
+            crate::app::tasks::spawn_blocking(move || {
+                navidrome::observations::compact(&store, saved.catalog.observed_before);
+                // A scan of an inactive library still supplies an immediate browsing preview.
+                // The first full read replaces this preliminary index with complete artist credits.
+                saved.catalog.prepare().save_browse(Some(browse_ticket), 0);
+            })
+            .await?;
             let library_key = format!(
                 "navidrome:{}:{}",
                 session.source.id,
@@ -512,11 +518,7 @@ async fn rescan(
                             })
                             .await?
                         },
-                        async {
-                            let api = audiomuse::client(&connection, &key).await?;
-                            api.verify().await?;
-                            Ok::<_, anyhow::Error>(api)
-                        }
+                        audiomuse::signed_in(&sessions, &connection, &key)
                     )?;
                     let previous = previous.map(|hit| hit.value).unwrap_or_default();
                     let snapshot = api
@@ -532,8 +534,7 @@ async fn rescan(
                     .err()
                     .map(|error| format!("AudioMuse: {error:#}"))
             };
-            let (saved, playlists, analysis) = tokio::join!(
-                save_catalog,
+            let (playlists, analysis) = tokio::join!(
                 navidrome::playlists::warm(
                     &session,
                     &library_key,
@@ -543,7 +544,6 @@ async fn rescan(
                 ),
                 analysis_work
             );
-            saved??;
             let issues: Vec<_> = playlists
                 .err()
                 .map(|error| format!("Playlist cache: {error:#}"))
@@ -705,7 +705,9 @@ mod tests {
             .ticket(KEY)
             .write_at(&tree, stored)
             .unwrap();
-        let result = rescan(&choice, None, false).await.unwrap();
+        let result = rescan(&choice, None, false, Default::default())
+            .await
+            .unwrap();
         assert_eq!(result.updated, stored);
         assert!(result.warning.is_none());
     }

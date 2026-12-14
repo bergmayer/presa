@@ -1,7 +1,6 @@
 //! Library navigation and inline configuration for radio stations.
 use super::{Action, AppState, action::*, state::*};
 
-#[cfg(any(feature = "terminal-ui", test))]
 #[cfg(feature = "terminal-ui")]
 pub(crate) fn shortcut_station<'a>(
     stations: &'a [crate::library::station::Station],

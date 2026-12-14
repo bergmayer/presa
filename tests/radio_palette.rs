@@ -1,12 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use presa::app::action::RadioAction;
+use presa::app::command_palette;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::sources::ActiveSource;
+use presa::app::state::{NowPlayingFocus, StationColumn, View};
+use presa::app::{Action, AppState};
+use presa::config::Config;
 use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::action::RadioAction;
-use textamp::app::command_palette;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::sources::ActiveSource;
-use textamp::app::state::{NowPlayingFocus, StationColumn, View};
-use textamp::app::{Action, AppState};
-use textamp::config::Config;
 
 fn station_state(key: &str) -> AppState {
     let mut state = AppState::new();
@@ -84,7 +84,7 @@ fn palette_and_alt_r_use_the_same_station_action() {
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal
             .draw(|frame| {
-                state.apply_render_feedback(textamp::ui::render(frame, &state));
+                state.apply_render_feedback(presa::ui::render(frame, &state));
             })
             .unwrap();
         let row = state
@@ -97,7 +97,7 @@ fn palette_and_alt_r_use_the_same_station_action() {
             .find(|(_, index)| {
                 matches!(
                     &state.palette.entries[state.palette.matches[*index]].command,
-                    textamp::app::state::PaletteCommandKind::PlayStation(k) if k == key
+                    presa::app::state::PaletteCommandKind::PlayStation(k) if k == key
                 )
             })
             .unwrap()
@@ -162,22 +162,20 @@ fn random_album_shortcut_is_unavailable_without_a_station_for_every_source() {
 
 #[test]
 fn folder_palette_keeps_shared_controls_but_hides_server_only_commands() {
-    use textamp::app::state::PaletteCommandKind;
+    use presa::app::state::PaletteCommandKind;
     let mut state = station_state("/library/sections/5/stations/randomAlbum");
     state.sources.active = ActiveSource::Folder("local-or-webdav".into());
     for i in 0..20 {
-        let mut track = textamp::library::track::Track::from_folder(
-            "local-or-webdav",
-            &format!("{i}/song.flac"),
-        );
+        let mut track =
+            presa::library::track::Track::from_folder("local-or-webdav", &format!("{i}/song.flac"));
         track.grandparent_title = Some(format!("artist-{i}"));
         state.library.folder_radio.observe(track);
     }
-    textamp::app::sources::radio::load_folder_stations(&mut state);
+    presa::app::sources::radio::load_folder_stations(&mut state);
     state
         .queue
         .tracks
-        .push(textamp::library::track::Track::from_folder(
+        .push(presa::library::track::Track::from_folder(
             "local-or-webdav",
             "song.flac",
         ));
@@ -188,7 +186,7 @@ fn folder_palette_keeps_shared_controls_but_hides_server_only_commands() {
     );
     assert!(matches!(
         clear.as_slice(),
-        [Action::Queue(textamp::app::action::QueueAction::ClearQueue)]
+        [Action::Queue(presa::app::action::QueueAction::ClearQueue)]
     ));
     let entries = command_palette::materialize_entries(&state);
     assert!(

@@ -1,8 +1,8 @@
-//! Navigation dispatch handlers: SetView, NextView, PrevView, NextMode, PrevMode,
+//! Navigation dispatch handlers: SetView, NextMode, PrevMode,
 //! SetCategory, ToggleFocus.
 
 use crate::app::action::{BrowseAction, FolderAction, NavigationAction, SystemAction};
-use crate::app::state::{BrowseCategory, Focus, RightPanelMode, View};
+use crate::app::state::{BrowseCategory, Focus, View};
 use crate::app::{Action, AppState, Event};
 
 use anyhow::Result;
@@ -119,32 +119,6 @@ pub fn dispatch(
                 follow_ups.push(SystemAction::LoadSpectrogram.into());
             }
         }
-        NavigationAction::NextView => {
-            // Tab: cycle through top-level views
-            // Order: Browse → Queue → Now Playing → Browse
-            if state.view == View::NowPlaying {
-                state.set_view(View::Browse);
-            } else if state.view == View::Queue {
-                state.set_view(View::NowPlaying);
-            } else if state.view == View::Browse {
-                state.set_view(View::Queue);
-            } else {
-                state.set_view(View::Browse);
-            }
-        }
-        NavigationAction::PrevView => {
-            // Shift+Tab: cycle backwards through top-level views
-            // Order: Browse ← Queue ← Now Playing ← Browse
-            if state.view == View::NowPlaying {
-                state.set_view(View::Queue);
-            } else if state.view == View::Queue {
-                state.set_view(View::Browse);
-            } else if state.view == View::Browse {
-                state.set_view(View::NowPlaying);
-            } else {
-                state.set_view(View::Browse);
-            }
-        }
         NavigationAction::SetCategory {
             category,
             preserve_sections_focus,
@@ -201,9 +175,6 @@ pub fn dispatch(
                 state.set_browse_category(category, preserve_sections_focus);
                 state.focus = Focus::Left;
                 // Clear right panel
-                state.library.right_panel_mode = RightPanelMode::Empty;
-                state.library.selected_artist_albums.clear();
-                state.library.selected_album_tracks.clear();
 
                 // Load category data if needed (and not already loading)
                 match category {
@@ -314,53 +285,6 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::System(SystemAction::LoadSpectrogram)))
         );
-    }
-
-    #[test]
-    fn next_view_browse_to_queue() {
-        let (tx, _rx, mut state) = setup();
-        state.view = View::Browse;
-        state.set_browse_category(BrowseCategory::Library, false);
-
-        dispatch(&tx, NavigationAction::NextView, &mut state).unwrap();
-        assert_eq!(state.view, View::Queue);
-    }
-
-    #[test]
-    fn next_view_queue_to_now_playing() {
-        let (tx, _rx, mut state) = setup();
-        state.view = View::Queue;
-
-        dispatch(&tx, NavigationAction::NextView, &mut state).unwrap();
-        assert_eq!(state.view, View::NowPlaying);
-    }
-
-    #[test]
-    fn next_view_now_playing_to_browse() {
-        let (tx, _rx, mut state) = setup();
-        state.view = View::NowPlaying;
-
-        dispatch(&tx, NavigationAction::NextView, &mut state).unwrap();
-        assert_eq!(state.view, View::Browse);
-    }
-
-    #[test]
-    fn prev_view_library_to_now_playing() {
-        let (tx, _rx, mut state) = setup();
-        state.view = View::Browse;
-        state.set_browse_category(BrowseCategory::Library, false);
-
-        dispatch(&tx, NavigationAction::PrevView, &mut state).unwrap();
-        assert_eq!(state.view, View::NowPlaying);
-    }
-
-    #[test]
-    fn prev_view_now_playing_to_queue() {
-        let (tx, _rx, mut state) = setup();
-        state.view = View::NowPlaying;
-
-        dispatch(&tx, NavigationAction::PrevView, &mut state).unwrap();
-        assert_eq!(state.view, View::Queue);
     }
 
     #[test]

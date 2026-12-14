@@ -308,7 +308,7 @@ separately on the configured AudioMuse server. The server ranks its index by
 exact cosine distance. Opposite Day uses the mean of the original queue and
 supports up to 1,000 occurrences.
 Enemies ranks each occurrence independently in batches of up to 256 and inserts
-one result after each matched track. Both use Textamp's active Navidrome catalog
+one result after each matched track. Both use Presa's active Navidrome catalog
 to enforce library membership, paginate under a single index generation, and
 exclude original and already chosen tracks. A generation change restarts ranking
 once. The queue edit is published only while its library and queue snapshot

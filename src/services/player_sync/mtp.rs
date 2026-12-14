@@ -3,10 +3,10 @@
 #[cfg(target_os = "macos")]
 pub fn run_worker(location: u32) -> i32 {
     unsafe extern "C" {
-        fn textamp_mtp_worker(location: u32) -> i32;
+        fn presa_mtp_worker(location: u32) -> i32;
     }
     // The native entry point accepts a USB location by value and owns its run loop.
-    unsafe { textamp_mtp_worker(location) }
+    unsafe { presa_mtp_worker(location) }
 }
 
 pub(crate) mod session;
@@ -14,14 +14,7 @@ pub(crate) mod session;
 pub(crate) async fn volumes() -> anyhow::Result<(Vec<String>, Vec<super::Volume>)> {
     #[cfg(target_os = "macos")]
     {
-        let output = tokio::process::Command::new("/usr/sbin/ioreg")
-            .args(["-r", "-c", "IOUSBHostDevice", "-d", "2", "-w", "0"])
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        anyhow::ensure!(output.status.success(), "Could not enumerate USB devices");
-        let tree = String::from_utf8_lossy(&output.stdout);
-        let devices = interfaces(&tree);
+        let devices = connected_interfaces().await?;
         crate::app::tasks::spawn_blocking(move || {
             let mut names = vec![];
             let mut volumes = vec![];
@@ -40,6 +33,18 @@ pub(crate) async fn volumes() -> anyhow::Result<(Vec<String>, Vec<super::Volume>
     {
         Ok((vec![], vec![]))
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn connected_interfaces() -> anyhow::Result<Vec<(String, u32)>> {
+    let output = tokio::process::Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "IOUSBHostDevice", "-d", "2", "-w", "0"])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "Could not enumerate USB devices");
+    let tree = String::from_utf8_lossy(&output.stdout);
+    Ok(interfaces(&tree))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -71,6 +76,20 @@ fn interfaces(tree: &str) -> Vec<(String, u32)> {
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "Requires an attached MTP player named by PRESA_TEST_MTP_PLAYER"]
+    async fn connected_mtp_player_is_visible_without_a_mount() {
+        let expected = std::env::var("PRESA_TEST_MTP_PLAYER").unwrap();
+        assert!(
+            super::connected_interfaces()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &expected)
+        );
+    }
+
     #[test]
     fn identifies_the_location_of_the_device_owning_an_mtp_interface() {
         let tree = "+-o Card Reader@20  <class IOUSBHostDevice, id 5>\n  +-o Mass Storage@0  <class IOUSBHostInterface, id 6>\n+-o Camera@1  <class IOUSBHostDevice, id 1>\n  +-o PTP@0  <class IOUSBHostInterface, id 2>\n+-o Y2@10  <class IOUSBHostDevice, id 3>\n  +-o MTP@0  <class IOUSBHostInterface, id 4>";

@@ -27,19 +27,19 @@ fn request(
     let request_id = *counter;
     let generation = state.library_generation;
     let navidrome = state.sources.active.navidrome().cloned();
-    let mbid = state
+    let artist = state
         .library
         .artists
         .iter()
         .chain(&state.library.track_artists)
         .find(|artist| artist.rating_key == key)
-        .and_then(|artist| artist.music_brainz_id.clone());
+        .cloned();
     let tx = tx.clone();
     let key = key.to_owned();
     let name = name.to_owned();
     let task = tasks::spawn(async move {
         let result = if let Some(session) = navidrome {
-            load_navidrome(&session, &key, &name, mbid, generation, &tx).await
+            load_navidrome(&session, &key, &name, artist.as_ref(), generation, &tx).await
         } else {
             biography::wikipedia(&name)
                 .await
@@ -79,10 +79,10 @@ impl Cache {
         })
     }
 
-    pub(crate) fn insert(&mut self, key: &str, document: &Biography) {
+    pub(crate) fn insert(&mut self, key: &str, document: Biography) {
         self.0.retain(|(artist, _, _)| artist != key);
         self.0
-            .push_front((key.to_owned(), std::time::Instant::now(), document.clone()));
+            .push_front((key.to_owned(), std::time::Instant::now(), document));
         self.0.truncate(32);
     }
 
@@ -121,6 +121,56 @@ pub(crate) fn known<'a>(state: &'a AppState, key: &str) -> Option<&'a Biography>
         .clone()
         .find(|doc| doc.has_prose())
         .or_else(|| documents.next())
+}
+
+/// A column, album or reader may finish its lookup while another view of the
+/// same artist is already open. Keep each view's own photos and recommendations.
+pub(crate) fn publish(state: &mut AppState, key: &str, mut document: Biography) {
+    fn copy_prose(to: &mut Biography, from: &Biography) {
+        to.text.clone_from(&from.text);
+        to.source_url.clone_from(&from.source_url);
+        to.unavailable = false;
+    }
+
+    if !document.has_prose()
+        && let Some(existing) = known(state, key).filter(|bio| bio.has_prose())
+    {
+        copy_prose(&mut document, existing);
+    }
+    if document.has_prose() {
+        let columns = [
+            &mut state.artist_nav,
+            &mut state.playlist_nav,
+            &mut state.tag_nav,
+        ]
+        .into_iter()
+        .flat_map(|nav| &mut nav.columns)
+        .filter_map(|column| match &mut column.details {
+            Some(crate::app::state::BrowseDetails::Artist(info)) => Some(info),
+            _ => column.artist_header.as_mut(),
+        })
+        .filter(|info| info.artist_key == key)
+        .map(|info| &mut info.document);
+        let reader = state
+            .popups
+            .artist_bio_mut()
+            .filter(|popup| popup.artist_key == key)
+            .map(|popup| &mut popup.document);
+        let album = state
+            .sources
+            .album_artists
+            .as_mut()
+            .filter(|result| result.generation == state.library_generation && result.artist == key)
+            .and_then(|result| result.document.as_mut());
+        for open in columns
+            .chain(reader)
+            .chain(album)
+            .filter(|bio| !bio.has_prose())
+        {
+            copy_prose(open, &document);
+        }
+    }
+    state.artist_bios.insert(key, document);
 }
 
 pub fn show(state: &mut AppState, tx: &mpsc::Sender<Event>, key: String, name: String) {
@@ -265,22 +315,26 @@ pub(crate) async fn load_navidrome(
     session: &crate::app::sources::navidrome::Session,
     key: &str,
     name: &str,
-    cached_mbid: Option<String>,
+    cached_artist: Option<&crate::library::models::Artist>,
     generation: u64,
     events: &mpsc::Sender<Event>,
 ) -> Result<Biography, String> {
-    let performer = if key.starts_with("track_artist:") {
-        match session.client.performer(name).await {
+    let cached_cover = cached_artist.and_then(|artist| artist.thumb.clone());
+    let performer = if cached_cover.is_none() || key.starts_with("track_artist:") {
+        match session.artist_record(key, name).await {
             Ok(artist) => artist.map(|a| session.artist(a)),
             Err(error) => {
-                tracing::debug!(%error, "Navidrome performer lookup failed");
+                tracing::debug!(%error, "Navidrome artist portrait lookup failed");
                 None
             }
         }
     } else {
         None
     };
-    let cover = performer.as_ref().and_then(|a| a.thumb.clone());
+    let cover = performer
+        .as_ref()
+        .and_then(|artist| artist.thumb.clone())
+        .or(cached_cover);
     if let Some(thumb) = &cover {
         let request =
             crate::app::action::SystemAction::LoadAlbumArt(vec![(key.to_owned(), thumb.clone())]);
@@ -292,7 +346,10 @@ pub(crate) async fn load_navidrome(
             .await;
     }
     let provider_key = performer.as_ref().map_or(key, |a| a.rating_key.as_str());
-    let mbid = cached_mbid.or_else(|| performer.as_ref()?.music_brainz_id.clone());
+    let mbid = performer
+        .as_ref()
+        .and_then(|artist| artist.music_brainz_id.clone())
+        .or_else(|| cached_artist?.music_brainz_id.clone());
     let result = load_navidrome_with(session, provider_key, mbid, |mbid| async move {
         biography::wikipedia_for_artist(name, mbid.as_deref()).await
     })
@@ -351,7 +408,7 @@ where
             fallback_mbid = supplied.map(|id| id.to_string());
         }
         related_artists = crate::app::sources::navidrome::album_artists::parse(session, key, info);
-        photo_url = artist_info_url(&info["largeImageUrl"]);
+        photo_url = artist_photo_url(info);
         let raw = info["biography"].as_str().unwrap_or_default();
         let text = biography::biography_text(raw);
         let (prose, source) = text
@@ -409,6 +466,12 @@ fn artist_info_url(value: &serde_json::Value) -> Option<reqwest::Url> {
     })
 }
 
+pub(crate) fn artist_photo_url(info: &serde_json::Value) -> Option<reqwest::Url> {
+    ["largeImageUrl", "mediumImageUrl", "smallImageUrl"]
+        .iter()
+        .find_map(|key| artist_info_url(&info[*key]))
+}
+
 async fn artist_photo(
     session: &crate::app::sources::navidrome::Session,
     url: Option<reqwest::Url>,
@@ -453,19 +516,61 @@ mod tests {
         let (events, _receiver) = mpsc::channel(1);
         state.artist_bios.insert(
             "artist",
-            &Biography {
+            Biography {
                 unavailable: true,
                 ..Default::default()
             },
         );
-        let mut column = column_info(&mut state, &events, "artist".into(), "Artist".into());
+        let column = column_info(&mut state, &events, "artist".into(), "Artist".into());
         assert!(column.task.is_none());
         assert!(column.needs_web_search());
         assert!(column.excerpt().is_empty());
-        column.document = Biography {
-            text: "Artist biography".into(),
-            ..Default::default()
-        };
+        let mut pane = crate::app::state::BrowseColumn::new("Artist", vec![]);
+        pane.artist_header = Some(column);
+        state.artist_nav.columns.push(pane);
+        publish(
+            &mut state,
+            "another-artist",
+            Biography {
+                text: "Other artist".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            state
+                .artist_nav
+                .columns
+                .last()
+                .unwrap()
+                .artist_header
+                .as_ref()
+                .unwrap()
+                .needs_web_search()
+        );
+        publish(
+            &mut state,
+            "artist",
+            Biography {
+                text: "Artist biography".into(),
+                ..Default::default()
+            },
+        );
+        publish(
+            &mut state,
+            "artist",
+            Biography {
+                unavailable: true,
+                ..Default::default()
+            },
+        );
+        let column = state
+            .artist_nav
+            .columns
+            .last()
+            .unwrap()
+            .artist_header
+            .as_ref()
+            .unwrap();
         assert!(!column.needs_web_search());
         assert_eq!(column.excerpt(), "Artist biography");
     }

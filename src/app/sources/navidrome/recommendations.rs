@@ -21,7 +21,8 @@ pub struct Recommendations {
     pub session: Session,
     sonic_allowed: bool,
     binding: Option<(crate::audiomuse::Connection, String)>,
-    direct: OnceCell<Result<crate::audiomuse::Client, String>>,
+    sessions: std::sync::Arc<audiomuse::Sessions>,
+    direct: OnceCell<Result<std::sync::Arc<crate::audiomuse::Client>, String>>,
     catalog: std::sync::Arc<Vec<Track>>,
     catalog_indices: OnceLock<HashMap<String, Option<usize>>>,
 }
@@ -37,6 +38,7 @@ impl Recommendations {
                         .map(|c| (c, audiomuse::key(session)))
                 })
                 .flatten(),
+            sessions: state.sources.audiomuse.sessions.clone(),
             direct: OnceCell::new(),
             catalog: state.library.all_tracks.clone(),
             catalog_indices: OnceLock::new(),
@@ -62,14 +64,13 @@ impl Recommendations {
             let result: Result<_> = async {
             let (connection, key) = self.binding.as_ref()
                 .context("Connect AudioMuse in Settings → Libraries, or enable Navidrome's sonicSimilarity plugin")?;
-            let api = audiomuse::client(connection, key).await?;
-            api.verify().await?;
-            Ok(api)
+            audiomuse::signed_in(&self.sessions, connection, key).await
             }.await;
             result.map_err(|e| format!("{e:#}"))
         }).await;
         result
             .as_ref()
+            .map(|api| api.as_ref())
             .map_err(|message| anyhow::anyhow!(message.clone()))
     }
     fn scoped(&self, tracks: Vec<Track>) -> Vec<Track> {
@@ -509,6 +510,7 @@ mod tests {
             session,
             sonic_allowed: true,
             binding: None,
+            sessions: Default::default(),
             direct: OnceCell::new(),
             catalog: Default::default(),
             catalog_indices: OnceLock::from(
@@ -518,7 +520,7 @@ mod tests {
                     .collect::<HashMap<_, _>>(),
             ),
         };
-        assert!(api.direct.set(Ok(direct)).is_ok()); // Inject a fixture session, never write credentials.
+        assert!(api.direct.set(Ok(std::sync::Arc::new(direct))).is_ok()); // Inject a fixture session, never write credentials.
         for plugin in [false, true] {
             if plugin {
                 api.session.extensions.insert("sonicSimilarity".into());

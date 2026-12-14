@@ -2,7 +2,9 @@
 use super::{
     AppState,
     action::*,
-    playback_controls::{Control, album_controls, collection_controls, track_controls},
+    playback_controls::{
+        Control, album_controls, for_column, track_controls, track_controls_for_column,
+    },
     state::*,
 };
 use crate::library::models::Track;
@@ -32,10 +34,46 @@ pub enum PlayerSheet {
 
 /// Metadata in display order, omitting unavailable values.
 pub fn track_rows(track: &Track, artist_label: &str) -> Vec<(String, String)> {
-    let mut rows = vec![
-        ("Artist".into(), artist_label.into()),
-        ("Album".into(), track.album_name().into()),
-    ];
+    let mut rows = Vec::new();
+    if track
+        .original_title
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty())
+        || !track.joint_artists.is_empty()
+        || !track.credited_artists.is_empty()
+    {
+        let names: Vec<&str> = if track.joint_artists.is_empty() {
+            artist_label.split(';').collect()
+        } else {
+            // Preserve the provider's performer boundaries even when its display
+            // credit joins names with punctuation that is legal in a band name.
+            let additional = artist_label
+                .strip_prefix(track.track_artist())
+                .and_then(|suffix| suffix.strip_prefix(", "));
+            track
+                .joint_artists
+                .iter()
+                .flat_map(|name| name.split(';'))
+                .chain(additional)
+                .collect()
+        };
+        rows.extend(
+            names
+                .into_iter()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| ("Artist".into(), name.to_owned())),
+        );
+    }
+    if let Some(name) = track
+        .grandparent_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        rows.push(("Album Artist".into(), name.to_owned()));
+    }
+    rows.push(("Album".into(), track.album_name().into()));
     if let Some(year) = track.year.or(track.parent_year) {
         rows.push(("Year".into(), year.to_string()));
     }
@@ -121,7 +159,6 @@ fn album_navigation_track(state: &AppState, key: &str) -> Option<Track> {
         .library
         .albums
         .iter()
-        .chain(&state.library.selected_artist_albums)
         .find(|album| album.rating_key == key)
     {
         return Some(Track {
@@ -607,17 +644,18 @@ fn preview_details(state: &AppState) -> Option<Document> {
         crate::app::sonic_details::selected_track(state).or_else(|| state.pane_track())
     };
     if let Some(track) = target {
-        let following = if state.view == View::Queue {
-            Some(&state.queue.tracks[state.list_state.queue_index..])
+        let mut controls = if state.view == View::Queue {
+            track_controls(
+                track,
+                Some(&state.queue.tracks[state.list_state.queue_index..]),
+            )
         } else if let Some(child) = crate::app::sonic_details::visible(state) {
-            Some(&child.tracks[child.index..])
+            track_controls(track, Some(&child.tracks[child.index..]))
+        } else if let Some(column) = state.browse_nav().and_then(|nav| nav.focused()) {
+            track_controls_for_column(track, column)
         } else {
-            state
-                .browse_nav()
-                .and_then(|n| n.focused())
-                .map(|c| &c.tracks[c.selected_index.min(c.tracks.len())..])
+            track_controls(track, None)
         };
-        let mut controls = track_controls(track, following);
         for artist in state
             .library
             .compilations
@@ -671,7 +709,7 @@ fn preview_details(state: &AppState) -> Option<Document> {
             controls: column
                 .play_all_row
                 .as_ref()
-                .map(|row| collection_controls(row, &column.ready_tracks()))
+                .map(|row| for_column(row, column))
                 .unwrap_or_default(),
             ..Default::default()
         });
@@ -821,9 +859,6 @@ mod tests {
 /// Canonical metadata order for the Now Playing workspace.
 pub fn now_playing_rows(track: &Track, artist_label: &str) -> Vec<(String, String)> {
     let mut rows = track_rows(track, artist_label);
-    if let Some(artist) = track.distinct_album_artist() {
-        rows.push(("Album Artist".into(), artist.into()));
-    }
     rows.sort_by_key(|(label, _)| match label.as_str() {
         "Artist" => 0,
         "Album Artist" => 1,
@@ -861,7 +896,7 @@ mod now_playing_tests {
     }
 
     #[test]
-    fn album_artist_is_shown_only_when_the_recording_has_a_distinct_credit() {
+    fn track_details_show_both_supplied_credits_even_when_they_match() {
         let mut track = Track {
             original_title: Some("Guest".into()),
             grandparent_title: Some("Ensemble".into()),
@@ -870,7 +905,22 @@ mod now_playing_tests {
         let rows = now_playing_rows(&track, track.track_artist());
         assert_eq!(rows[0], ("Artist".into(), "Guest".into()));
         assert_eq!(rows[1], ("Album Artist".into(), "Ensemble".into()));
-        for artist in [Some(" GUEST "), Some(""), None] {
+        track.grandparent_title = Some(" Guest ".into());
+        assert_eq!(
+            track_rows(&track, "Guest")[1],
+            ("Album Artist".into(), "Guest".into())
+        );
+        track.original_title = Some("Guest & Ensemble".into());
+        track.joint_artists = vec!["Guest".into(), "Ensemble".into()];
+        let rows = track_rows(&track, "Guest & Ensemble");
+        assert_eq!(
+            &rows[..2],
+            [
+                ("Artist".into(), "Guest".into()),
+                ("Artist".into(), "Ensemble".into())
+            ]
+        );
+        for artist in [Some(""), None] {
             track.grandparent_title = artist.map(String::from);
             assert!(
                 !now_playing_rows(&track, track.track_artist())

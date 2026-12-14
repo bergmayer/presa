@@ -61,7 +61,7 @@ impl Value {
 /// One shared preference projected by each frontend's settings components.
 #[derive(Clone, Debug)]
 pub struct Preference {
-    pub id: TextampSetting,
+    pub id: PresaSetting,
     pub label: String,
     pub group: &'static str,
     pub description: &'static str,
@@ -73,15 +73,15 @@ pub struct Preference {
 pub fn page(state: &AppState, page: SettingsPage) -> Vec<Preference> {
     let defaults = Config::default();
     state
-        .textamp_settings_for(page)
+        .presa_settings_for(page)
         .into_iter()
         .map(|id| describe(state, id, &defaults))
         .collect()
 }
 
-fn describe(state: &AppState, id: TextampSetting, defaults: &Config) -> Preference {
+fn describe(state: &AppState, id: PresaSetting, defaults: &Config) -> Preference {
     use crate::services::external_search::SearchTarget;
-    use TextampSetting::*;
+    use PresaSetting::*;
     let (label, group, description, scope, value) = match id {
         Theme(name) => (
             name.display_name().into(),
@@ -229,16 +229,16 @@ fn describe(state: &AppState, id: TextampSetting, defaults: &Config) -> Preferen
 }
 
 /// Canonical settings page for an identity, independent of either settings widget.
-pub fn page_for(id: TextampSetting) -> SettingsPage {
+pub fn page_for(id: PresaSetting) -> SettingsPage {
     match id {
-        TextampSetting::Theme(_) | TextampSetting::Presentation(_) | TextampSetting::Artwork(_) => {
+        PresaSetting::Theme(_) | PresaSetting::Presentation(_) | PresaSetting::Artwork(_) => {
             SettingsPage::Themes
         }
-        TextampSetting::RemixAllowSameArtist | TextampSetting::Transcode => SettingsPage::Behavior,
-        TextampSetting::SinglesTrackLimit
-        | TextampSetting::LibraryRootVisible(_)
-        | TextampSetting::Sidebar(_) => SettingsPage::Sidebar,
-        TextampSetting::ExternalSearch(_) | TextampSetting::WebSearch(_) => SettingsPage::Behavior,
+        PresaSetting::RemixAllowSameArtist | PresaSetting::Transcode => SettingsPage::Behavior,
+        PresaSetting::SinglesTrackLimit
+        | PresaSetting::LibraryRootVisible(_)
+        | PresaSetting::Sidebar(_) => SettingsPage::Sidebar,
+        PresaSetting::ExternalSearch(_) | PresaSetting::WebSearch(_) => SettingsPage::Behavior,
     }
 }
 
@@ -292,12 +292,12 @@ mod tests {
         assert!(
             !page(&state, SettingsPage::Themes)
                 .iter()
-                .any(|item| matches!(item.id, TextampSetting::Presentation(_)))
+                .any(|item| matches!(item.id, PresaSetting::Presentation(_)))
         );
         state.windowed_presentation = super::super::windowed_presentation::Presentation::windowed();
         let modes: Vec<_> = page(&state, SettingsPage::Themes)
             .into_iter()
-            .filter(|item| matches!(item.id, TextampSetting::Presentation(_)))
+            .filter(|item| matches!(item.id, PresaSetting::Presentation(_)))
             .collect();
         assert_eq!(
             modes.len(),
@@ -323,7 +323,7 @@ mod tests {
             let preferences = page(&state, category);
             assert_eq!(
                 preferences.iter().map(|p| p.id).collect::<Vec<_>>(),
-                state.textamp_settings_for(category)
+                state.presa_settings_for(category)
             );
             for preference in preferences {
                 assert_eq!(page_for(preference.id), category);
@@ -342,7 +342,7 @@ mod tests {
         }
         let artwork: Vec<_> = page(&state, SettingsPage::Themes)
             .into_iter()
-            .filter(|item| matches!(item.id, TextampSetting::Artwork(_)))
+            .filter(|item| matches!(item.id, PresaSetting::Artwork(_)))
             .collect();
         assert_eq!(artwork.len(), ArtworkMode::all().len());
         assert!(artwork.iter().all(|p| p.scope == Scope::Library));

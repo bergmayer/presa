@@ -148,7 +148,6 @@ fn album_artist<'a>(state: &'a AppState, key: &str) -> &'a str {
         .library
         .albums
         .iter()
-        .chain(&state.library.selected_artist_albums)
         .find(|album| album.rating_key == key)
         .map_or("", |album| album.artist_name())
 }

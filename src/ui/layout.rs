@@ -7,7 +7,6 @@ pub const TRANSPORT_HEIGHT: f32 = 100.;
 pub const SIDEBAR_WIDTH: f32 = 280.;
 /// Four artwork rows and up to three caption lines in a terminal album tile.
 pub const ALBUM_TILE_ROWS: u16 = 7;
-pub const SMALL_ARTWORK: f32 = 48.;
 
 /// Earliest whole band that fits together with the band ending at `end`.
 pub(in crate::ui) fn first_fitting_band(

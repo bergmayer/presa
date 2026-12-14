@@ -1,8 +1,8 @@
 //! Read-only API contracts, model boundaries and cache round trips. No live services.
+use presa::audiomuse::{Analysis, Client, Connection, Feature, Filter, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use textamp::audiomuse::{Analysis, Client, Connection, Feature, Filter, Snapshot};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Request {
@@ -254,8 +254,8 @@ async fn sync_scopes_ids_omits_embeddings_and_fetches_only_changed_analysis() {
     assert_eq!(*requested.lock().unwrap(), ["update"]);
     assert!(old.tracks.contains_key("deleted"));
     assert!(!new.tracks.contains_key("outside"));
-    let dir = std::env::temp_dir().join(format!("textamp-am-test-{}", uuid::Uuid::new_v4()));
-    let ticket = textamp::library::cache::Store::at(
+    let dir = std::env::temp_dir().join(format!("presa-am-test-{}", uuid::Uuid::new_v4()));
+    let ticket = presa::library::cache::Store::at(
         dir.clone(),
         ("nav-account", "folder", connection(&s.url)),
     )
@@ -727,7 +727,7 @@ async fn changed_batches_overlap_with_a_four_request_bound_and_monotonic_progres
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         api.refresh_with_progress(&previous, &ids.into_iter().collect(), |event| {
-            if let textamp::audiomuse::SyncProgress::Tracks { loaded, total } = event {
+            if let presa::audiomuse::SyncProgress::Tracks { loaded, total } = event {
                 progress.push((loaded, total));
             }
         }),
@@ -830,8 +830,8 @@ async fn failed_changed_batch_rejects_the_refresh_and_keeps_the_previous_snapsho
 
 #[tokio::test]
 async fn interrupted_import_reuses_verified_pages_after_reopening_the_library() {
+    use presa::library::cache::{REFRESH_INTERVAL, Store};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use textamp::library::cache::{REFRESH_INTERVAL, Store};
 
     let dir = tempfile::tempdir().unwrap();
     let ticket = || {
@@ -907,4 +907,52 @@ async fn interrupted_import_reuses_verified_pages_after_reopening_the_library() 
     assert_eq!(json!(resumed), json!(reference));
     reopened.write_finishing_checkpoints(&resumed).unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn rejected_sessions_sign_in_again_once_and_retry_the_request() {
+    let sign_ins = Arc::new(Mutex::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let rejected = Arc::new(tokio::sync::Barrier::new(2));
+    let s = server_async({
+        let sign_ins = sign_ins.clone();
+        let requests = requests.clone();
+        move |r| {
+            let sign_ins = sign_ins.clone();
+            let requests = requests.clone();
+            let rejected = rejected.clone();
+            async move {
+                if r.path == "auth" {
+                    *sign_ins.lock().unwrap() += 1;
+                    return (200, json!({"status":"ok"}));
+                }
+                let first = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(r.path.clone());
+                    requests.len() <= 2
+                };
+                // Both verification requests are rejected before either is answered.
+                if first {
+                    rejected.wait().await;
+                }
+                let body = match r.path.as_str() {
+                    "api/servers" => json!({"servers":[{"name":"My Navidrome","server_id":"registry-id","server_type":"navidrome"}]}),
+                    "api/sync" => json!({"total_tracks":0,"tracks":[],"provider_type":"navidrome","has_more":false,"next_page":null}),
+                    "api/mood_centroids" => json!({"rock":[{"index":1}]}),
+                    _ => unreachable!("unexpected AudioMuse endpoint {}", r.path),
+                };
+                (if first { 401 } else { 200 }, body)
+            }
+        }
+    })
+    .await;
+    let api = Client::connect(&connection(&s.url), "fixture-password")
+        .await
+        .unwrap();
+    api.verify().await.unwrap();
+    assert_eq!(*sign_ins.lock().unwrap(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    api.moods().await.unwrap();
+    assert_eq!(*sign_ins.lock().unwrap(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 5);
 }

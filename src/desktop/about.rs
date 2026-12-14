@@ -1,4 +1,4 @@
-//! Textamp's terminal artwork as decorative content in the macOS About pane.
+//! Presa's terminal artwork as decorative content in the macOS About pane.
 use super::*;
 
 /// Render the same themed ANSI cell artwork used by the terminal frontend.
@@ -38,7 +38,8 @@ pub(super) fn themed_artwork(id: &'static str, cx: &App) -> AnyElement {
         .id(id)
         .debug_selector(move || id.into())
         .role(Role::Image)
-        .aria_label("Textamp ANSI logo")
+        .aria_label("Presa ANSI logo")
+        .relative()
         .w_full()
         .flex_1()
         .min_h_0()
@@ -83,7 +84,7 @@ pub(super) fn themed_artwork(id: &'static str, cx: &App) -> AnyElement {
                 },
                 move |bounds, (origin, cell, glyphs), window, cx| {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        window.paint_layer(bounds, |window| {
+                        window.paint_layer(|window| {
                             for y in 0..height {
                                 for x in 0..width {
                                     let value = &source[(x, y)];
@@ -101,7 +102,7 @@ pub(super) fn themed_artwork(id: &'static str, cx: &App) -> AnyElement {
                                 }
                             }
                         });
-                        window.paint_layer(bounds, |window| {
+                        window.paint_layer(|window| {
                             for y in 0..height {
                                 for x in 0..width {
                                     let value = &source[(x, y)];
@@ -134,6 +135,8 @@ pub(super) fn themed_artwork(id: &'static str, cx: &App) -> AnyElement {
                     });
                 },
             )
+            .absolute()
+            .inset_0()
             .size_full(),
         )
         .into_any_element()
@@ -173,7 +176,7 @@ pub fn content(
             div()
                 .text_size(px(17.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Textamp"),
+                .child("Presa"),
         )
         .child(
             div()

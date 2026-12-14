@@ -1,27 +1,27 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::AppState;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::sources::{
+use presa::app::AppState;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::sources::{
     self, ActiveSource, LibraryChoice, SourceAction,
     dialogs::{Dialog, ServerForm},
     options::{self, OptionAction, OptionsPage},
 };
-use textamp::app::state::{SettingsFocus, SettingsPage, SettingsSection, View};
-use textamp::config::Config;
+use presa::app::state::{SettingsFocus, SettingsPage, SettingsSection, View};
+use presa::config::Config;
+use ratatui::{Terminal, backend::TestBackend};
 
 fn fixture() -> AppState {
     let mut state = AppState::new();
     state.view = View::Settings;
     state.settings_state.focus = SettingsFocus::Content;
-    state.sources.folders.push(textamp::library::FolderSource {
+    state.sources.folders.push(presa::library::FolderSource {
         id: "music".into(),
         name: "Music folder".into(),
-        location: textamp::library::FolderLocation::Local {
+        location: presa::library::FolderLocation::Local {
             path: "/fixture/music".into(),
         },
     });
-    state.sources.navidrome.push(textamp::navidrome::Source {
+    state.sources.navidrome.push(presa::navidrome::Source {
         id: "server".into(),
         name: "Home music".into(),
         url: "http://music.example:4533".into(),
@@ -32,7 +32,7 @@ fn fixture() -> AppState {
     state.active_library = Some("folder:music".into());
     state
 }
-fn press(state: &mut AppState, code: KeyCode) -> Vec<textamp::app::Action> {
+fn press(state: &mut AppState, code: KeyCode) -> Vec<presa::app::Action> {
     key_input::handle_key(
         KeyEvent::new(code, KeyModifiers::NONE),
         state,
@@ -44,9 +44,9 @@ fn draw(state: &mut AppState, width: u16, height: u16, name: &str) {
     state.terminal_height = height;
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
-    if let Ok(dir) = std::env::var("TEXTAMP_SETTINGS_PREVIEW_DIR") {
+    if let Ok(dir) = std::env::var("PRESA_SETTINGS_PREVIEW_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
         let cells: Vec<_> = terminal.backend().buffer().content.iter().map(|c| serde_json::json!({"s":c.symbol(),"fg":format!("{:?}",c.fg),"bg":format!("{:?}",c.bg)})).collect();
         std::fs::write(
@@ -81,7 +81,7 @@ fn setup_pages_have_matching_mouse_targets_and_keep_playback_unchanged() {
             },
             &mut state,
         );
-        assert_eq!(state.settings_state.section, SettingsSection::Textamp);
+        assert_eq!(state.settings_state.section, SettingsSection::Presa);
         assert_eq!(state.settings_state.focus, SettingsFocus::Content);
         for page in SettingsPage::ALL {
             state.settings_state.page = page;
@@ -90,7 +90,7 @@ fn setup_pages_have_matching_mouse_targets_and_keep_playback_unchanged() {
             assert!(
                 !state
                     .hit_regions
-                    .settings_textamp
+                    .settings_presa
                     .as_ref()
                     .unwrap()
                     .rows
@@ -162,7 +162,7 @@ fn library_connection_cancel_returns_to_setup_and_cache_is_separate() {
     press(&mut state, KeyCode::Enter);
     assert!(
         matches!(state.popups.confirm_dialog().map(|dialog| &dialog.on_confirm),
-        Some(textamp::app::state::ConfirmAction::ClearArtworkCache(LibraryChoice::Navidrome { source, .. })) if source.id == "server")
+        Some(presa::app::state::ConfirmAction::ClearArtworkCache(LibraryChoice::Navidrome { source, .. })) if source.id == "server")
     );
 }
 #[tokio::test]
@@ -174,7 +174,7 @@ async fn saving_a_server_connection_does_not_activate_it() {
         .set_library_dialog(Some(Dialog::Navidrome(ServerForm::new(Some(&source)))));
     state.playback.position_ms = 9876;
     let session = sources::navidrome::Session {
-        client: textamp::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
+        client: presa::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
         source,
         extensions: Default::default(),
     };
@@ -184,7 +184,7 @@ async fn saving_a_server_connection_does_not_activate_it() {
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     let generation = state.connection_generation;
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         sources::navidrome::NavAction::Connected {
             analysis: None,
             generation,
@@ -193,7 +193,7 @@ async fn saving_a_server_connection_does_not_activate_it() {
         }
         .into(),
         &mut state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
         &mut config,
         &tx,
     )
@@ -210,9 +210,9 @@ async fn saving_a_server_connection_does_not_activate_it() {
 async fn local_form_saves_path_and_name_together_and_cancel_discards_draft() {
     let mut state = fixture();
     let mut config = Config::default();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         LibraryChoice::AddFolder.action(),
         &mut state,
         &mut audio,
@@ -227,7 +227,7 @@ async fn local_form_saves_path_and_name_together_and_cancel_discards_draft() {
     ));
     press(&mut state, KeyCode::Esc);
     assert!(config.folder_sources.is_empty());
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         LibraryChoice::AddFolder.action(),
         &mut state,
         &mut audio,
@@ -237,7 +237,7 @@ async fn local_form_saves_path_and_name_together_and_cancel_discards_draft() {
     .await
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SourceAction::SaveLocal {
             path: dir.path().display().to_string(),
             name: "New folder".into(),
@@ -258,10 +258,10 @@ async fn local_form_saves_path_and_name_together_and_cancel_discards_draft() {
 #[tokio::test]
 async fn editing_active_webdav_returns_to_setup_without_interrupting_playback() {
     let mut state = fixture();
-    let source = textamp::library::FolderSource {
+    let source = presa::library::FolderSource {
         id: "music".into(),
         name: "Music share".into(),
-        location: textamp::library::FolderLocation::Webdav {
+        location: presa::library::FolderLocation::Webdav {
             url: "http://old.example/music/".into(),
             username: None,
             password_env: None,
@@ -292,14 +292,14 @@ async fn editing_active_webdav_returns_to_setup_without_interrupting_playback() 
     form.fields[0].value = "http://new.example/music/".into();
     let draft = form.draft().unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SourceAction::WebdavChecked {
             instance: draft.instance.clone(),
             result: Ok(draft),
         }
         .into(),
         &mut state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
         &mut config,
         &tx,
     )
@@ -317,7 +317,7 @@ async fn editing_active_webdav_returns_to_setup_without_interrupting_playback() 
 fn categories_and_controls_are_reachable_with_two_focus_targets() {
     let mut state = fixture();
     state.settings_state.focus = SettingsFocus::Sections;
-    for index in 0..textamp::app::state::SettingsState::CATEGORY_COUNT {
+    for index in 0..presa::app::state::SettingsState::CATEGORY_COUNT {
         assert_eq!(state.settings_state.category_index(), index);
         for (width, height) in [(100, 32), (80, 24), (40, 12)] {
             draw(&mut state, width, height, "navigation");
@@ -350,8 +350,8 @@ fn categories_and_controls_are_reachable_with_two_focus_targets() {
     assert_eq!(state.sources.active.folder().unwrap(), "music");
     assert!(matches!(
         press(&mut state, KeyCode::Esc).as_slice(),
-        [textamp::app::Action::Navigation(
-            textamp::app::action::NavigationAction::SetView(View::Browse)
+        [presa::app::Action::Navigation(
+            presa::app::action::NavigationAction::SetView(View::Browse)
         )]
     ));
 }
@@ -384,13 +384,13 @@ fn command_palette_opens_cancels_and_executes_from_settings() {
     let actions = press(&mut state, KeyCode::Enter);
     assert!(actions.iter().any(|a| matches!(
         a,
-        textamp::app::Action::System(textamp::app::action::SystemAction::Quit)
+        presa::app::Action::System(presa::app::action::SystemAction::Quit)
     )));
 }
 
 #[test]
 fn settings_panels_and_library_dialogs_use_active_theme() {
-    use textamp::ui::theme::{Theme, ThemeName};
+    use presa::ui::theme::{Theme, ThemeName};
     let mut state = fixture();
     for name in ThemeName::all() {
         state.theme = *name;
@@ -399,7 +399,7 @@ fn settings_panels_and_library_dialogs_use_active_theme() {
             state.settings_state.section = *section;
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             terminal
-                .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+                .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
                 .unwrap();
             let popup = state
                 .hit_regions
@@ -416,7 +416,7 @@ fn settings_panels_and_library_dialogs_use_active_theme() {
         );
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+            .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
             .unwrap();
         let rect = state
             .hit_regions
@@ -433,21 +433,21 @@ fn settings_panels_and_library_dialogs_use_active_theme() {
 
 #[tokio::test]
 async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() {
-    let profile = std::env::var_os("TEXTAMP_CARGO_TEST_PROFILE").expect(
+    let profile = std::env::var_os("PRESA_CARGO_TEST_PROFILE").expect(
         "Run persistent-settings checks through cargo test with its isolated profile runner",
     );
-    assert!(textamp::config::config_path().starts_with(std::path::PathBuf::from(profile)));
-    use textamp::app::action::SettingsAction;
-    use textamp::app::state::{ArtworkMode, SettingsPage};
+    assert!(presa::config::config_path().starts_with(std::path::PathBuf::from(profile)));
+    use presa::app::action::SettingsAction;
+    use presa::app::state::{ArtworkMode, SettingsPage};
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     let folders = [first.path(), second.path()]
         .into_iter()
         .enumerate()
-        .map(|(i, path)| textamp::library::FolderSource {
+        .map(|(i, path)| presa::library::FolderSource {
             id: format!("folder-{i}"),
             name: format!("Library {i}"),
-            location: textamp::library::FolderLocation::Local { path: path.into() },
+            location: presa::library::FolderLocation::Local { path: path.into() },
         })
         .collect::<Vec<_>>();
     let mut config = Config {
@@ -456,7 +456,7 @@ async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() 
     };
     let mut state = AppState::new();
     state.sources.folders = folders.clone();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     sources::dispatch(
         SourceAction::Choose(LibraryChoice::Folder(folders[0].clone())),
@@ -468,17 +468,15 @@ async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() 
     .await
     .unwrap();
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.page = SettingsPage::Themes;
     state.settings_state.focus = SettingsFocus::Content;
     state.settings_state.item_index = state
-        .textamp_settings()
+        .presa_settings()
         .iter()
-        .position(|item| {
-            *item == textamp::app::state::TextampSetting::Artwork(ArtworkMode::Halfblocks)
-        })
+        .position(|item| *item == presa::app::state::PresaSetting::Artwork(ArtworkMode::Halfblocks))
         .unwrap();
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SettingsAction::SettingsSelect.into(),
         &mut state,
         &mut audio,
@@ -494,8 +492,8 @@ async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() 
     );
 
     state.desktop_frontend = true;
-    textamp::app::dispatch::dispatch_action(
-        SettingsAction::ActivatePreference(textamp::app::state::TextampSetting::Artwork(
+    presa::app::dispatch::dispatch_action(
+        SettingsAction::ActivatePreference(presa::app::state::PresaSetting::Artwork(
             ArtworkMode::Braille,
         ))
         .into(),
@@ -520,11 +518,11 @@ async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() 
     .unwrap();
     assert_eq!(state.artwork.mode, ArtworkMode::Auto);
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.page = SettingsPage::Themes;
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let text: String = terminal
         .backend()
@@ -554,8 +552,8 @@ async fn artwork_choices_follow_each_library_and_settings_show_the_active_one() 
 fn downloaded_artwork_cache_is_scoped_to_each_library() {
     let first_key = format!("folder:art-first-{}", uuid::Uuid::new_v4());
     let second_key = format!("folder:art-second-{}", uuid::Uuid::new_v4());
-    let first = textamp::media::ArtworkCache::for_library(&first_key);
-    let second = textamp::media::ArtworkCache::for_library(&second_key);
+    let first = presa::media::ArtworkCache::for_library(&first_key);
+    let second = presa::media::ArtworkCache::for_library(&second_key);
     assert!(first.save("same-cover-id", b"first library"));
     assert!(second.save("same-cover-id", b"second library"));
     assert_eq!(
@@ -578,10 +576,10 @@ fn downloaded_artwork_cache_is_scoped_to_each_library() {
 
 #[tokio::test]
 async fn mouse_previews_theme_then_applies_on_second_click() {
-    use textamp::app::{Action, action::SettingsAction};
+    use presa::app::{Action, action::SettingsAction};
     let profile =
-        std::env::var_os("TEXTAMP_CARGO_TEST_PROFILE").expect("isolated Cargo test profile");
-    assert!(textamp::config::config_path().starts_with(std::path::PathBuf::from(profile)));
+        std::env::var_os("PRESA_CARGO_TEST_PROFILE").expect("isolated Cargo test profile");
+    assert!(presa::config::config_path().starts_with(std::path::PathBuf::from(profile)));
     for (width, height) in [(100, 32), (80, 24), (40, 12)] {
         let mut state = fixture();
         state.settings_state.focus = SettingsFocus::Sections;
@@ -603,11 +601,11 @@ async fn mouse_previews_theme_then_applies_on_second_click() {
         assert_eq!(state.settings_state.focus, SettingsFocus::Content);
         draw(&mut state, width, height, "mouse-appearance");
         let (index, selected) = state
-            .textamp_settings()
+            .presa_settings()
             .into_iter()
             .enumerate()
             .find_map(|(index, item)| match item {
-                textamp::app::state::TextampSetting::Theme(name) if name != state.theme => {
+                presa::app::state::PresaSetting::Theme(name) if name != state.theme => {
                     Some((index, name))
                 }
                 _ => None,
@@ -615,7 +613,7 @@ async fn mouse_previews_theme_then_applies_on_second_click() {
             .unwrap();
         state.settings_state.item_index = index;
         draw(&mut state, width, height, "mouse-theme");
-        let region = state.hit_regions.settings_textamp.clone().unwrap();
+        let region = state.hit_regions.settings_presa.clone().unwrap();
         let row = region
             .rows
             .iter()
@@ -629,10 +627,10 @@ async fn mouse_previews_theme_then_applies_on_second_click() {
         let actions = mouse_input::handle_mouse(click(row), &mut state);
         assert_eq!(state.settings_state.item_index, index);
         let mut config = Config::default();
-        let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+        let mut audio = presa::audio::AudioPlayer::new_without_audio();
         let (events, _inbox) = tokio::sync::mpsc::channel(8);
         for action in actions {
-            textamp::app::dispatch::dispatch_action(
+            presa::app::dispatch::dispatch_action(
                 action,
                 &mut state,
                 &mut audio,
@@ -648,18 +646,12 @@ async fn mouse_previews_theme_then_applies_on_second_click() {
         assert_eq!(
             state
                 .hit_regions
-                .settings_textamp
+                .settings_presa
                 .as_ref()
                 .unwrap()
                 .scroll_offset,
             region.scroll_offset
         );
-        if let Some(apply) = state.hit_regions.settings_apply {
-            assert!(matches!(
-                mouse_input::handle_mouse(click(apply), &mut state).as_slice(),
-                [Action::Settings(SettingsAction::SettingsSelect)]
-            ));
-        }
         assert!(matches!(
             press(&mut state, KeyCode::Enter).as_slice(),
             [Action::Settings(SettingsAction::SettingsSelect)]
@@ -674,7 +666,7 @@ async fn mouse_previews_theme_then_applies_on_second_click() {
 #[test]
 fn resizing_keeps_selection_and_keyboard_navigation_releases_mouse_scroll() {
     let mut state = fixture();
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.page = SettingsPage::Themes;
     press(&mut state, KeyCode::End);
     let selected = state.settings_state.item_index;
@@ -684,7 +676,7 @@ fn resizing_keeps_selection_and_keyboard_navigation_releases_mouse_scroll() {
         assert!(
             state
                 .hit_regions
-                .settings_textamp
+                .settings_presa
                 .as_ref()
                 .unwrap()
                 .rows
@@ -692,9 +684,9 @@ fn resizing_keeps_selection_and_keyboard_navigation_releases_mouse_scroll() {
                 .any(|(_, i)| *i == selected)
         );
     }
-    state.scroll.settings_textamp = Some(0);
+    state.scroll.settings_presa = Some(0);
     press(&mut state, KeyCode::Up);
-    assert!(state.scroll.settings_textamp.is_none());
+    assert!(state.scroll.settings_presa.is_none());
     assert_eq!(state.settings_state.item_index, selected - 1);
 }
 
@@ -702,20 +694,20 @@ fn resizing_keeps_selection_and_keyboard_navigation_releases_mouse_scroll() {
 fn appearance_without_a_library_omits_artwork_and_navigates_to_audio() {
     let mut state = AppState::new();
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.page = SettingsPage::Themes;
     state.settings_state.focus = SettingsFocus::Content;
     assert!(
         !state
-            .textamp_settings()
+            .presa_settings()
             .iter()
-            .any(|item| matches!(item, textamp::app::state::TextampSetting::Artwork(_)))
+            .any(|item| matches!(item, presa::app::state::PresaSetting::Artwork(_)))
     );
     draw(&mut state, 80, 24, "appearance");
     assert!(
         !state
             .hit_regions
-            .settings_textamp
+            .settings_presa
             .as_ref()
             .unwrap()
             .rows
@@ -725,34 +717,34 @@ fn appearance_without_a_library_omits_artwork_and_navigates_to_audio() {
     press(&mut state, KeyCode::Down);
     assert_eq!(state.settings_state.page, SettingsPage::Behavior);
     press(&mut state, KeyCode::Right);
-    use textamp::app::state::TextampSetting;
-    let settings = state.textamp_settings();
-    assert!(settings.contains(&TextampSetting::RemixAllowSameArtist));
+    use presa::app::state::PresaSetting;
+    let settings = state.presa_settings();
+    assert!(settings.contains(&PresaSetting::RemixAllowSameArtist));
     assert!(
         settings
             .iter()
-            .any(|item| matches!(item, TextampSetting::WebSearch(_)))
+            .any(|item| matches!(item, PresaSetting::WebSearch(_)))
     );
-    assert!(!settings.contains(&TextampSetting::Transcode));
+    assert!(!settings.contains(&PresaSetting::Transcode));
     draw(&mut state, 80, 24, "behavior");
 }
 
 #[tokio::test]
 async fn renderer_switch_preserves_library() {
-    use textamp::app::{action::SettingsAction, launch::ApplicationMode, state::TextampSetting};
-    let profile = std::env::var_os("TEXTAMP_CARGO_TEST_PROFILE").expect(
+    use presa::app::{action::SettingsAction, launch::ApplicationMode, state::PresaSetting};
+    let profile = std::env::var_os("PRESA_CARGO_TEST_PROFILE").expect(
         "Run persistent-settings checks through cargo test with its isolated profile runner",
     );
-    assert!(textamp::config::config_path().starts_with(std::path::PathBuf::from(profile)));
+    assert!(presa::config::config_path().starts_with(std::path::PathBuf::from(profile)));
     let mut state = AppState::new();
-    state.windowed_presentation = textamp::app::windowed_presentation::Presentation::windowed();
+    state.windowed_presentation = presa::app::windowed_presentation::Presentation::windowed();
     state.active_library = Some("unchanged-library".into());
     let mut config = Config::default();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (events, _inbox) = tokio::sync::mpsc::channel(16);
     for mode in [ApplicationMode::Text, ApplicationMode::Gui] {
-        textamp::app::dispatch::dispatch_action(
-            SettingsAction::ActivatePreference(TextampSetting::Presentation(mode)).into(),
+        presa::app::dispatch::dispatch_action(
+            SettingsAction::ActivatePreference(PresaSetting::Presentation(mode)).into(),
             &mut state,
             &mut audio,
             &mut config,
@@ -766,10 +758,10 @@ async fn renderer_switch_preserves_library() {
 
 #[test]
 fn caches_opens_the_selected_library_and_about_hides_the_log_until_activated() {
-    use textamp::app::{action::SettingsAction, handlers::dispatch_settings};
+    use presa::app::{action::SettingsAction, handlers::dispatch_settings};
     let mut state = fixture();
     let active = state.active_library.clone();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let mut config = Config::default();
     let (tx, _) = tokio::sync::mpsc::channel(4);
     state.settings_state.select_category(4);
@@ -806,9 +798,7 @@ fn caches_opens_the_selected_library_and_about_hides_the_log_until_activated() {
         );
         assert!(matches!(
             actions.as_slice(),
-            [textamp::app::Action::Settings(
-                SettingsAction::SettingsSelect
-            )]
+            [presa::app::Action::Settings(SettingsAction::SettingsSelect)]
         ));
         let result = dispatch_settings::dispatch(
             &tx,
@@ -821,7 +811,7 @@ fn caches_opens_the_selected_library_and_about_hides_the_log_until_activated() {
         assert_eq!(
             matches!(
                 result.as_slice(),
-                [textamp::app::Action::Settings(
+                [presa::app::Action::Settings(
                     SettingsAction::ReadActivityHistory
                 )]
             ),

@@ -105,7 +105,7 @@ impl SurfaceView {
                             theme != crate::app::theme::ThemeName::BrushedAluminum,
                             |header| header.border_b_1().border_color(cx.theme().border),
                         )
-                        .bg(cx.theme().muted.opacity(0.35))
+                        .bg(crate::desktop::theme::column_header_background(cx))
                         .child(
                             div()
                                 .min_w_0()
@@ -262,7 +262,7 @@ impl SurfaceView {
                                             header.border_b_1().border_color(cx.theme().border)
                                         },
                                     )
-                                    .bg(cx.theme().muted.opacity(0.35))
+                                    .bg(crate::desktop::theme::column_header_background(cx))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -311,7 +311,7 @@ impl SurfaceView {
             .text_color(cx.theme().foreground)
             .text_size(px(13.))
             .track_focus(&self.focus)
-            .key_context("TextampSurface")
+            .key_context("PresaSurface")
             .capture_action(
                 cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
                     this.dismiss(window, cx);

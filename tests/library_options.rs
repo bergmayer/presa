@@ -1,25 +1,25 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use textamp::app::action::SettingsAction;
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::sources::{
+use presa::app::action::SettingsAction;
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::sources::{
     ActiveSource, LibraryChoice, SourceAction, cache,
     dialogs::Dialog,
     options::{self, OptionAction, OptionsPage},
 };
-use textamp::app::state::{PlayStatus, SettingsFocus, SettingsSection, View};
-use textamp::app::{Action, AppState, Event};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::{
+use presa::app::state::{PlayStatus, SettingsFocus, SettingsSection, View};
+use presa::app::{Action, AppState, Event};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::{
     FolderLocation, FolderSource,
     cache::REFRESH_INTERVAL,
     tree::{KEY, Tree},
+};
+use ratatui::{Terminal, backend::TestBackend};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -62,7 +62,7 @@ fn select(state: &mut AppState, action: OptionAction) {
 fn draw(state: &mut AppState, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|f| state.apply_render_feedback(textamp::ui::render(f, state)))
+        .draw(|f| state.apply_render_feedback(presa::ui::render(f, state)))
         .unwrap();
     terminal
         .backend()
@@ -221,6 +221,7 @@ async fn inactive_scan_clear_and_failure_preserve_other_cache_and_playback() {
         &choice,
         request.wrapping_sub(1),
         &Ok(cache::ScanResult {
+            removed_folder_tracks: Default::default(),
             folder_radio: None,
             updated: 123,
             warning: None
@@ -367,8 +368,7 @@ async fn clear_cancels_scan_and_late_completion_cannot_repopulate_or_switch() {
     };
     state.sources.folders = vec![source.clone()];
     state.sources.active = ActiveSource::Folder(source.id.clone());
-    let mut folders =
-        textamp::library::models::FolderNavigationState::for_library("fixture".into());
+    let mut folders = presa::library::models::FolderNavigationState::for_library("fixture".into());
     folders.loading = true;
     state.folder_state = Some(folders);
     let (tx, mut rx) = mpsc::channel(64);
@@ -384,6 +384,7 @@ async fn clear_cancels_scan_and_late_completion_cannot_repopulate_or_switch() {
         &choice,
         request,
         &Ok(cache::ScanResult {
+            removed_folder_tracks: Default::default(),
             folder_radio: None,
             updated: 123,
             warning: None
@@ -394,7 +395,7 @@ async fn clear_cancels_scan_and_late_completion_cannot_repopulate_or_switch() {
     assert_eq!(store.bytes().unwrap(), 0);
     assert!(cache::maintenance_paused(&state));
     assert!(!state.folder_state.as_ref().unwrap().loading);
-    textamp::app::sources::refresh_due_caches(&mut state, &tx);
+    presa::app::sources::refresh_due_caches(&mut state, &tx);
     assert!(state.sources.listing.is_none());
     assert!(!cache::running(&choice, &state));
     cache::resume(&choice, &mut state);

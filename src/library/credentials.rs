@@ -28,7 +28,7 @@ pub fn load_source(provider: &str, id: &str) -> Result<Option<Zeroizing<String>>
         "Invalid credential provider"
     );
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = crate::config::XdgPaths::new("textamp")
+    let path = crate::config::XdgPaths::new("presa")
         .data_dir
         .join(format!("{provider}-credentials.toml"));
     Ok(read(&path)?
@@ -43,7 +43,7 @@ pub(crate) fn migrate_analysis_folder(
     use_connection: bool,
 ) -> Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = crate::config::XdgPaths::new("textamp")
+    let path = crate::config::XdgPaths::new("presa")
         .data_dir
         .join("audiomuse-credentials.toml");
     let mut credentials = read(&path)?;
@@ -68,7 +68,7 @@ pub fn save_source(provider: &str, id: &str, password: SecretString) -> Result<(
         "Invalid credential provider"
     );
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let path = crate::config::XdgPaths::new("textamp")
+    let path = crate::config::XdgPaths::new("presa")
         .data_dir
         .join(format!("{provider}-credentials.toml"));
     let mut credentials = read(&path)?;

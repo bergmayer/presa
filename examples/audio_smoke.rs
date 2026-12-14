@@ -1,5 +1,5 @@
 //! Audio smoke test — builds a short WAV sine wave in memory, hands it to
-//! the project's `RodioBackend`, and reports whether playback transitions
+//! the project's `AudioPlayer`, and reports whether playback transitions
 //! through the expected states (playing → finished).
 //!
 //! Run with:
@@ -7,17 +7,17 @@
 //!
 //! Silent by default; pass --audible to hear a 440 Hz tone on the default output.
 //! Checks play, pause, resume, seek, and natural completion.
-//! Use --direct to isolate the native output from Textamp's decoder/ring pipeline.
+//! Use --direct to isolate the native output from Presa's decoder/ring pipeline.
 //! Use --stream for silent HTTP-stream seeking, pause, and cancellation checks.
 
+use presa::audio::AudioPlayer;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use textamp::audio::{AudioBackend, RodioBackend};
 
 /// Exercise the HTTP -> decoder -> device path with generated fixture audio.
 /// Silent, including when --audible is supplied: this is a transport check.
 async fn stream_smoke(wav: Vec<u8>) {
-    use textamp::audio::{AudioEvent, AudioPlayer};
+    use presa::audio::{AudioEvent, AudioPlayer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn ready(rx: &mut tokio::sync::mpsc::Receiver<AudioEvent>, id: u64) {
@@ -80,7 +80,7 @@ async fn stream_smoke(wav: Vec<u8>) {
     );
     println!("PASS: streamed forward seek preserves pause and position");
 
-    player.resume();
+    player.resume().expect("resume native playback");
     player.seek(Duration::from_millis(500)).unwrap();
     ready(&mut receiver, player.playback_id()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -140,10 +140,10 @@ fn main() {
         let mut fixture = tempfile::NamedTempFile::new().unwrap();
         fixture.write_all(&wav).unwrap();
         fixture.flush().unwrap();
-        let mut player = textamp::audio::AudioPlayer::new().expect("native output");
+        let mut player = presa::audio::AudioPlayer::new().expect("native output");
         player.set_volume(0.0);
         player
-            .play_file(textamp::library::MediaFile::local(fixture.path().into()))
+            .play_file(presa::library::MediaFile::local(fixture.path().into()))
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         player.pause();
@@ -155,7 +155,7 @@ fn main() {
             (Duration::from_secs(2)..Duration::from_millis(2100)).contains(&position),
             "{position:?}"
         );
-        player.resume();
+        player.resume().expect("resume native playback");
         player.seek(Duration::from_millis(4500)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !player.is_finished() && Instant::now() < deadline {
@@ -188,13 +188,13 @@ fn main() {
         return;
     }
 
-    let mut backend = match RodioBackend::new() {
+    let mut backend = match AudioPlayer::new() {
         Ok(b) => {
-            println!("RodioBackend: opened default output stream.");
+            println!("AudioPlayer: opened default output stream.");
             b
         }
         Err(e) => {
-            eprintln!("FAIL: RodioBackend::new: {e}");
+            eprintln!("FAIL: AudioPlayer::new: {e}");
             std::process::exit(1);
         }
     };
@@ -227,13 +227,20 @@ fn main() {
     backend.pause();
     std::thread::sleep(Duration::from_millis(50));
     assert!(backend.is_paused(), "pause did not take effect");
-    backend.resume();
+    backend.resume().unwrap();
+    let resume_deadline = Instant::now() + Duration::from_secs(1);
+    while !backend.is_playing() && Instant::now() < resume_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(backend.is_playing(), "resume did not take effect");
-    assert!(backend.seek(Duration::from_millis(200)), "seek failed");
+    backend
+        .seek(Duration::from_millis(200))
+        .expect("seek failed");
     println!("PASS: pause, resume, and buffered seek");
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f32(duration_secs + 1.0);
     while Instant::now() < deadline {
+        assert!(backend.take_failures().is_empty(), "audio backend failure");
         if backend.is_finished() {
             let elapsed = started.elapsed().as_millis();
             println!(
@@ -247,11 +254,11 @@ fn main() {
     }
 
     eprintln!(
-        "FAIL: sink never drained within the deadline: position={:?}, playing={}, paused={}, underruns={}",
+        "FAIL: sink never drained within the deadline: position={:?}, playing={}, paused={}, failures={:?}",
         backend.position(),
         backend.is_playing(),
         backend.is_paused(),
-        backend.underrun_count(),
+        backend.take_failures(),
     );
     std::process::exit(4);
 }

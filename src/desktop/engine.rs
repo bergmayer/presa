@@ -34,6 +34,7 @@ pub struct Snapshot {
     pub sidebar_options: Vec<super::preferences::SidebarOption>,
     pub status: String,
     pub download_notification: bool,
+    pub retry_library: bool,
     pub error: Option<String>,
     pub loading: Option<String>,
     pub library_stations: Vec<crate::library::station::Station>,
@@ -115,8 +116,10 @@ impl Snapshot {
             let Some(analysis) = app::sources::sonic::choice_key(choice, state) else {
                 continue;
             };
-            self.catalog_sync_dates
-                .insert(key.clone(), app::sources::cache::last_full_sync(state, &key));
+            self.catalog_sync_dates.insert(
+                key.clone(),
+                app::sources::cache::last_full_sync(state, &key),
+            );
             if !state.sources.sonic_disabled_libraries.contains(&analysis) {
                 self.sonic_enabled.insert(key.clone());
             }
@@ -163,6 +166,7 @@ impl Snapshot {
             self.muted,
             self.seekable,
             self.error.clone(),
+            self.retry_library,
             self.status.clone(),
             self.loading.clone(),
         );
@@ -198,6 +202,12 @@ impl Snapshot {
             .unwrap_or_default()
             .replace("Settings (F2)", "Settings (⌘,)");
         self.loading = app::activity::message(state).map(str::to_owned);
+        self.retry_library = self.error.is_some()
+            && connection.is_none_or(|status| {
+                !matches!(status.phase, app::settings_transfer::Progress::Failed(_))
+            })
+            && state.notifications.error_target
+                == Some(app::state::NotificationTarget::RefreshLibrary);
         self.download_notification = self.error.is_none()
             && if self.loading.is_some() {
                 app::activity::target(state).is_some()
@@ -219,6 +229,7 @@ impl Snapshot {
                     self.muted,
                     self.seekable,
                     self.error.clone(),
+                    self.retry_library,
                     self.status.clone(),
                     self.loading.clone(),
                 )
@@ -304,7 +315,6 @@ pub enum Command {
         revision: u64,
         control: usize,
         option: bool,
-        shift: bool,
     },
     ArtistContext {
         target: super::browser::Target,
@@ -347,17 +357,16 @@ pub enum Command {
     },
     TrackContext {
         target: super::browser::Target,
-        label: String,
+        action: super::TrackMenuAction,
     },
     PlayerMode(usize),
     PlayerTool {
-        visualizer: bool,
         open: bool,
     },
     ExitPlayer,
     Preference {
         generation: u64,
-        setting: app::state::TextampSetting,
+        setting: app::state::PresaSetting,
     },
     CoreKey(crossterm::event::KeyEvent),
     Catalog(String),
@@ -382,6 +391,7 @@ pub enum Command {
         actions: Vec<Action>,
     },
     JumpLetter {
+        keyboard: bool,
         generation: u64,
         column: usize,
         identity: String,
@@ -577,7 +587,7 @@ impl Engine {
             ..Default::default()
         });
         let (ready, initialized) = mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new().name("textamp-engine".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("presa-engine".into()).spawn(move || {
             let result = (|| -> anyhow::Result<()> {
                 let runtime = tokio::runtime::Runtime::new()?;
                 let result = runtime.block_on(async {
@@ -599,6 +609,7 @@ impl Engine {
                         let mut player_projection=super::player_model::Projection::default();
                         let mut inspection=super::navigation::Inspection::default();
                         let mut cached_columns=vec![];
+                        let mut presentation=super::navigation::Presentation::default();
                         let mut cached_preview=None;
                         let mut cached_queue=None;
                         let mut changes=ProjectionChange::Content;
@@ -646,7 +657,7 @@ impl Engine {
                             }
                             radio_was_visible=radio_visible;
                             let mut active_surface=updates.borrow().surface.clone();
-                            let mut presentation=super::navigation::Presentation {columns:cached_columns.clone(),preview:cached_preview.clone(),artwork:None};
+                            app::sources::navidrome::commands::reconcile_visible_favorites(state, &events, true);
                             if graphical && changes!=ProjectionChange::Playback {
                             if state.view==app::View::Settings {settings_request=settings_request.wrapping_add(1);state.view=main_view;}else {main_view=state.view;}
                             if let Some((generation, category, column)) = desktop_focus {
@@ -678,7 +689,6 @@ impl Engine {
                                 && let Some(seed)=state.current_track() && !state.track_pane_similar.contains_key(&seed.rating_key) && !state.track_pane_similar_loading.contains(&seed.rating_key) {
                                 app::dispatch::dispatch_action(app::action::DataAction::LoadTrackPaneSimilar{rating_key:seed.rating_key.clone()}.into(),state,audio,config,&events).await?;
                             }
-                            app::sources::navidrome::commands::reconcile_visible_favorites(state, &events, true);
                             super::connection::refresh(state, &mut connection);
                             app::settings_transfer::refresh_parked(state);
                             active_surface=if (state.staged_settings.is_some() || connection.as_ref().is_some_and(|s:&super::connection::Status|!matches!(s.phase,app::settings_transfer::Progress::Saved))) && matches!(state.popups.library_dialog(),Some(app::sources::dialogs::Dialog::Navidrome(_) | app::sources::dialogs::Dialog::Webdav(_) | app::sources::dialogs::Dialog::Local(_))) {None}else{super::surface::project(state).filter(|model|model.palette || !super::workspace::owns(state))};
@@ -1083,11 +1093,11 @@ impl Engine {
                                         if generation != state.library_generation {continue;}
                                         app::queue_controls::activate(state,tool)
                                     },
-                                    Some(Command::ColumnControl {generation,column,identity,revision,control,option,shift}) => {
+                                    Some(Command::ColumnControl {generation,column,identity,revision,control,option}) => {
                                         if generation != state.library_generation {vec![]} else {
                                             super::browser::columns(state).get(column)
                                                 .filter(|c| c.identity==identity && c.revision==revision)
-                                                .and_then(|c| c.header_controls.get(control)).map(|c| c.actions_for(option,shift)).unwrap_or_default()
+                                                .and_then(|c| c.header_controls.get(control)).map(|c| c.actions_for(option)).unwrap_or_default()
                                         }
                                     },
                                     Some(Command::ArtistContext {target,biography}) => {
@@ -1102,24 +1112,25 @@ impl Engine {
                                             app::command_palette::run(if biography {PaletteCommandKind::ShowArtistBio} else {PaletteCommandKind::ArtistRadio},state)
                                         }
                                     },
-                                    Some(Command::TrackContext {target,label})=>{
-                                        if !super::browser::valid(state,&target){vec![]}else if target.column == super::browser::PLAYER_QUEUE && matches!(label.as_str(), "Remove Above" | "Remove Below") {
-                                            vec![app::action::QueueAction::RemoveQueueSide { row: target.row, above: label == "Remove Above" }.into()]
-                                        }else {
+                                    Some(Command::TrackContext {target,action})=>{
+                                        if !super::browser::valid(state,&target){vec![]}else if let super::TrackMenuAction::RemoveSide { above } = action {
+                                            if target.column == super::browser::PLAYER_QUEUE {
+                                                vec![app::action::QueueAction::RemoveQueueSide { row: target.row, above }.into()]
+                                            } else { vec![] }
+                                        }else if let super::TrackMenuAction::Track(kind) = action {
                                             let track=super::browser::target_column(state,target.column).and_then(|c|c.tracks.get(target.row).cloned());
                                             if let Some(track)=track {
                                                 select_target(state,&target,super::browser::Selection::Context,super::browser::Intent::Focus);
                                                 if target.column!=super::browser::PLAYER_QUEUE {desktop_focus=Some((target.generation,state.browse_category,target.column));}
-                                                if let Some(entry)=crate::app::track_context::track_context_entries(state,&track,false).into_iter().chain(crate::app::track_context::now_playing_context(crate::app::track_context::ContextPolicy::for_state(state),&track)).find(|e|e.label==label) {
+                                                if let Some(entry)=crate::app::track_context::track_context_entries(state,&track,false).into_iter().chain(crate::app::track_context::now_playing_context(crate::app::track_context::ContextPolicy::for_state(state),&track)).find(|e|e.kind==kind) {
                                                     if matches!(entry.kind,crate::app::track_context::ContextKind::AddToPlaylist) {select_target(state,&target,super::browser::Selection::Context,super::browser::Intent::AddTracksToPlaylist)} else if target.column==super::browser::PLAYER_QUEUE && matches!(entry.kind,crate::app::track_context::ContextKind::PlayTrack|crate::app::track_context::ContextKind::PlayTrackAndFollowing) {super::queue::play_at(state,target.row)}else{app::command_palette::run(PaletteCommandKind::FromTrackContext {kind:entry.kind,track:Box::new(track)},state)}
                                                 }else{vec![]}
                                             }else{vec![]}
-                                        }
+                                        } else { vec![] }
                                     },
                                     Some(Command::PreferStation(id)) => {
                                         config.ui.library_radio_station = Some(id);
-                                        if let Err(error) = crate::config::save_config(config) { state.set_status(error.to_string()); }
-                                        vec![]
+                                        vec![app::action::SettingsAction::SaveSettings.into()]
                                     }
                                     Some(Command::ToggleQueue)=>vec![app::action::NavigationAction::ToggleQueuePanel.into()],
                                     Some(Command::PlayerKey(key))=>{player_navigation_serial=player_navigation_serial.wrapping_add(1);queue_key(state,key,config)},
@@ -1127,7 +1138,7 @@ impl Engine {
                                         desktop_focus=None;navigation_serial+=1;navigation_origin=super::browser::Origin::Keyboard;
                                         if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) && key.code==crossterm::event::KeyCode::Char('l') {super::surface::navigate(PaletteCommandKind::GotoLibrary,state,config)}else if state.view==app::View::NowPlaying && matches!(key.code,crossterm::event::KeyCode::Up|crossterm::event::KeyCode::Down|crossterm::event::KeyCode::Home|crossterm::event::KeyCode::End|crossterm::event::KeyCode::PageUp|crossterm::event::KeyCode::PageDown) {queue_key(state,key,config)}else{app::handlers::key_input::handle_key(key,state,config)}
                                     },
-                                    Some(Command::PlayerTool{visualizer,open})=>{if visualizer {state.desktop_visualizer_window=open;}else{similar_window=open;} vec![]},
+                                    Some(Command::PlayerTool{open})=>{similar_window=open; vec![]},
                                     Some(Command::PlayerMode(mode))=>{select_player_mode(state,mode);vec![]},
                                     Some(Command::ExitPlayer)=>{
                                         if state.desktop_player_fullscreen.is_open() {state.desktop_player_fullscreen=app::state::DesktopFullscreenView::Closed;vec![]}
@@ -1135,7 +1146,7 @@ impl Engine {
                                     },
                                     Some(Command::Preference {generation,setting})=>{
                                         if generation!=state.library_generation {continue;}
-                                        let mut actions = if matches!(setting, app::state::TextampSetting::Presentation(_)) {
+                                        let mut actions = if matches!(setting, app::state::PresaSetting::Presentation(_)) {
                                             inspection.take(state,std::time::Instant::now(),true).unwrap_or_default()
                                         } else { vec![] };
                                         actions.push(app::action::SettingsAction::ActivatePreference(setting).into());
@@ -1209,14 +1220,23 @@ impl Engine {
                                     Some(Command::GuardedActions {generation,target,actions}) => {
                                         if generation==state.library_generation && target.as_ref().is_none_or(|t|super::browser::valid(state,t)) {actions} else {vec![]}
                                     },
-                                    Some(Command::JumpLetter {generation,column,identity,letter,second}) => {
+                                    Some(Command::JumpLetter {generation,column,identity,letter,second,keyboard}) => {
                                         if presentation.columns.get(column).is_some_and(|c| generation == state.library_generation && c.identity == identity) {
-                                            let target = app::alphabet::letter_position(state, column, letter, second);
-                                            if let Some(position) = target {
-                                                state.scroll.browse = Some((column, position));
+                                            if app::alphabet::jump(state, column, letter, second) {
                                                 changes = ProjectionChange::Selection;
                                                 navigation_serial += 1;
                                                 navigation_origin = super::browser::Origin::AlphabetJump;
+                                                if presentation.columns.len() > column + 1 {
+                                                    if let Some(nav) = state.browse_nav_mut() { nav.focused_column = column; }
+                                                    defer_inspection = keyboard;
+                                                    if !keyboard {
+                                                        inspection.cancel(state);
+                                                        if let Some(row) = state.browse_nav().and_then(|nav| nav.focused()).map(|c| c.selected_index) {
+                                                            let actions = select(state,column,row,false);
+                                                            for action in actions {app::dispatch::dispatch_action(action,state,audio,config,&events).await?;}
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         vec![]
@@ -1344,9 +1364,8 @@ impl Engine {
                                             && let Some(column)=state.browse_nav().map(|nav|nav.focused_column)
                                             && app::view_options::library_grid(state,column) {
                                             if move_album_grid(state,column,column_delta,row_delta,grid_columns) {
-                                                if presentation.columns.get(column+1).is_some_and(|child| child.album_page.is_some())
-                                                    && state.browse_nav().and_then(|nav| nav.focused()?.selected_item()).is_some_and(|item| matches!(item, app::state::BrowseItem::Album { .. })) {
-                                                    inspection.schedule_album_grid(state,std::time::Instant::now(),presentation.clone());
+                                                if presentation.columns.len() > column + 1 {
+                                                    inspection.schedule_album(state,std::time::Instant::now(),presentation.clone());
                                                 } else {
                                                     inspection.cancel(state);
                                                 }
@@ -1359,7 +1378,7 @@ impl Engine {
                                             if row_delta!=0 || (column_delta>0 && inspection.pending_column()==Some(column)) {continue;}
                                         }
                                         if column_delta!=0 {inspection.cancel(state);}
-                                        if row_delta!=0 && sidebar_cursor.is_none() && !state.list_filter.active {defer_inspection=true;changes=ProjectionChange::Selection;}
+                                        if row_delta!=0 && sidebar_cursor.is_none() {defer_inspection=true;changes=ProjectionChange::Selection;}
 
                                         if sidebar_cursor.is_some() {
                                             if let Some(command)=super::sidebar::navigate(state,&mut sidebar_cursor,column_delta,row_delta) {let _=actor_commands.send(command);}
@@ -1408,17 +1427,20 @@ impl Engine {
                                         } else {vec![]}
                                     },
                                     Some(Command::Select {target, mode, origin, intent}) => {
-                                        inspection.cancel(state);
-
                                         sidebar_cursor=None;
                                         if !super::browser::valid(state,&target) {vec![]}
                                         else {
+                                            inspection.cancel(state);
                                             navigation_serial+=1;navigation_origin=origin;
                                             if target.column != super::browser::PLAYER_QUEUE {
                                                 let enter_child = sheet_browser && mode == super::browser::Selection::Single && intent == super::browser::Intent::Inspect;
                                                 desktop_focus = Some((target.generation, state.browse_category, target.column + usize::from(enter_child)));
                                             }
-                                            select_target(state,&target,mode,intent)
+                                            let actions = select_target(state,&target,mode,intent);
+                                            if !sheet_browser && mode == super::browser::Selection::Single && intent == super::browser::Intent::Inspect {
+                                                show_requested_album(state, &actions);
+                                            }
+                                            actions
                                         }
                                     },
                                     None => vec![SystemAction::Quit.into()],
@@ -1437,6 +1459,13 @@ impl Engine {
                             };
                             if defer_inspection {
                                 let focused=state.browse_nav().map(|nav|nav.focused_column).or_else(||state.folder_state.as_ref().map(|nav|nav.focused_column));
+                                if let Some(column) = focused
+                                    && presentation.shows_album_after(column)
+                                    && state.browse_nav().and_then(|nav| nav.focused()?.selected_item()).is_some_and(|item| matches!(item, app::state::BrowseItem::Album { .. }))
+                                {
+                                    inspection.schedule_album(state,std::time::Instant::now(),presentation.clone());
+                                    continue;
+                                }
                                 if actions.is_empty()
                                     && let Some(column)=focused.filter(|column| presentation.columns.len()>column+1) {
                                         let row=state.browse_nav().and_then(|nav|nav.columns.get(column).map(|c|c.selected_index)).or_else(||state.folder_state.as_ref().and_then(|nav|nav.columns.get(column).map(|c|c.selected_index)));
@@ -1464,12 +1493,13 @@ impl Engine {
                                         continue;
                                     }
                                     Action::Navigation(app::action::NavigationAction::SetView(app::View::NowPlaying))
-                                        if !state.desktop_player_visible && !sheet_browser => {
+                                        => {
+                                        let opening = !state.desktop_player_visible && !sheet_browser;
                                         let previous = updates.borrow();
                                         let focused_content = previous.sheet_shows_inspector() || (previous.sidebar_cursor.is_none()
                                             && previous.columns.get(previous.focused_column).is_some_and(|column| !column.hidden)
                                             && (desktop_focus.is_some() || previous.focused_column > 0 || (!state.category_column_focused && state.focus == app::state::Focus::Right)));
-                                        sheet_browser = state.tui_sidebar_visible;
+                                        sheet_browser = opening && state.tui_sidebar_visible;
                                         state.desktop_player_visible=!sheet_browser;
                                         state.windowed_presentation.set_workspace(app::windowed_presentation::Workspace::NowPlaying);
                                         player_reveal_generation=player_reveal_generation.wrapping_add(1);
@@ -1483,12 +1513,6 @@ impl Engine {
                                         state.palette.close();
                                         continue;
                                     },
-                                    Action::Navigation(app::action::NavigationAction::SetView(app::View::NowPlaying))=>{
-                                        sheet_browser=false;
-                                        state.windowed_presentation.set_workspace(app::windowed_presentation::Workspace::NowPlaying);
-                                        player_reveal_generation=player_reveal_generation.wrapping_add(1);state.desktop_player_visible=true;
-                                        continue;
-                                    },
                                     Action::Navigation(app::action::NavigationAction::ToggleFullscreen)=>{
                                         state.desktop_player_fullscreen=match state.desktop_player_fullscreen {app::state::DesktopFullscreenView::Closed=>app::state::DesktopFullscreenView::Visualizer,_=>app::state::DesktopFullscreenView::Closed};
                                         if state.desktop_player_fullscreen.is_open(){player_reveal_generation=player_reveal_generation.wrapping_add(1);state.desktop_player_visible=true;}state.palette.close();continue;
@@ -1499,8 +1523,9 @@ impl Engine {
                                     _=>{},
                                 }
                                 }
-                                if matches!(&action,Action::Browse(app::action::BrowseAction::OpenInLibrary{..})) {state.windowed_presentation.set_workspace(app::windowed_presentation::Workspace::Library);sidebar_cursor=None;desktop_focus=None;inspection.cancel(state);navigation_serial+=1;navigation_origin=super::browser::Origin::LibraryJump;}
                                 let jump = matches!(&action,Action::Browse(app::action::BrowseAction::OpenInLibrary{..}));
+                                if jump {state.windowed_presentation.set_workspace(app::windowed_presentation::Workspace::Library);sidebar_cursor=None;desktop_focus=None;inspection.cancel(state);navigation_serial+=1;navigation_origin=super::browser::Origin::LibraryJump;}
+
                                 let undo = matches!(&action,Action::Navigation(app::action::NavigationAction::Undo|app::action::NavigationAction::Back));
                                 if matches!(action, Action::Navigation(app::action::NavigationAction::ToggleSidebar))
                                     && state.tui_sidebar_visible
@@ -1536,7 +1561,7 @@ impl Engine {
                 let message = error.to_string();
                 let _ = ready.send(Err(message.clone()));
                 let previous = updates.borrow().clone();
-                updates.send_replace(Snapshot { status: message.clone(), error: Some(message), loading: None, ..previous });
+                updates.send_replace(Snapshot { status: message.clone(), error: Some(message), retry_library: false, loading: None, ..previous });
             }
         })?;
         initialized.recv()?.map_err(anyhow::Error::msg)?;
@@ -1780,8 +1805,11 @@ fn select(state: &mut AppState, column: usize, row: usize, play: bool) -> Vec<Ac
             return vec![QueueAction::PlayTrack(Box::new(track)).into()];
         }
     }
-    state.list_filter.category = state.browse_category;
-    app::handlers::key_input::get_filter_drilldown_actions(state)
+    app::browse_drill::drill_selection(
+        state,
+        state.browse_category,
+        app::browse_drill::Drill::Enter,
+    )
 }
 
 fn move_album_grid(
@@ -1854,6 +1882,40 @@ fn move_album_grid(
     state.focus = app::state::Focus::Right;
     state.category_column_focused = false;
     true
+}
+
+fn show_requested_album(state: &mut AppState, actions: &[Action]) {
+    use app::action::MillerAction;
+    if !actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::Miller(
+                MillerAction::LoadAlbumTracksForMiller { .. }
+                    | MillerAction::LoadGenreTracksForMiller { .. }
+            )
+        )
+    }) {
+        return;
+    }
+    let Some(app::state::BrowseItem::Album { key, title, .. }) =
+        state.browse_nav().and_then(|nav| nav.selected_item())
+    else {
+        return;
+    };
+    let tracks = app::sources::navidrome::effects::cached_album_tracks(state, key);
+    let mut child = app::state::BrowseColumn::new_with_tracks(
+        format!("tracks — {title}"),
+        state.track_items(&tracks),
+        tracks,
+    );
+    child.play_all_row = Some(app::state::PlayAllRow::Album {
+        rating_key: key.clone(),
+        title: title.clone(),
+    });
+    state.initialize_column_artwork(&mut child);
+    if let Some(nav) = state.browse_nav_mut() {
+        nav.replace_child_column(child);
+    }
 }
 
 fn navigate_browser_rows(state: &mut AppState, delta: i8) -> Vec<Action> {
@@ -2105,6 +2167,17 @@ fn select_target(
             }
         }
     }
+    if intent == super::browser::Intent::Inspect
+        && projected.rows[target.row].kind == super::browser::Kind::Album
+        && state.view == app::View::Browse
+        && state.browse_category != app::BrowseCategory::Folders
+    {
+        return app::browse_drill::drill_selection(
+            state,
+            state.browse_category,
+            app::browse_drill::Drill::Click,
+        );
+    }
     let mut actions = select(
         state,
         target.column,
@@ -2252,10 +2325,7 @@ mod tests {
                 .starts_with("http://127.0.0.1:")
         );
         assert_eq!(config.playback.default_volume, 0.0);
-        assert_eq!(
-            std::env::var("TEXTAMP_TEST_NATIVE_AUDIO").as_deref(),
-            Ok("1")
-        );
+        assert_eq!(std::env::var("PRESA_TEST_NATIVE_AUDIO").as_deref(), Ok("1"));
         let engine = Engine::start_mode(
             false,
             app::launch::Mode::Windowed(app::launch::WindowedMode::Gui),
@@ -2610,7 +2680,7 @@ mod tests {
     fn actor_leaves_audio_player_for_sidebar_destinations() {
         use app::state::LibraryRoot;
         assert!(
-            std::env::var("TEXTAMP_ACTOR_FIXTURE_URL")
+            std::env::var("PRESA_ACTOR_FIXTURE_URL")
                 .unwrap()
                 .starts_with("http://127.0.0.1:")
         );
@@ -2663,7 +2733,7 @@ mod tests {
     #[ignore = "requires an isolated XDG profile and the loopback desktop catalog fixture"]
     fn actor_sidebar_destinations_load_during_slow_similarity_requests() {
         assert!(
-            std::env::var("TEXTAMP_ACTOR_FIXTURE_URL")
+            std::env::var("PRESA_ACTOR_FIXTURE_URL")
                 .unwrap()
                 .starts_with("http://127.0.0.1:")
         );
@@ -2843,6 +2913,51 @@ mod tests {
             "track-4"
         );
         assert!(state.queue.tracks.is_empty());
+    }
+
+    #[test]
+    fn random_album_click_requests_child_without_closing_existing_column() {
+        use super::super::browser::{Intent, Selection};
+        use app::state::{BrowseColumn, BrowseItem};
+        let mut state = AppState::new();
+        state.view = app::View::Browse;
+        state.sources.nav_collection =
+            Some(app::sources::navidrome::commands::CollectionKind::RandomAlbums);
+        state.artist_nav.columns = vec![BrowseColumn::new(
+            "Random albums",
+            (0..2)
+                .map(|i| BrowseItem::Album {
+                    key: format!("album-{i}"),
+                    title: format!("Album {i}"),
+                    year: None,
+                    artist: String::new(),
+                    thumb: None,
+                    is_placeholder: false,
+                })
+                .collect(),
+        )];
+        for existing in [false, true] {
+            if existing {
+                state
+                    .artist_nav
+                    .columns
+                    .push(BrowseColumn::new("Old album", vec![]));
+            }
+            let row = usize::from(existing);
+            let target = super::super::browser::columns(&state)[0]
+                .target(state.library_generation, 0, row)
+                .unwrap();
+            let actions = select_target(&mut state, &target, Selection::Single, Intent::Inspect);
+            assert!(
+                matches!(actions.as_slice(), [Action::Miller(app::action::MillerAction::LoadAlbumTracksForMiller { album_key, replace_child: true })] if album_key == &target.key)
+            );
+            assert_eq!(state.artist_nav.focused_column, 0);
+            show_requested_album(&mut state, &actions);
+            assert_eq!(state.artist_nav.columns.len(), 2);
+            assert!(
+                matches!(&state.artist_nav.columns[1].play_all_row, Some(app::state::PlayAllRow::Album { rating_key, .. }) if rating_key == &target.key)
+            );
+        }
     }
 
     #[test]

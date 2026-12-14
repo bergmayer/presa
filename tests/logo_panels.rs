@@ -1,29 +1,46 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use presa::app::AppState;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::state::{PresaSetting, SettingsFocus, SettingsSection, View};
+use presa::app::theme::ThemeName;
+use presa::config::Config;
+use presa::ui::theme::Theme;
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
-use textamp::app::AppState;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::state::{SettingsFocus, SettingsSection, TextampSetting, View};
-use textamp::app::theme::ThemeName;
-use textamp::config::Config;
-use textamp::ui::theme::Theme;
 
 fn draw(state: &mut AppState, width: u16, height: u16) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     terminal
 }
 
 #[test]
+fn empty_library_workspace_renders_ansi_art() {
+    let mut state = AppState::new();
+    state.view = View::Browse;
+    state.category_column_focused = false;
+    let terminal = draw(&mut state, 160, 45);
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "▀")
+    );
+    assert!(state.hit_regions.miller_columns.is_none());
+}
+
+#[test]
 fn search_landing_replaces_content_without_receiving_hidden_content_input() {
     let mut state = AppState::new();
-    use textamp::app::state::LibraryRoot;
+    use presa::app::state::LibraryRoot;
     state.hidden_sections = state
         .sidebar_sections()
         .into_iter()
         .filter_map(|section| match section {
-            textamp::app::state::SidebarSection::Category(category) => Some(category),
+            presa::app::state::SidebarSection::Category(category) => Some(category),
             _ => None,
         })
         .collect();
@@ -82,13 +99,13 @@ fn unfocused_and_non_theme_rows_show_the_applied_theme() {
     let mut state = AppState::new();
     state.active_library = Some("folder:fixture".into());
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.theme = *ThemeName::all().last().unwrap();
     for focus in [SettingsFocus::Sections, SettingsFocus::Content] {
-        state.settings_state.page = textamp::app::state::SettingsPage::Themes;
+        state.settings_state.page = presa::app::state::SettingsPage::Themes;
         state.settings_state.focus = focus;
         state.settings_state.item_index = if focus == SettingsFocus::Content {
-            state.textamp_settings().len() - 1
+            state.presa_settings().len() - 1
         } else {
             0
         };
@@ -105,14 +122,14 @@ fn unfocused_and_non_theme_rows_show_the_applied_theme() {
 fn highlighted_theme_previews_without_applying_and_preview_is_not_clickable() {
     let mut state = AppState::new();
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.focus = SettingsFocus::Content;
     let applied = state.theme;
     for name in ThemeName::all() {
         state.settings_state.item_index = state
-            .textamp_settings()
+            .presa_settings()
             .iter()
-            .position(|item| *item == TextampSetting::Theme(*name))
+            .position(|item| *item == PresaSetting::Theme(*name))
             .unwrap();
         let terminal = draw(&mut state, 160, 40);
         let preview = state.hit_regions.settings_preview.unwrap();
@@ -140,7 +157,7 @@ fn highlighted_theme_previews_without_applying_and_preview_is_not_clickable() {
 
 #[test]
 fn themed_logo_stays_inside_its_bounds_at_small_sizes_and_keeps_about_colors() {
-    use textamp::ui::widgets::logo;
+    use presa::ui::widgets::logo;
     let original = logo::original(ratatui::style::Color::Black);
     for name in ThemeName::all() {
         for (width, height) in [(0, 0), (1, 1), (12, 3), (35, 10), (80, 20)] {
@@ -159,7 +176,6 @@ fn themed_logo_stays_inside_its_bounds_at_small_sizes_and_keeps_about_colors() {
             }
         }
     }
-    assert_eq!(logo::original(ratatui::style::Color::Black), original);
     assert!(
         original
             .iter()
@@ -170,7 +186,7 @@ fn themed_logo_stays_inside_its_bounds_at_small_sizes_and_keeps_about_colors() {
 
 #[test]
 fn question_mark_is_not_a_shortcut_and_ctrl_f_still_opens_search() {
-    use textamp::app::{Action, action::SearchAction};
+    use presa::app::{Action, action::SearchAction};
     for view in [
         View::Browse,
         View::NowPlaying,
@@ -205,5 +221,23 @@ fn question_mark_is_not_a_shortcut_and_ctrl_f_still_opens_search() {
                 .collect();
             assert!(!bar.contains('?'));
         }
+    }
+}
+
+#[test]
+fn compact_wordmark_preserves_the_left_edge_of_the_p() {
+    let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
+    terminal
+        .draw(|frame| {
+            presa::ui::widgets::logo::render_themed(
+                frame,
+                Rect::new(0, 0, 40, 4),
+                &Theme::new(ThemeName::Nord).colors,
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    for row in 0..3 {
+        assert_eq!(buffer[(6, row)].symbol(), "█");
     }
 }

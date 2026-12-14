@@ -8,13 +8,13 @@ use std::ffi::{CString, c_char, c_void};
 use std::ptr::NonNull;
 
 unsafe extern "C" {
-    fn textamp_library_sheet_open(
+    fn presa_library_sheet_open(
         parent: *mut c_void,
         context: *mut c_void,
         selected: extern "C" fn(*mut c_void, isize),
     ) -> *mut c_void;
-    fn textamp_library_sheet_update(sheet: *mut c_void, json: *const c_char);
-    fn textamp_library_sheet_close(sheet: *mut c_void);
+    fn presa_library_sheet_update(sheet: *mut c_void, json: *const c_char);
+    fn presa_library_sheet_close(sheet: *mut c_void);
 }
 
 struct Actions {
@@ -57,7 +57,7 @@ impl Sheet {
             items: vec![],
         });
         let handle = NonNull::new(unsafe {
-            textamp_library_sheet_open(
+            presa_library_sheet_open(
                 parent.ns_view.as_ptr(),
                 (&mut *actions as *mut Actions).cast(),
                 select,
@@ -93,11 +93,11 @@ impl Sheet {
             .collect();
         self.actions.revision = model.revision;
         let json = CString::new(payload.to_string()).expect("JSON escapes NUL");
-        unsafe { textamp_library_sheet_update(self.handle.as_ptr(), json.as_ptr()) };
+        unsafe { presa_library_sheet_update(self.handle.as_ptr(), json.as_ptr()) };
     }
 }
 impl Drop for Sheet {
     fn drop(&mut self) {
-        unsafe { textamp_library_sheet_close(self.handle.as_ptr()) };
+        unsafe { presa_library_sheet_close(self.handle.as_ptr()) };
     }
 }

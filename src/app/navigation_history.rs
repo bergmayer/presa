@@ -1,7 +1,8 @@
 //! Bounded, library-scoped undo for explicit jumps, independent of playback.
 use super::{Action, AppState, state::*};
 use crate::app::action::QueueAction;
-use crate::library::models::{Album, Track};
+#[cfg(test)]
+use crate::library::models::Track;
 use crate::services::FolderNavigationState;
 use std::{collections::VecDeque, time::Instant};
 
@@ -45,6 +46,18 @@ pub struct History {
     pub restored: Option<u64>,
 }
 impl History {
+    pub(crate) fn release_catalog_tracks(
+        &mut self,
+        catalog: &std::sync::Arc<Vec<crate::library::models::Track>>,
+    ) {
+        for entry in &mut self.entries {
+            for nav in [&mut entry.artist, &mut entry.playlist, &mut entry.tags] {
+                for column in &mut nav.columns {
+                    column.release_catalog_tracks(catalog);
+                }
+            }
+        }
+    }
     pub fn clear(&mut self) {
         self.entries.clear();
         self.restored = None;
@@ -86,10 +99,7 @@ struct Snapshot {
     artist_name: String,
     revealed_compilation_artist: Option<String>,
     album_title: String,
-    albums: Vec<Album>,
-    tracks: Vec<Track>,
     artist_index: usize,
-    album_index: usize,
     search_index: usize,
     miller_col: usize,
     miller_manual: bool,
@@ -137,10 +147,7 @@ pub fn record(state: &mut AppState) {
         artist_name: state.library.selected_artist_name.clone(),
         revealed_compilation_artist: state.revealed_compilation_artist.clone(),
         album_title: state.library.selected_album_title.clone(),
-        albums: std::mem::take(&mut state.library.selected_artist_albums),
-        tracks: std::mem::take(&mut state.library.selected_album_tracks),
         artist_index: state.list_state.artists_index,
-        album_index: state.list_state.right_albums_index,
         search_index: state.list_state.search_item_index,
         miller_col: state.miller_scroll_col,
         miller_manual: state.miller_scroll_manual,
@@ -235,6 +242,21 @@ fn restore(state: &mut AppState, allow_queue_undo: bool) -> Vec<Action> {
     state.desktop_player_fullscreen = entry.player_fullscreen;
     state.sources.nav_collection = entry.collection;
     state.artist_nav = entry.artist;
+    if matches!(
+        state.library.catalog_loading,
+        super::catalog_loading::State::Ready
+    ) {
+        for column in &mut state.artist_nav.columns {
+            if column.title == "all tracks"
+                && !std::sync::Arc::ptr_eq(&column.tracks, &state.library.all_tracks)
+            {
+                column.replace_content(
+                    super::state::BrowseItem::from_tracks(&state.library.all_tracks),
+                    state.library.all_tracks.clone(),
+                );
+            }
+        }
+    }
     state.station_nav = entry.stations;
     state.station_nav.loading = false;
     state.station_detail = entry.station_detail;
@@ -262,10 +284,7 @@ fn restore(state: &mut AppState, allow_queue_undo: bool) -> Vec<Action> {
     state.library.selected_artist_name = entry.artist_name;
     state.revealed_compilation_artist = entry.revealed_compilation_artist;
     state.library.selected_album_title = entry.album_title;
-    state.library.selected_artist_albums = entry.albums;
-    state.library.selected_album_tracks = entry.tracks;
     state.list_state.artists_index = entry.artist_index;
-    state.list_state.right_albums_index = entry.album_index;
     state.list_state.search_item_index = entry.search_index;
     state.miller_scroll_col = entry.miller_col;
     state.miller_scroll_manual = entry.miller_manual;

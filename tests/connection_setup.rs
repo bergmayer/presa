@@ -1,15 +1,15 @@
 //! Connection setup uses only loopback fixtures and isolated credential stores.
-use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::sources::{
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::sources::{
     self, ActiveSource,
     dialogs::{Dialog, ServerForm},
 };
-use textamp::app::state::{PlayStatus, SettingsFocus, SettingsSection, View};
-use textamp::app::{AppState, Event};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
+use presa::app::state::{PlayStatus, SettingsFocus, SettingsSection, View};
+use presa::app::{AppState, Event};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -81,8 +81,12 @@ async fn fixture(
 fn setup_uses_isolated_configuration() {
     let root = tempfile::tempdir().unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "combined_setup_worker", "--nocapture"])
-        .env("TEXTAMP_SETUP_FIXTURE", "1")
+        .args([
+            "--exact",
+            "combined_setup_worker",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("XDG_DATA_HOME", root.path().join("data"))
         .env("XDG_CACHE_HOME", root.path().join("cache"))
@@ -92,13 +96,23 @@ fn setup_uses_isolated_configuration() {
     assert!(status.success());
 }
 
+/// Subprocess worker of `setup_uses_isolated_configuration`; it writes the
+/// profile that test supplies.
 #[tokio::test]
+#[ignore = "subprocess worker of setup_uses_isolated_configuration"]
 async fn combined_setup_worker() {
-    if std::env::var("TEXTAMP_SETUP_FIXTURE").as_deref() != Ok("1") {
-        return;
-    }
     for (valid, include_analysis) in [(false, true), (true, true), (true, false)] {
         let (target, server) = fixture(move |path, query, headers, body| {
+            if let Some(destination) = path
+                .strip_prefix("/music")
+                .map(str::to_owned)
+                .or_else(|| path.strip_prefix("/analysis").map(|s| format!("/am{s}")))
+            {
+                assert!(query.is_empty());
+                assert!(!headers.to_lowercase().contains("authorization:"));
+                assert!(!headers.to_lowercase().contains("cookie:"));
+                return (302, format!("Location: {destination}\r\n"), String::new());
+            }
             if path.starts_with("/am/") {
                 assert!(include_analysis, "AudioMuse must be optional");
             }
@@ -137,26 +151,7 @@ async fn combined_setup_worker() {
             (200, String::new(), payload.to_string())
         })
         .await;
-        let target_copy = target.clone();
-        let (alias, proxy) = fixture(move |path, query, headers, _| {
-            assert!(
-                query.is_empty(),
-                "redirect resolution must not send login parameters"
-            );
-            assert!(!headers.to_lowercase().contains("authorization:"));
-            assert!(!headers.to_lowercase().contains("cookie:"));
-            let path = path
-                .strip_prefix("/music")
-                .map(str::to_owned)
-                .or_else(|| path.strip_prefix("/analysis").map(|s| format!("/am{s}")))
-                .unwrap();
-            (
-                302,
-                format!("Location: {target_copy}{path}\r\n"),
-                String::new(),
-            )
-        })
-        .await;
+        let alias = &target;
         let mut state = AppState::new();
         state.view = View::Settings;
         state.settings_state.section = SettingsSection::Libraries;
@@ -167,7 +162,7 @@ async fn combined_setup_worker() {
         let mut form = ServerForm::new(None);
         let id = form.source.id.clone();
         for (field, value) in form.fields.iter_mut().zip([
-            format!("{}/music", alias.trim_start_matches("http://")),
+            format!("{alias}/music"),
             "music-user".into(),
             "music-secret".into(),
             "Fixture".into(),
@@ -232,7 +227,7 @@ async fn combined_setup_worker() {
                 let (key, connection) = config.audiomuse_connections.iter().next().unwrap();
                 assert_eq!(connection.url, format!("{target}/am"));
                 assert_eq!(
-                    textamp::library::credentials::load_source("audiomuse", key)
+                    presa::library::credentials::load_source("audiomuse", key)
                         .unwrap()
                         .unwrap()
                         .as_str(),
@@ -309,7 +304,7 @@ async fn combined_setup_worker() {
             assert!(config.navidrome_sources.is_empty());
             assert!(config.audiomuse_connections.is_empty());
             assert!(
-                textamp::library::credentials::load_source("navidrome", &id)
+                presa::library::credentials::load_source("navidrome", &id)
                     .unwrap()
                     .is_none()
             );
@@ -320,16 +315,15 @@ async fn combined_setup_worker() {
         state.sources.nav_tasks.clear();
         state.settings_state.cache_scans.clear();
         server.abort();
-        proxy.abort();
     }
 }
 
 #[test]
 fn short_addresses_are_normalized_and_credentials_do_not_belong_in_urls() {
-    use textamp::util::server_url::normalize;
+    use presa::util::server_url::normalize;
     assert_eq!(
         normalize("flame/music").unwrap().as_str(),
-        "http://flame/music"
+        "https://flame/music"
     );
     assert_eq!(
         normalize("https://flame/music/").unwrap().as_str(),
@@ -358,16 +352,33 @@ async fn redirect_loops_and_website_login_redirects_do_not_become_server_address
     })
     .await;
     assert!(
-        textamp::util::server_url::resolve(&format!("{url}/loop"), "rest/ping")
+        presa::util::server_url::resolve(&format!("{url}/loop"), "rest/ping")
             .await
             .is_err()
     );
     assert!(
-        textamp::util::server_url::resolve(&url, "rest/ping")
+        presa::util::server_url::resolve(&url, "rest/ping")
             .await
             .unwrap_err()
             .to_string()
             .contains("website login")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn untrusted_redirect_cannot_select_an_authentication_origin() {
+    let (url, server) = fixture(|_, _, _, _| {
+        (
+            302,
+            "Location: http://127.0.0.1:1/rest/ping\r\n".into(),
+            String::new(),
+        )
+    })
+    .await;
+    let error = presa::util::server_url::resolve(&url, "rest/ping")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("redirect"));
     server.abort();
 }

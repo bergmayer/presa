@@ -919,10 +919,11 @@ fn detail_pane_has_a_compact_scoped_close_button(cx: &mut TestAppContext) {
 fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext) {
     cx.update(|cx| {
         init(cx);
+        super::bind_letter_jumps(cx);
         cx.bind_keys([gpui::KeyBinding::new(
             "enter",
             super::Activate,
-            Some("Textamp"),
+            Some("Presa"),
         )]);
     });
     let mut initial = snapshot();
@@ -966,6 +967,18 @@ fn return_opens_and_alphabet_rail_uses_available_height(cx: &mut TestAppContext)
             ..
         }]
     ));
+    cx.simulate_keystrokes("shift-i");
+    assert!(
+        std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+            c,
+            Command::JumpLetter {
+                column: 0,
+                letter: 'i',
+                second: true,
+                ..
+            }
+        ))
+    );
     cx.simulate_keystrokes("enter");
     let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
     assert!(sent.iter().any(|c| matches!(
@@ -1144,7 +1157,7 @@ fn equal_width_details_share_space(cx: &mut TestAppContext) {
     });
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
     let engine = std::sync::Arc::new(engine);
-    let (_view, cx) = cx.add_window_view(move |window, cx| {
+    let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut view = Desktop::new(
             engine,
             PlayerPage::Library,
@@ -1192,6 +1205,12 @@ fn equal_width_details_share_space(cx: &mut TestAppContext) {
     assert!(adjusted.size.width > column.size.width + px(30.));
     assert!(adjusted_details.size.width < details.size.width - px(30.));
     for _ in 0..4 {
+        draw(cx);
+    }
+    let mut next = view.read_with(cx, |view, _| view.snapshot.clone());
+    next.columns[0].identity.push_str("-next-album");
+    cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(next, window, cx)));
+    for _ in 0..6 {
         draw(cx);
     }
     assert_eq!(cx.debug_bounds("browser-column-0").unwrap(), adjusted);
@@ -1338,9 +1357,9 @@ fn album_grid_keys_distinguish_horizontal_movement_from_opening(cx: &mut TestApp
     cx.update(|cx| {
         init(cx);
         cx.bind_keys([
-            gpui::KeyBinding::new("right", super::MoveRight, Some("Textamp")),
-            gpui::KeyBinding::new("left", super::MoveLeft, Some("Textamp")),
-            gpui::KeyBinding::new("enter", super::Activate, Some("Textamp")),
+            gpui::KeyBinding::new("right", super::MoveRight, Some("Presa")),
+            gpui::KeyBinding::new("left", super::MoveLeft, Some("Presa")),
+            gpui::KeyBinding::new("enter", super::Activate, Some("Presa")),
         ]);
     });
     let mut initial = snapshot();
@@ -1498,6 +1517,44 @@ fn artist_album_list_opens_its_own_biography(cx: &mut TestAppContext) {
         related_before.top() - cx.debug_bounds("related-artist-cover-0").unwrap().top();
     assert!(album_shift > px(0.));
     assert_eq!(album_shift, artist_shift);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let column = &mut view.snapshot.columns[0];
+            column.grid_artwork_size = crate::app::view_options::MAX_GRID_ARTWORK_SIZE;
+            let rows = std::sync::Arc::make_mut(&mut column.rows);
+            let mut folder = rows[0].clone();
+            folder.kind = browser::Kind::Folder;
+            folder.title = "All Tracks".into();
+            folder.key = "all-tracks".into();
+            rows.insert(0, folder);
+            cx.notify();
+        })
+    });
+    for _ in 0..4 {
+        draw(cx);
+    }
+    let folder = cx.debug_bounds("browser-row-All Tracks").unwrap();
+    assert_eq!(folder.size.height, px(browser::TRACK_ROW_HEIGHT));
+    let album = cx.debug_bounds("browser-artwork-0-1").unwrap();
+    assert!(album.size.height > first_before.size.height);
+    let related = cx.debug_bounds("related-artist-cover-0").unwrap();
+    assert_eq!(related.size, related_before.size);
+    assert_eq!(
+        related.top(),
+        cx.debug_bounds("related-artist-cover-1").unwrap().top()
+    );
+    for _ in 0..3 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: page.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-4000.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        draw(cx);
+    }
+    let last = cx.debug_bounds("related-artist-cover-11").unwrap();
+    assert!(last.top() >= page.top() && last.bottom() <= page.bottom());
 }
 
 #[gpui::test]
@@ -2188,7 +2245,11 @@ fn now_playing_metadata_fits_and_transport_uses_the_available_width(cx: &mut Tes
     let volume = cx.debug_bounds("transport-volume").unwrap();
     assert!(play.right() < seek.left(), "{play:?} {bar:?}");
     assert!(volume.left() > play.right());
-    assert!((volume.center().y - play.center().y).abs() < px(2.));
+    let tool = cx.debug_bounds("track-info").expect("tool row");
+    assert!(
+        volume.bottom() <= tool.top() && volume.left() > play.right(),
+        "volume {volume:?} sits above the tool buttons {tool:?}"
+    );
     let sidebar = cx.debug_bounds("toggle-sidebar").unwrap();
     let reveal = cx.debug_bounds("queue-rail-false").unwrap();
     assert!(sidebar.bottom() < bar.top() && reveal.bottom() < bar.top());
@@ -2693,7 +2754,7 @@ fn description_prompt_stays_with_history_and_dispatches_collection_actions(
         .collect();
     state.artist_nav.columns = vec![
         BrowseColumn::new(
-            "Description history",
+            "Describe Music",
             vec![BrowseItem::Description {
                 query: "Quiet piano".into(),
             }],
@@ -2706,8 +2767,8 @@ fn description_prompt_stays_with_history_and_dispatches_collection_actions(
     initial.generation = 17;
     assert_eq!(initial.columns[1].header_controls.len(), 2);
     assert!(matches!(&initial.columns[1].header_controls[0].actions[0],
-        crate::app::Action::Queue(crate::app::action::QueueAction::PlayTracksNow(tracks))
-        if tracks.iter().map(|t| t.rating_key.as_str()).collect::<Vec<_>>() == ["first", "second"]));
+        crate::app::Action::Queue(crate::app::action::QueueAction::UseTrackSelection { selection, .. })
+        if selection.materialize().iter().map(|t| t.rating_key.as_str()).collect::<Vec<_>>() == ["first", "second"]));
     let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
     let engine = std::sync::Arc::new(engine);
     let (view, cx) = cx.add_window_view(move |window, cx| {
@@ -2756,17 +2817,24 @@ fn visualizer_stays_visible_at_its_initial_minimum_and_tabs_fit_their_labels(
     initial.player.track = Some(Default::default());
     initial.player.similar_available = true;
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-    let (view, cx) = cx.add_window_view(move |window, cx| {
-        let mut view = Desktop::new(
-            std::sync::Arc::new(engine),
-            PlayerPage::Library,
-            MainWindow::default(),
-            window,
-            cx,
-        );
-        view.snapshot = initial;
-        view
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let captured = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = Desktop::new(
+                std::sync::Arc::new(engine),
+                PlayerPage::Library,
+                MainWindow::default(),
+                window,
+                cx,
+            );
+            view.snapshot = initial;
+            view
+        });
+        captured.replace(Some(view.clone()));
+        gpui_kit::base::Root::new(view, window, cx)
     });
+    let view = slot.borrow().clone().unwrap();
     cx.simulate_resize(gpui::size(px(1600.), px(900.)));
     for _ in 0..5 {
         draw(cx);
@@ -2778,17 +2846,21 @@ fn visualizer_stays_visible_at_its_initial_minimum_and_tabs_fit_their_labels(
     assert!(expand.right() <= row.right());
     let queue = cx.debug_bounds("play-queue").unwrap();
     for (selector, title) in [
-        ("toggle-visualizer", "Visualizer"),
         ("track-info", "Track Info"),
         ("track-similar", "Show Similar"),
     ] {
         let button = cx.debug_bounds(selector).unwrap();
         cx.simulate_click(button.center(), Default::default());
         draw(cx);
-        let handle = cx.update(|_, cx| view.read(cx).tool_windows[title]);
+        // An open tool stays the same dialog when its button is pressed again.
+        let dialog = cx.update(|_, cx| view.read(cx).tool_views[title].upgrade());
+        assert!(dialog.is_some(), "{title} opens inside the main window");
         cx.simulate_click(button.center(), Default::default());
         draw(cx);
-        assert_eq!(handle, cx.update(|_, cx| view.read(cx).tool_windows[title]));
+        assert_eq!(
+            dialog,
+            cx.update(|_, cx| view.read(cx).tool_views[title].upgrade())
+        );
     }
     let initial = cx.debug_bounds("visualizer-pane").unwrap();
     let handle = gpui::point(initial.center().x, initial.top());
@@ -2993,7 +3065,7 @@ fn queue_stays_open_across_player_and_library_navigation(cx: &mut TestAppContext
         cx.bind_keys([gpui::KeyBinding::new(
             "down",
             super::MoveDown,
-            Some("Textamp"),
+            Some("Presa"),
         )]);
     });
     let mut initial = snapshot();
@@ -3138,10 +3210,42 @@ fn mute_projection_moves_slider_to_zero_and_restores_it(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn cached_library_error_footer_dispatches_retry(cx: &mut TestAppContext) {
+    cx.update(init);
+    let mut initial = snapshot();
+    initial.status = "Navidrome refresh failed. Showing your saved library.".into();
+    initial.error = Some(initial.status.clone());
+    initial.retry_library = true;
+    let generation = initial.generation;
+    let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = Desktop::new(
+            std::sync::Arc::new(engine),
+            PlayerPage::Library,
+            MainWindow::default(),
+            window,
+            cx,
+        );
+        view.snapshot = initial;
+        view
+    });
+    draw(cx);
+    let retry = cx
+        .debug_bounds("retry-status-library")
+        .expect("visible footer Retry");
+    cx.simulate_click(retry.center(), Default::default());
+    assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command|
+        matches!(command, Command::GuardedActions {generation: g, actions, ..}
+            if g == generation && matches!(actions.as_slice(), [crate::app::Action::System(
+                crate::app::action::SystemAction::RefreshCategory(crate::app::state::RefreshCategory::Artists))]))));
+}
+
+#[gpui::test]
 fn failed_empty_library_retry_dispatches_refresh(cx: &mut TestAppContext) {
     cx.update(init);
     let mut initial = snapshot();
     initial.columns.clear();
+    initial.retry_library = true;
     initial.error = Some("Connection unavailable".into());
     initial.libraries = vec![crate::app::sources::LibraryChoice::Folder(
         crate::library::FolderSource {
@@ -3166,6 +3270,7 @@ fn failed_empty_library_retry_dispatches_refresh(cx: &mut TestAppContext) {
     });
     draw(cx);
     let retry = cx.debug_bounds("retry-library").expect("retry control");
+    assert!(cx.debug_bounds("retry-status-library").is_none());
     cx.simulate_click(retry.center(), Default::default());
     assert!(
         std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
@@ -3176,6 +3281,7 @@ fn failed_empty_library_retry_dispatches_refresh(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("library-empty-wordmark").is_none());
     view.update(cx, |v, cx| {
         v.snapshot.error = None;
+        v.snapshot.retry_library = false;
         cx.notify();
     });
     draw(cx);
@@ -3547,7 +3653,7 @@ fn description_history_context_menu_dispatches_guarded_removal(cx: &mut TestAppC
     let mut state = AppState::new();
     state.view = crate::app::View::Browse;
     state.artist_nav.columns = vec![BrowseColumn::new(
-        "Description history",
+        "Describe Music",
         vec![BrowseItem::Description {
             query: "Quiet piano".into(),
         }],
@@ -3899,6 +4005,7 @@ fn queue_tools_stay_in_the_right_sidebar(cx: &mut TestAppContext) {
     let dock = cx.debug_bounds("queue-dock").unwrap();
     let next = cx.debug_bounds("queue-rail-false").unwrap();
     let history = cx.debug_bounds("queue-rail-true").unwrap();
+    assert_eq!(next.size.height, super::theme::COLUMN_HEADER_HEIGHT);
     assert!(next.bottom() <= history.top());
     assert_eq!(next.center().x, history.center().x);
     assert!(cx.debug_bounds("queue-heading").unwrap().right() < next.left());
@@ -4169,7 +4276,7 @@ fn transport_background_toggles_workspace_and_controls_handle_their_own_clicks(
         cx.bind_keys([gpui::KeyBinding::new(
             "space",
             super::PlayPause,
-            Some("Textamp && !Input"),
+            Some("Presa && !Input"),
         )]);
         cx.set_reduce_motion(true);
     });
@@ -4532,7 +4639,16 @@ fn search_dialog_return_submits_without_dismissing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn closing_the_final_column_leaves_an_empty_reopenable_workspace(cx: &mut TestAppContext) {
     cx.update(init);
-    let initial = snapshot();
+    let mut initial = snapshot();
+    initial.libraries = vec![crate::app::sources::LibraryChoice::Folder(
+        crate::library::FolderSource {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            location: crate::library::FolderLocation::Local {
+                path: "/fixture".into(),
+            },
+        },
+    )];
     let (engine, _updates, mut commands) = Engine::fixture(initial.clone());
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
@@ -4555,6 +4671,7 @@ fn closing_the_final_column_leaves_an_empty_reopenable_workspace(cx: &mut TestAp
     );
     let mut empty = view.read_with(cx, |view, _| view.snapshot.clone());
     empty.columns.clear();
+    empty.loading = Some("Refreshing library".into());
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(empty, window, cx)));
     draw(cx);
     view.read_with(cx, |view, _| {
@@ -4562,6 +4679,10 @@ fn closing_the_final_column_leaves_an_empty_reopenable_workspace(cx: &mut TestAp
         assert_eq!(view.column_reveal, None);
     });
     assert!(cx.debug_bounds("close-column-0").is_none());
+    let logo = cx
+        .debug_bounds("library-empty-wordmark")
+        .expect("empty workspace wordmark");
+    assert!(logo.size.width > px(128.) && logo.size.height > px(128.));
     cx.update(|window, cx| view.update(cx, |view, cx| view.apply_snapshot(snapshot(), window, cx)));
     draw(cx);
     draw(cx);
@@ -4594,6 +4715,8 @@ fn closing_a_sheet_column_returns_to_the_sidebar_root(cx: &mut TestAppContext) {
     cx.simulate_click(close, Default::default());
     draw(cx);
     assert!(view.read_with(cx, |view, _| view.sheet_sidebar_root && view.sheet_open()));
+    let artwork = cx.debug_bounds("sheet-workspace-wordmark").unwrap();
+    assert!(artwork.size.width > px(128.) && artwork.size.height > px(128.));
     assert!(cx.debug_bounds("library-empty-wordmark").is_none());
     assert!(cx.debug_bounds("close-column-0").is_none());
 }
@@ -4610,7 +4733,7 @@ fn settings_uses_a_dialog_without_replacing_library(cx: &mut TestAppContext) {
         cx.bind_keys([gpui_kit::KeyBinding::new(
             "cmd-w",
             super::settings::CloseSettings,
-            Some("TextampSettings"),
+            Some("PresaSettings"),
         )])
     });
     let initial = snapshot();
@@ -4787,12 +4910,12 @@ fn keyboard_tab_reaches_transport_controls_without_switching_workspace(cx: &mut 
             gpui::KeyBinding::new(
                 "down",
                 super::MoveDown,
-                Some("Textamp && !TextampSlider && !Input"),
+                Some("Presa && !PresaSlider && !Input"),
             ),
             gpui::KeyBinding::new(
                 "enter",
                 super::Activate,
-                Some("Textamp && !TextampSlider && !Input"),
+                Some("Presa && !PresaSlider && !Input"),
             ),
         ]);
     });
@@ -4881,8 +5004,8 @@ fn keyboard_queue_rail_opens_history_with_enter(cx: &mut TestAppContext) {
         init(cx);
         super::keyboard::init(cx);
         cx.bind_keys([
-            gpui::KeyBinding::new("down", super::MoveDown, Some("Textamp")),
-            gpui::KeyBinding::new("enter", super::Activate, Some("Textamp")),
+            gpui::KeyBinding::new("down", super::MoveDown, Some("Presa")),
+            gpui::KeyBinding::new("enter", super::Activate, Some("Presa")),
         ]);
     });
     let mut initial = snapshot();
@@ -5135,7 +5258,7 @@ fn lyrics_reader_renders_a_scrollable_reading_area(cx: &mut TestAppContext) {
     initial.player.active = true;
     initial.surface = Some(model);
     let (engine, _updates, _commands) = Engine::fixture(initial.clone());
-    let (view, cx) = cx.add_window_view(move |window, cx| {
+    let (_, cx) = cx.add_window_view(move |window, cx| {
         let mut desktop = Desktop::new(
             std::sync::Arc::new(engine),
             PlayerPage::Library,
@@ -5160,13 +5283,4 @@ fn lyrics_reader_renders_a_scrollable_reading_area(cx: &mut TestAppContext) {
     let first = cx.debug_bounds("lyrics-line-0").expect("opening lyric");
     let second = cx.debug_bounds("lyrics-line-1").expect("second lyric");
     assert!(first.top() >= reading.top() && second.bottom() <= reading.bottom());
-    cx.update(|window, cx| {
-        view.update(cx, |desktop, cx| {
-            desktop.detached_lyrics = true;
-            desktop.apply_snapshot(desktop.snapshot.clone(), window, cx);
-        })
-    });
-    draw(cx);
-    assert!(cx.debug_bounds("lyrics-lines").is_none());
-    assert!(view.read_with(cx, |desktop, _| desktop.tool_windows.contains_key("Lyrics")));
 }

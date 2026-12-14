@@ -58,9 +58,22 @@ impl Connection {
 pub struct Client {
     http: reqwest::Client,
     base: reqwest::Url,
+    username: String,
     server: String,
-    cookie: reqwest::header::HeaderValue,
+    /// Kept only to sign in again when the server rejects the session.
+    password: crate::util::SecretString,
+    /// The session cookie and the number of sign-ins that produced it.
+    session: std::sync::Arc<std::sync::RwLock<(reqwest::header::HeaderValue, u64)>>,
+    /// Holds one sign-in at a time so concurrent requests renew a session once.
+    renewal: std::sync::Arc<tokio::sync::Mutex<()>>,
     verified_server: std::sync::Arc<tokio::sync::OnceCell<Option<String>>>,
+}
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioMuseClient")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
 }
 impl Client {
     pub async fn connect(connection: &Connection, password: &str) -> Result<Self> {
@@ -71,10 +84,46 @@ impl Client {
             // Never send passwords/session cookies through redirects.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let cookie = Self::sign_in_with(&http, &base, &connection.username, password).await?;
+        Ok(Self {
+            http,
+            base,
+            username: connection.username.clone(),
+            server: connection.server.clone(),
+            password: password.into(),
+            session: std::sync::Arc::new(std::sync::RwLock::new((cookie, 0))),
+            renewal: Default::default(),
+            verified_server: Default::default(),
+        })
+    }
+    /// Whether this session belongs to `connection` and signs in with `password`.
+    pub(crate) fn matches(
+        &self,
+        connection: &Connection,
+        password: &crate::util::SecretString,
+    ) -> bool {
+        self.username == connection.username
+            && self.server == connection.server
+            && self.password == *password
+            && connection.validate().is_ok_and(|base| base == self.base)
+    }
+    async fn sign_in(&self) -> Result<()> {
+        let cookie =
+            Self::sign_in_with(&self.http, &self.base, &self.username, &self.password).await?;
+        let mut session = self.session.write().unwrap();
+        *session = (cookie, session.1 + 1);
+        Ok(())
+    }
+    async fn sign_in_with(
+        http: &reqwest::Client,
+        base: &reqwest::Url,
+        username: &str,
+        password: &str,
+    ) -> Result<reqwest::header::HeaderValue> {
         let response = http
             .post(base.join("auth")?)
             .header("X-Requested-With", "XMLHttpRequest")
-            .json(&json!({"user": connection.username, "password": password}))
+            .json(&json!({"user": username, "password": password}))
             .send()
             .await
             .map_err(|e| e.without_url())
@@ -94,13 +143,7 @@ impl Client {
             .context("AudioMuse did not issue a session; check credentials")?;
         let mut cookie = reqwest::header::HeaderValue::from_str(cookie)?;
         cookie.set_sensitive(true);
-        Ok(Self {
-            http,
-            base,
-            server: connection.server.clone(),
-            cookie,
-            verified_server: Default::default(),
-        })
+        Ok(cookie)
     }
     async fn request(
         &self,
@@ -151,16 +194,35 @@ impl Client {
         );
         Ok(value)
     }
+    /// Send a request with the current session. A rejected session is renewed
+    /// once and the request is sent again.
     async fn receive(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+        let retry = request.try_clone();
+        let (cookie, sign_ins) = self.session.read().unwrap().clone();
         let mut response = request
-            .header(reqwest::header::COOKIE, self.cookie.clone())
+            .header(reqwest::header::COOKIE, cookie)
             .send()
             .await
             .map_err(|e| e.without_url())
             .context("Contact AudioMuse")?;
+        if matches!(response.status().as_u16(), 401 | 403)
+            && let Some(retry) = retry
+        {
+            let _renewal = self.renewal.lock().await;
+            if self.session.read().unwrap().1 == sign_ins {
+                self.sign_in().await?;
+            }
+            let cookie = self.session.read().unwrap().0.clone();
+            response = retry
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+                .context("Contact AudioMuse")?;
+        }
         let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {

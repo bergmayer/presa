@@ -1,13 +1,11 @@
 //! High-level audio player.
 //!
-//! Network fetching runs on Tokio tasks, decoder/device work lives on one
-//! dedicated OS thread, and all completions carry a playback generation. The
-//! UI thread only sends commands and reads atomics.
+//! The actor coordinates decoder and mixer workers. Playback generations fence asynchronous completions.
 
+use super::RodioBackend;
 use super::rodio_backend::{
     BufferedInput, PipelineEvent, SampleTap, StreamFailure, StreamingInput,
 };
-use super::{AudioBackend, RodioBackend};
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -46,6 +44,7 @@ enum StreamPurpose {
 }
 
 enum BackendCommand {
+    SeekPending,
     PlayData {
         playback_id: u64,
         data: BufferedInput,
@@ -96,7 +95,7 @@ struct BackendState {
     pending_seek: Mutex<Option<SeekRequest>>,
     mode: AtomicU8,
     position_ms: AtomicU64,
-    seek_target_ms: AtomicU64,
+    seek_target_ms: Arc<AtomicU64>,
     finished: AtomicBool,
     volume_bits: AtomicU32,
     desired_paused: AtomicBool,
@@ -111,7 +110,7 @@ impl BackendState {
             pending_seek: Mutex::new(None),
             mode: AtomicU8::new(BACKEND_STOPPED),
             position_ms: AtomicU64::new(0),
-            seek_target_ms: AtomicU64::new(u64::MAX),
+            seek_target_ms: Arc::new(AtomicU64::new(u64::MAX)),
             finished: AtomicBool::new(false),
             volume_bits: AtomicU32::new(0.8_f32.to_bits()),
             desired_paused: AtomicBool::new(false),
@@ -129,28 +128,39 @@ struct BackendActor {
 }
 
 impl BackendActor {
-    fn spawn(generation: Arc<AtomicU64>, timeout: Duration) -> Result<Self> {
+    fn spawn(generation: Arc<AtomicU64>, deferred: bool) -> Result<Self> {
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(BACKEND_COMMAND_CAPACITY);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let state = Arc::new(BackendState::new());
         let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let shared_tap = SampleTap::default();
+        let actor_tap = shared_tap.clone();
         let actor_state = state.clone();
         let actor_failures = failures.clone();
 
         let thread = std::thread::Builder::new()
-            .name("textamp-audio-actor".to_string())
+            .name("presa-audio-actor".to_string())
             .spawn(move || {
-                let backend = RodioBackend::new();
+                let backend = RodioBackend::open(actor_state.seek_target_ms.clone(), actor_tap);
                 let mut backend = match backend {
                     Ok(backend) => backend,
                     Err(error) => {
+                        actor_state.shutdown.store(true, Ordering::Release);
+                        if deferred {
+                            record_backend_failure(
+                                &actor_failures,
+                                AudioEvent::Error {
+                                    playback_id: generation.load(Ordering::Acquire),
+                                    message: error.to_string(),
+                                },
+                            );
+                        }
                         let _ = ready_tx.send(Err(error.to_string()));
                         return;
                     }
                 };
 
-                let sample_tap = backend.sample_tap();
-                if ready_tx.send(Ok(sample_tap)).is_err() {
+                if !deferred && ready_tx.send(Ok(())).is_err() {
                     // The caller timed out; do not leave a detached audio actor.
                     return;
                 }
@@ -163,6 +173,26 @@ impl BackendActor {
                     if actor_state.shutdown.load(Ordering::Acquire) {
                         backend.stop();
                         break;
+                    }
+                    if backend.device_failed() {
+                        let resume = backend.position().unwrap_or_default();
+                        let paused = actor_state.desired_paused.load(Ordering::Acquire);
+                        match backend.reopen(resume, paused) {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                actor_state.shutdown.store(true, Ordering::Release);
+                                if let Some(active) = active_playback {
+                                    record_backend_failure(
+                                        &actor_failures,
+                                        AudioEvent::Error {
+                                            playback_id: active.id(),
+                                            message: e.to_string(),
+                                        },
+                                    );
+                                }
+                                break;
+                            }
+                        }
                     }
                     // Generation invalidation is the out-of-band high-priority
                     // stop path. It remains reliable even if the bounded
@@ -218,13 +248,19 @@ impl BackendActor {
                                 .playback_id
                                 .store(playback_id, Ordering::Release);
                             stream_events = None;
-                            match backend.start_buffered(data, position) {
+                            match backend.start_buffered(playback_id, data, position) {
                                 Ok(()) if generation.load(Ordering::Acquire) == playback_id => {
                                     actor_state.mode.store(BACKEND_PLAYING, Ordering::Release);
                                     active_playback = Some(ActivePlayback::Indexed(playback_id));
                                     if actor_state.desired_paused.load(Ordering::Acquire) {
                                         backend.pause();
                                         actor_state.mode.store(BACKEND_PAUSED, Ordering::Release);
+                                    } else {
+                                        backend.set_volume(f32::from_bits(
+                                            actor_state.volume_bits.load(Ordering::Acquire),
+                                        ));
+                                        applied_volume = backend.volume();
+                                        backend.resume();
                                     }
                                     if let Some(events) = events {
                                         let _ = events
@@ -295,11 +331,11 @@ impl BackendActor {
                             backend.stop();
                             break;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(BackendCommand::SeekPending)
+                        | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
 
-                    // A streamed request waits for seekable input; the current
-                    // pipeline keeps running while its replacement is prepared.
+                    // The mixer silences output while the latest target is pending.
                     let seek = {
                         let mut pending = super::lock_or_recover(&actor_state.pending_seek);
                         if pending.as_ref().is_some_and(|seek| {
@@ -327,12 +363,6 @@ impl BackendActor {
                         } else {
                             backend.seek(position)
                         };
-                        let _ = actor_state.seek_target_ms.compare_exchange(
-                            position.as_millis() as u64,
-                            u64::MAX,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
                         if succeeded {
                             if let Some(stop_stream) = stop_stream {
                                 stop_stream.send_replace(true);
@@ -359,8 +389,24 @@ impl BackendActor {
                                 },
                             );
                         }
+                        let pending = super::lock_or_recover(&actor_state.pending_seek);
+                        if pending.is_none() && generation.load(Ordering::Acquire) == playback_id {
+                            if let Some(actual) = backend.position() {
+                                actor_state
+                                    .position_ms
+                                    .store(actual.as_millis() as u64, Ordering::Release);
+                            }
+                            actor_state
+                                .seek_target_ms
+                                .store(u64::MAX, Ordering::Release);
+                        }
                     }
 
+                    let requested = f32::from_bits(actor_state.volume_bits.load(Ordering::Acquire));
+                    if applied_volume != requested {
+                        backend.set_volume(requested);
+                        applied_volume = requested;
+                    }
                     for event in
                         backend.poll_pipeline(actor_state.desired_paused.load(Ordering::Acquire))
                     {
@@ -395,16 +441,6 @@ impl BackendActor {
                         }
                     }
 
-                    let requested_volume =
-                        f32::from_bits(actor_state.volume_bits.load(Ordering::Acquire));
-                    if requested_volume.to_bits() != applied_volume.to_bits() {
-                        backend.set_volume(requested_volume);
-                        applied_volume = backend.volume();
-                        actor_state
-                            .volume_bits
-                            .store(applied_volume.to_bits(), Ordering::Release);
-                    }
-
                     if let Some(position) = backend.position() {
                         actor_state
                             .position_ms
@@ -430,20 +466,23 @@ impl BackendActor {
                 }
             })?;
 
-        let sample_tap = match ready_rx.recv_timeout(timeout) {
-            Ok(Ok(sample_tap)) => sample_tap,
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                return Err(anyhow!("Failed to create audio backend: {error}"));
+        let sample_tap = shared_tap;
+        if !deferred {
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => {
+                    let _ = thread.join();
+                    return Err(anyhow!("Failed to create audio backend: {error}"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(anyhow!("Audio initialization timed out"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = thread.join();
+                    return Err(anyhow!("Audio initialization thread exited"));
+                }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Err(anyhow!("Audio initialization timed out"));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = thread.join();
-                return Err(anyhow!("Audio initialization thread exited"));
-            }
-        };
+        }
 
         Ok(Self {
             commands: command_tx,
@@ -471,8 +510,10 @@ impl BackendActor {
 impl Drop for BackendActor {
     fn drop(&mut self) {
         self.state.shutdown.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            super::finish_thread(thread, "audio actor", Duration::from_secs(1));
+        if let Some(thread) = self.thread.take()
+            && thread.is_finished()
+        {
+            let _ = thread.join();
         }
     }
 }
@@ -485,8 +526,9 @@ enum RemoteSeek {
     Ready(crate::library::MediaFile),
 }
 
+type StreamUrl = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 struct StreamSession {
-    url: String,
+    url: StreamUrl,
     headers: HeaderMap,
     fallback_url: Option<String>,
     events: mpsc::Sender<AudioEvent>,
@@ -608,12 +650,29 @@ impl AudioPlayer {
         event_tx: mpsc::Sender<AudioEvent>,
         http_client: reqwest::Client,
     ) -> Result<()> {
+        let url = url.to_owned();
+        self.play_stream(
+            Arc::new(move || Ok(url.clone())),
+            headers,
+            fallback_url,
+            event_tx,
+            http_client,
+        )
+    }
+    pub(crate) fn play_stream(
+        &mut self,
+        url: StreamUrl,
+        headers: HeaderMap,
+        fallback_url: Option<String>,
+        event_tx: mpsc::Sender<AudioEvent>,
+        http_client: reqwest::Client,
+    ) -> Result<()> {
         self.stop_for_preparation();
         self.start_policy = StartPolicy::Immediate;
         self.open_deferred_output()?;
         let (stop_stream, _) = watch::channel(false);
         self.stream = Some(Arc::new(StreamSession {
-            url: url.to_string(),
+            url,
             headers,
             fallback_url,
             events: event_tx,
@@ -777,18 +836,29 @@ impl AudioPlayer {
     }
 
     pub fn try_attach_backend(&mut self) -> Result<bool> {
-        if self.backend.is_some() {
+        if self
+            .backend
+            .as_ref()
+            .is_some_and(|b| !b.state.shutdown.load(Ordering::Acquire))
+        {
             return Ok(false);
         }
-        let backend =
-            BackendActor::spawn(self.playback_generation.clone(), Duration::from_secs(5))?;
+        let backend = BackendActor::spawn(
+            self.playback_generation.clone(),
+            self.output_session.is_some(),
+        )?;
         self.backend = Some(backend);
         self.set_volume(self.volume);
         Ok(true)
     }
 
     fn open_deferred_output(&mut self) -> Result<()> {
-        if self.output_session.is_some() {
+        if self.output_session.is_some()
+            || self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.state.shutdown.load(Ordering::Acquire))
+        {
             self.set_output_session_active(true)?;
             if let Err(error) = self.try_attach_backend() {
                 let _ = self.set_output_session_active(false);
@@ -906,6 +976,12 @@ impl AudioPlayer {
     }
 
     pub fn stop(&mut self) {
+        self.stop_track();
+        if self.output_session.is_some() && self.backend.take().is_some() {
+            let _ = self.set_output_session_active(false);
+        }
+    }
+    fn stop_track(&mut self) {
         self.resume_input = None;
         self.start_policy = StartPolicy::Immediate;
         self.stream = None;
@@ -936,12 +1012,16 @@ impl AudioPlayer {
         if matches!(self.start_policy, StartPolicy::Overlap) {
             if let Some(backend) = &self.backend {
                 *super::lock_or_recover(&backend.state.pending_seek) = None;
+                backend
+                    .state
+                    .seek_target_ms
+                    .store(u64::MAX, Ordering::Release);
             }
             self.stream = None;
             self.resume_input = None;
             self.invalidate_playback();
         } else {
-            self.stop();
+            self.stop_track();
         }
     }
 
@@ -962,9 +1042,10 @@ impl AudioPlayer {
     pub fn is_finished(&self) -> bool {
         self.backend.as_ref().is_some_and(|backend| {
             let pending = super::lock_or_recover(&backend.state.pending_seek);
-            pending
-                .as_ref()
-                .is_none_or(|seek| seek.playback_id != self.playback_id())
+            !self.is_seeking()
+                && pending
+                    .as_ref()
+                    .is_none_or(|seek| seek.playback_id != self.playback_id())
                 && backend.state.playback_id.load(Ordering::Acquire) == self.playback_id()
                 && backend.state.finished.load(Ordering::Acquire)
         })
@@ -987,16 +1068,22 @@ impl AudioPlayer {
             .backend
             .as_ref()
             .ok_or_else(|| anyhow!("No audio output device is available"))?;
-        backend
-            .state
-            .seek_target_ms
-            .store(position.as_millis() as u64, Ordering::Release);
         let request = |input, stop_stream, events| SeekRequest {
             playback_id: self.playback_id(),
             position,
             input,
             stop_stream,
             events,
+        };
+        let submit = |request| {
+            let mut pending = super::lock_or_recover(&backend.state.pending_seek);
+            backend
+                .state
+                .seek_target_ms
+                .store(position.as_millis() as u64, Ordering::Release);
+            if pending.replace(request).is_none() {
+                let _ = backend.commands.try_send(BackendCommand::SeekPending);
+            }
         };
         let prepare = if let Some(session) = &self.stream {
             let mut seek = super::lock_or_recover(&session.seek);
@@ -1008,14 +1095,14 @@ impl AudioPlayer {
                     (None, true)
                 }
             };
-            *super::lock_or_recover(&backend.state.pending_seek) = Some(request(
+            submit(request(
                 input,
                 Some(session.stop_stream.clone()),
                 Some(session.events.clone()),
             ));
             prepare
         } else {
-            *super::lock_or_recover(&backend.state.pending_seek) = Some(request(None, None, None));
+            submit(request(None, None, None));
             false
         };
         if prepare {
@@ -1030,6 +1117,12 @@ impl AudioPlayer {
             .is_some_and(|backend| backend.state.seek_target_ms.load(Ordering::Acquire) != u64::MAX)
     }
 
+    pub(crate) fn confirmed_position(&self) -> Option<Duration> {
+        let backend = self.backend.as_ref()?;
+        (backend.state.playback_id.load(Ordering::Acquire) == self.playback_id()
+            && backend.state.mode.load(Ordering::Acquire) != BACKEND_STOPPED)
+            .then(|| Duration::from_millis(backend.state.position_ms.load(Ordering::Acquire)))
+    }
     pub fn position(&self) -> Option<Duration> {
         self.backend
             .as_ref()
@@ -1106,7 +1199,7 @@ fn redact_url(url: &str) -> String {
 }
 
 struct StreamRequest<'a> {
-    primary_url: &'a str,
+    primary_url: &'a StreamUrl,
     fallback_url: Option<&'a str>,
     headers: &'a HeaderMap,
     client: &'a reqwest::Client,
@@ -1138,9 +1231,20 @@ async fn stream_audio(
     } = request;
     let mut last_error = "request cancelled".to_string();
 
-    for url in [Some(primary_url), fallback_url].into_iter().flatten() {
-        tracing::debug!("Opening audio stream: {}", redact_url(url));
+    for fallback in std::iter::once(None).chain(fallback_url.map(Some)) {
         for attempt in 0..MAX_RETRIES {
+            let endpoint = match fallback {
+                Some(url) => url.to_owned(),
+                None => match primary_url() {
+                    Ok(url) => url,
+                    Err(_) => {
+                        last_error = "Cannot construct audio request".into();
+                        break;
+                    }
+                },
+            };
+            let url = endpoint.as_str();
+            tracing::debug!("Opening audio stream: {}", redact_url(url));
             let request_started = std::time::Instant::now();
             if !is_current(generation, playback_id) {
                 return None;
@@ -1181,7 +1285,7 @@ async fn stream_audio(
             };
 
             let status = response.status();
-            if !status.is_success() {
+            if status != reqwest::StatusCode::OK {
                 let retryable =
                     status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                 let delay = retry_delay(&response, attempt);
@@ -1202,25 +1306,17 @@ async fn stream_audio(
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .map(|value| value.split(';').next().unwrap_or(value).trim().to_string());
-            if mime_type
-                .as_deref()
-                .is_some_and(|content_type| content_type.contains("text/html"))
-            {
-                last_error = "server returned HTML instead of audio".to_string();
+            if let Err(error) = crate::util::check_media_response(&response) {
+                last_error = error.to_string();
                 break;
             }
-
             if response
                 .content_length()
-                .is_some_and(|length| length > MAX_AUDIO_BYTES as u64)
+                .is_some_and(|n| n > MAX_AUDIO_BYTES as u64)
             {
-                last_error = format!(
-                    "audio response is too large ({} MiB limit)",
-                    MAX_AUDIO_BYTES / (1024 * 1024)
-                );
+                last_error = "Audio exceeds size limit".into();
                 break;
             }
-
             let mut body = response.bytes_stream();
             let first = tokio::select! {
                 chunk = tokio::time::timeout(Duration::from_secs(20), body.next()) => match chunk {
@@ -1257,16 +1353,15 @@ async fn stream_audio(
                 );
             }
 
-            if looks_like_html(&first) {
-                last_error = "server returned HTML instead of audio".to_string();
+            if crate::util::media_document(&first) {
+                last_error = "server returned a document instead of audio".to_string();
                 break;
             }
 
             if matches!(purpose, StreamPurpose::Seek) {
                 let spool = async {
                     use tokio::io::AsyncWriteExt;
-                    let temporary = tempfile::NamedTempFile::new()?;
-                    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
+                    let (temporary, mut output) = crate::util::temporary_media().await?;
                     output.write_all(&first).await?;
                     let mut transferred = first.len();
                     while let Some(chunk) =
@@ -1313,7 +1408,11 @@ async fn stream_audio(
 
             let indexed = needs_indexed_mp4(mime_type.as_deref(), &first);
             use tokio::io::AsyncWriteExt;
-            let (spool, mut writer) = match super::spool::Spool::create() {
+            let (spool, mut writer) = match tokio::task::spawn_blocking(super::spool::Spool::create)
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(std::convert::identity)
+            {
                 Ok(pair) => pair,
                 Err(error) => {
                     last_error = format!("Cannot prepare audio storage: {error}");
@@ -1420,10 +1519,6 @@ async fn stream_audio(
             }
             return None;
         }
-        tracing::warn!(
-            "Audio endpoint {} failed before streaming; trying fallback if available",
-            redact_url(url)
-        );
     }
 
     Some(match purpose {
@@ -1476,12 +1571,6 @@ fn needs_indexed_mp4(mime_type: Option<&str>, mut prefix: &[u8]) -> bool {
         prefix = next;
     }
     true
-}
-
-fn looks_like_html(data: &[u8]) -> bool {
-    let prefix = &data[..data.len().min(256)];
-    let lower = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("<head")
 }
 
 #[cfg(test)]
@@ -1555,6 +1644,21 @@ mod tests {
             panic!("analysis is still waiting after playback was cancelled");
         };
         assert_eq!(result.unwrap_err(), "Track changed");
+    }
+
+    #[test]
+    fn terminal_stop_releases_mobile_focus_once() {
+        let (mut player, _commands) = player_with_mailbox();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let session = events.clone();
+        player.output_session = Some(Box::new(move |active| {
+            session.lock().unwrap().push(active);
+            Ok(())
+        }));
+        player.play_data(Arc::new(vec![0; 4])).unwrap();
+        player.stop();
+        drop(player);
+        assert_eq!(*events.lock().unwrap(), [true, false]);
     }
 
     #[test]
@@ -1933,6 +2037,10 @@ mod tests {
         );
         assert!(super::super::lock_or_recover(&state.pending_seek).is_none());
         assert!(state.shutdown.load(Ordering::Acquire));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(BackendCommand::SeekPending)
+        ));
         assert!(matches!(commands.try_recv(), Ok(BackendCommand::Stop)));
     }
 

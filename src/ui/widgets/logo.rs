@@ -62,26 +62,23 @@ fn render_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, colors
             .render(target, frame.buffer_mut());
         return;
     }
-    let compact = [
-        "▀█▀ █▀▀ ▀▄▀ ▀█▀ ▄▀█ █▀▄▀█ █▀█",
-        " █  ██▄ █ █  █  █▀█ █ ▀ █ █▀▀",
-    ];
-    let rows = if area.width >= compact[0].chars().count() as u16 && area.height >= 2 {
-        compact.as_slice()
-    } else if area.width >= 7 {
-        &["textamp"]
+    let compact: Vec<_> = include_str!("../../../simplelogo.txt").lines().collect();
+    let compact_width = compact.iter().map(|s| s.chars().count()).max().unwrap_or(0) as u16;
+    let (rows, width) = if area.width >= compact_width && area.height >= compact.len() as u16 {
+        (compact.as_slice(), compact_width)
+    } else if area.width >= 5 {
+        (&["Presa"][..], 5)
     } else {
         return;
     };
     let target = Rect::new(
-        area.x,
+        area.x + (area.width - width) / 2,
         area.y + (area.height - rows.len() as u16) / 2,
-        area.width,
+        width,
         rows.len() as u16,
     );
     frame.render_widget(
         Paragraph::new(rows.join("\n"))
-            .centered()
             .style(Style::new().fg(colors.fg_accent).bg(colors.bg_primary)),
         target,
     );
@@ -107,7 +104,7 @@ pub fn render_search(frame: &mut Frame, area: Rect, colors: &ThemeColors) {
 
 /// Parse the embedded ANSI art logo, replacing black with the theme background.
 pub fn original(theme_bg: Color) -> Vec<Line<'static>> {
-    let raw = include_str!("../../../assets/artwork/textamp_clean.ansi");
+    let raw = include_str!("../../../assets/artwork/presa_clean.ansi");
     let mut result = Vec::new();
 
     for line in raw.lines() {

@@ -1,4 +1,4 @@
-use textamp::{
+use presa::{
     app::{
         AppState,
         action::{BrowseAction, NavigationAction, SettingsAction},
@@ -102,7 +102,7 @@ async fn singles_threshold_and_selection_are_shared_and_do_not_start_playback() 
         assert!(state.artist_nav_request_id > request);
         assert!(!state.artist_nav.loading);
         dispatch_action(
-            NavigationAction::set_category(textamp::app::BrowseCategory::Library).into(),
+            NavigationAction::set_category(presa::app::BrowseCategory::Library).into(),
             &mut state,
             &mut audio,
             &mut config,
@@ -121,6 +121,6 @@ fn singles_settings_keep_the_two_track_default_for_existing_configurations() {
     assert_eq!(config.ui.singles_track_limit, 2);
     let mut value = serde_json::to_value(&config.ui).unwrap();
     value.as_object_mut().unwrap().remove("singles_track_limit");
-    let restored: textamp::config::UiConfig = serde_json::from_value(value).unwrap();
+    let restored: presa::config::UiConfig = serde_json::from_value(value).unwrap();
     assert_eq!(restored.singles_track_limit, 2);
 }

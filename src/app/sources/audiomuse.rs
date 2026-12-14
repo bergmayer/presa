@@ -7,11 +7,17 @@ use navidrome::commands::CollectionKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Signed-in clients by library key, shared with tasks that outlive their dispatch.
+pub type Sessions = std::sync::Mutex<HashMap<String, Arc<Client>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub connections: HashMap<String, Connection>,
+    pub sessions: Arc<Sessions>,
     pub description_history: HashMap<String, Vec<crate::audiomuse::DescriptionHistory>>,
     pub snapshot: Option<Arc<Snapshot>>,
+    covered_tracks: std::sync::Weak<Vec<crate::library::models::Track>>,
+    sync_tracks: Option<std::sync::Weak<Vec<crate::library::models::Track>>>,
     /// Suppress automatic imports after failure until the user opens or refreshes analysis.
     pub refresh_failed: bool,
 }
@@ -159,16 +165,39 @@ pub(super) async fn verify_setup(
     Ok(setup)
 }
 
-pub(super) async fn client(connection: &Connection, library_key: &str) -> anyhow::Result<Client> {
+/// Return the signed-in client for `library_key`. A session is reused while
+/// the connection and the stored password that created it are unchanged.
+pub(super) async fn signed_in(
+    sessions: &Sessions,
+    connection: &Connection,
+    library_key: &str,
+) -> anyhow::Result<Arc<Client>> {
     let key = library_key.to_owned();
     let password = crate::app::tasks::spawn_blocking(move || {
         crate::library::credentials::load_source("audiomuse", &key)
     })
     .await??
     .context("Set AudioMuse credentials in Settings → Libraries")?;
-    Client::connect(connection, &password).await
+    let password = SecretString::from(password.as_str());
+    if let Some(client) = sessions
+        .lock()
+        .unwrap()
+        .get(library_key)
+        .filter(|client| client.matches(connection, &password))
+    {
+        return Ok(client.clone());
+    }
+    let client = Arc::new(Client::connect(connection, &password).await?);
+    client.verify().await?;
+    sessions
+        .lock()
+        .unwrap()
+        .insert(library_key.to_owned(), client.clone());
+    Ok(client)
 }
 use anyhow::Context;
+
+pub(crate) const DESCRIBE_MUSIC_TITLE: &str = "Describe Music";
 
 fn begin(feature: Feature, state: &mut AppState) -> u64 {
     let retain_history = feature == Feature::Describe
@@ -177,7 +206,7 @@ fn begin(feature: Feature, state: &mut AppState) -> u64 {
             .artist_nav
             .columns
             .first()
-            .is_some_and(|column| column.title == "Description history");
+            .is_some_and(|column| column.title == DESCRIBE_MUSIC_TITLE);
     state.sources.nav_tasks.remove("collection");
     state.sources.nav_tasks.remove("audiomuse");
     state.set_view(View::Browse);
@@ -186,7 +215,7 @@ fn begin(feature: Feature, state: &mut AppState) -> u64 {
     state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
     if !retain_history {
         state.artist_nav = if feature == Feature::Describe {
-            BrowseNavigationState::with_root("Description history", description_rows(state))
+            BrowseNavigationState::with_root(DESCRIBE_MUSIC_TITLE, description_rows(state))
         } else {
             BrowseNavigationState::with_root(feature.label(), vec![])
         };
@@ -341,9 +370,14 @@ fn start_sync(refresh: bool, state: &mut AppState, tx: &mpsc::Sender<Event>) {
     }
     if !refresh
         && (state.sources.audiomuse.refresh_failed
-            || state.sources.audiomuse.snapshot.as_ref().is_some_and(|s| {
-                !crate::library::cache::refresh_due(s.updated, crate::library::cache::now())
-            }))
+            || (state
+                .sources
+                .audiomuse
+                .covered_tracks
+                .ptr_eq(&Arc::downgrade(&state.library.all_tracks))
+                && state.sources.audiomuse.snapshot.as_ref().is_some_and(|s| {
+                    !crate::library::cache::refresh_due(s.updated, crate::library::cache::now())
+                })))
     {
         return;
     }
@@ -353,27 +387,24 @@ fn start_sync(refresh: bool, state: &mut AppState, tx: &mpsc::Sender<Event>) {
     state.sources.audiomuse.refresh_failed = false;
     let session = state.sources.active.navidrome().unwrap().clone();
     let library_key = key(&session);
-    // Exact IDs from the selected, account-scoped Navidrome catalog. Never match titles.
-    let allowed: HashSet<_> = state
-        .library
-        .all_tracks
-        .iter()
-        .filter_map(|t| session.id(&t.rating_key).ok())
-        .collect();
-    if allowed.is_empty() {
+    if matches!(
+        state.library.catalog_loading,
+        crate::app::catalog_loading::State::Browsing { .. }
+            | crate::app::catalog_loading::State::Incomplete
+    ) || state.library.all_tracks.is_empty()
+    {
         if viewing_analysis(state) {
             state.artist_nav.loading = state.library_loading;
-            state.set_status(
-                if state.library_loading {
-                    "Waiting for the Navidrome library…"
-                } else {
-                    "Open Library and choose Refresh Library to load the tracks first"
-                }
-                .into(),
-            );
+            state.set_status(if state.library_loading {
+                "Waiting for the Navidrome library…".into()
+            } else {
+                "No catalog tracks available for analysis".into()
+            });
         }
         return;
     }
+    let tracks = state.library.all_tracks.clone();
+    state.sources.audiomuse.sync_tracks = Some(Arc::downgrade(&tracks));
     if viewing_analysis(state) {
         state.artist_nav.loading = state.sources.audiomuse.snapshot.is_none();
         state.set_status(
@@ -394,6 +425,7 @@ fn start_sync(refresh: bool, state: &mut AppState, tx: &mpsc::Sender<Event>) {
         .clone()
         .filter(|s| s.updated != 0);
     let progress_tx = tx.clone();
+    let sessions = state.sources.audiomuse.sessions.clone();
     navidrome::effects::spawn_scoped(
         state,
         tx,
@@ -404,15 +436,34 @@ fn start_sync(refresh: bool, state: &mut AppState, tx: &mpsc::Sender<Event>) {
                 serde_json::to_string(&connection)?
             ));
             let read = ticket.clone();
-            let cached_ids = allowed.clone();
-            let cached = crate::app::tasks::spawn_blocking(move || {
-                let mut hit = read.read::<Snapshot>(crate::library::cache::REFRESH_INTERVAL)?;
-                if let Some(hit) = &mut hit {
-                    hit.value.tracks.retain(|id, _| cached_ids.contains(id));
+            let read = crate::app::tasks::spawn_blocking(move || {
+                let allowed: HashSet<_> = tracks
+                    .iter()
+                    .filter_map(|track| session.id(&track.rating_key).ok())
+                    .collect();
+                let cached = read
+                    .read::<Snapshot>(crate::library::cache::REFRESH_INTERVAL)
+                    .map(|mut hit| {
+                        if let Some(hit) = &mut hit {
+                            hit.value.tracks.retain(|id, _| allowed.contains(id));
+                        }
+                        hit
+                    });
+                (allowed, cached)
+            });
+            let connect = async {
+                if refresh {
+                    Some(signed_in(&sessions, &connection, &library_key).await)
+                } else {
+                    None
                 }
-                Ok::<_, anyhow::Error>(hit)
-            })
-            .await?;
+            };
+            let (cached, forced_connection) = tokio::join!(read, connect);
+            let (allowed, cached) = cached?;
+            anyhow::ensure!(
+                !allowed.is_empty(),
+                "No catalog tracks available for analysis"
+            );
             let mut warning = None;
             let previous = match cached {
                 Ok(Some(hit))
@@ -453,8 +504,10 @@ fn start_sync(refresh: bool, state: &mut AppState, tx: &mpsc::Sender<Event>) {
                     previous.unwrap_or_default()
                 }
             };
-            let api = client(&connection, &library_key).await?;
-            api.verify().await?;
+            let api = match forced_connection {
+                Some(connection) => connection?,
+                None => signed_in(&sessions, &connection, &library_key).await?,
+            };
             // A large import may take more than ten minutes while making steady
             // progress. Each HTTP request already has a 45-second timeout; the
             // client also bounds pagination and rejects repeated/invalid pages.
@@ -669,9 +722,10 @@ pub fn track_info(state: &mut AppState, tx: &mpsc::Sender<Event>) {
         state.popups.text_mut().unwrap().text = analysis.summary();
         return;
     }
+    let sessions = state.sources.audiomuse.sessions.clone();
     navidrome::effects::spawn(state, tx, "audiomuse-info", async move {
         let result = async {
-            client(&connection, &key(&session))
+            signed_in(&sessions, &connection, &key(&session))
                 .await?
                 .analysis(&id)
                 .await
@@ -806,7 +860,7 @@ pub async fn dispatch(
                 let next = selected_query
                     .and_then(|query| rows.iter().position(|row| row.key() == query))
                     .unwrap_or(selected.min(rows.len().saturating_sub(1)));
-                state.artist_nav = BrowseNavigationState::with_root("Description history", rows);
+                state.artist_nav = BrowseNavigationState::with_root(DESCRIBE_MUSIC_TITLE, rows);
                 state.artist_nav.columns[0].selected_index = next;
                 if had_results
                     && let Some(BrowseItem::Description { query }) =
@@ -821,9 +875,18 @@ pub async fn dispatch(
         }
         Command::Open { feature, refresh } => open(feature, refresh, state, tx),
         Command::Loaded { snapshot, warning } => {
-            // The scoped completion has already verified library and task IDs.
-            // Keep the index even when the user browsed away while it loaded.
+            if state
+                .sources
+                .audiomuse
+                .sync_tracks
+                .take()
+                .is_some_and(|tracks| !tracks.ptr_eq(&Arc::downgrade(&state.library.all_tracks)))
+            {
+                check_staleness(state, tx);
+                return Ok(vec![]);
+            }
             state.sources.audiomuse.snapshot = Some(snapshot);
+            state.sources.audiomuse.covered_tracks = Arc::downgrade(&state.library.all_tracks);
             state.sources.audiomuse.refresh_failed = false;
             if let Some(CollectionKind::AudioMuse(feature)) = state
                 .sources
@@ -842,6 +905,12 @@ pub async fn dispatch(
             progress,
         } => {
             if generation == state.library_generation
+                && state
+                    .sources
+                    .audiomuse
+                    .sync_tracks
+                    .as_ref()
+                    .is_none_or(|tracks| tracks.ptr_eq(&Arc::downgrade(&state.library.all_tracks)))
                 && state
                     .sources
                     .nav_tasks
@@ -884,8 +953,9 @@ pub async fn dispatch(
             let request_id = begin(feature, state);
             state.category_column_focused = false;
             state.artist_nav.loading = true;
+            let sessions = state.sources.audiomuse.sessions.clone();
             navidrome::effects::spawn(state, tx, "audiomuse", async move {
-                let api = client(&connection, &key(&session)).await?;
+                let api = signed_in(&sessions, &connection, &key(&session)).await?;
                 let ids = api.search(feature, &query).await?;
                 Ok(vec![
                     Command::Results {
@@ -932,7 +1002,7 @@ pub async fn dispatch(
                         "save description history",
                     );
                     state.artist_nav = BrowseNavigationState::with_root(
-                        "Description history",
+                        DESCRIBE_MUSIC_TITLE,
                         description_rows(state),
                     );
                     show_tracks(state, ids, &title, true);
@@ -1073,5 +1143,123 @@ fn save(state: &mut AppState, config: &mut Config, tx: &mpsc::Sender<Event>) {
         Some(CollectionKind::AudioMuse(_))
     ) {
         state.set_browse_category(BrowseCategory::Library, true);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve sign-in and the two verification endpoints, recording each path.
+    async fn server() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut chunk = [0; 4096];
+                let body_start = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8(bytes[..body_start].to_vec()).unwrap();
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, len)| len.trim().parse::<usize>().unwrap());
+                while bytes.len() < body_start + length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                let path = reqwest::Url::parse(&format!(
+                    "http://local{}",
+                    head.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap()
+                .path()
+                .strip_prefix("/prefix/")
+                .unwrap()
+                .to_owned();
+                seen.lock().unwrap().push(path.clone());
+                let (status, body, cookie) = match path.as_str() {
+                    "auth" => (
+                        200,
+                        json!({}),
+                        "Set-Cookie: audiomuse_jwt=fixture-session; HttpOnly; Path=/\r\n",
+                    ),
+                    "api/servers" => (
+                        200,
+                        json!({"servers":[{"name":"Fixture","server_id":"registry","server_type":"navidrome"}]}),
+                        "",
+                    ),
+                    "api/sync" => (
+                        200,
+                        json!({"total_tracks":0,"tracks":[],"provider_type":"navidrome","has_more":false,"next_page":null}),
+                        "",
+                    ),
+                    _ => unreachable!("unexpected AudioMuse endpoint {path}"),
+                };
+                let body = body.to_string();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (url, requests)
+    }
+
+    fn sign_ins(requests: &[String]) -> usize {
+        requests
+            .iter()
+            .filter(|path| path.as_str() == "auth")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn analysis_sessions_are_shared_until_the_stored_password_changes() {
+        let (url, requests) = server().await;
+        let sessions = Sessions::default();
+        let connection = Connection {
+            url: format!("{url}/prefix"),
+            username: "listener".into(),
+            server: "Fixture".into(),
+        };
+        crate::library::credentials::save_source("audiomuse", "session-test", "first".into())
+            .unwrap();
+
+        let first = signed_in(&sessions, &connection, "session-test")
+            .await
+            .unwrap();
+        let second = signed_in(&sessions, &connection, "session-test")
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(sign_ins(&requests.lock().unwrap()), 1);
+
+        crate::library::credentials::save_source("audiomuse", "session-test", "second".into())
+            .unwrap();
+        let rotated = signed_in(&sessions, &connection, "session-test")
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &rotated));
+        assert_eq!(sign_ins(&requests.lock().unwrap()), 2);
     }
 }

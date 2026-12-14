@@ -2,6 +2,8 @@
 use super::{Action, AppState, action::*, state::*};
 use crate::library::models::Track;
 
+pub(crate) const RECENT_SEARCH_LIMIT: usize = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Destination {
     Track,
@@ -135,16 +137,59 @@ pub(crate) fn browse_destination(item: &BrowseItem) -> Option<(Track, Destinatio
     }
 }
 
+/// Identifies a displayed result across asynchronous updates to the same query.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub generation: u64,
+    pub query: String,
+    pub kind: &'static str,
+    pub key: String,
+}
+impl SearchHit {
+    fn identity(state: &AppState, row: usize) -> Option<(&'static str, &str)> {
+        if state.search.query.is_empty() {
+            let item = state.search.recent.get(row)?;
+            return Some((item.kind_label(), &item.key));
+        }
+        let results = state.search.results.as_ref()?;
+        if row >= results.total_count() {
+            return None;
+        }
+        let (tab, i) = super::handlers::dispatch_search::resolve_global_index(results, row)?;
+        let key = match tab {
+            SearchTab::Artists => &results.artists.get(i)?.rating_key,
+            SearchTab::Albums => &results.albums.get(i)?.rating_key,
+            SearchTab::Tracks => &results.tracks.get(i)?.rating_key,
+            SearchTab::Playlists => &results.playlists.get(i)?.rating_key,
+            SearchTab::Genres => &results.genres.get(i)?.key,
+            SearchTab::Global => return None,
+        };
+        Some((tab.result_kind(), key))
+    }
+    pub fn at(state: &AppState, row: usize) -> Option<Self> {
+        let (kind, key) = Self::identity(state, row)?;
+        Some(Self {
+            generation: state.library_generation,
+            query: state.search.query.clone(),
+            kind,
+            key: key.into(),
+        })
+    }
+    pub fn resolve(&self, state: &AppState) -> Option<usize> {
+        if self.generation != state.library_generation || self.query != state.search.query {
+            return None;
+        }
+        (0..super::presentation::search_result_count(state))
+            .find(|&row| Self::identity(state, row) == Some((self.kind, self.key.as_str())))
+    }
+}
+
 fn search_selection(state: &AppState) -> Option<(SearchTab, usize)> {
     let results = state.search.results.as_ref()?;
-    Some(if state.search.tab == SearchTab::Global {
-        super::handlers::dispatch_search::resolve_global_index(
-            results,
-            state.list_state.search_item_index,
-        )
-    } else {
-        (state.search.tab, state.list_state.search_item_index)
-    })
+    super::handlers::dispatch_search::resolve_global_index(
+        results,
+        state.list_state.search_item_index,
+    )
 }
 fn search_destination(
     state: &AppState,
@@ -311,7 +356,6 @@ pub fn request(
         },
         state,
     )?;
-    state.search.pending_track_key = None;
     wait_for_columns(state, track, destination);
     Ok(actions)
 }
@@ -407,12 +451,11 @@ mod tests {
             artists: state.library.artists.as_ref().clone(),
             ..Default::default()
         });
-        for (tab, expected) in [
-            (SearchTab::Tracks, Destination::Track),
-            (SearchTab::Albums, Destination::Album),
-            (SearchTab::Artists, Destination::Artist),
-        ] {
-            state.search.tab = tab;
+        for (index, expected) in [Destination::Artist, Destination::Album, Destination::Track]
+            .into_iter()
+            .enumerate()
+        {
+            state.list_state.search_item_index = index;
             let actions = search_result_actions(&state);
             assert!(
                 matches!(actions.as_slice(), [Action::Settings(SettingsAction::RememberSearchResult(result)), Action::Browse(BrowseAction::OpenDetailsInLibrary {destination,..})] if *destination == expected && matches!(result.target, RecentTarget::Details { destination, .. } if destination == expected))

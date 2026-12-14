@@ -8,6 +8,39 @@ mod download;
 pub mod models;
 pub use models::*;
 
+#[derive(Debug)]
+struct ApiError {
+    method: String,
+    code: u64,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Avoid echoing untrusted response bodies, which can contain credentials or HTML.
+        let message = match self.code {
+            40 | 41 => "Authentication failed; check account credentials",
+            50 => "This account does not have permission",
+            70 => "The requested item is no longer available",
+            20 | 30 => "The server does not support this API version",
+            10 => "The server rejected the request parameters",
+            _ => "The server could not complete the request",
+        };
+        write!(
+            f,
+            "Navidrome {}: {message} (API {})",
+            self.method, self.code
+        )
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+pub(crate) fn item_unavailable(error: &anyhow::Error, method: &str) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|error| error.code == 70 && error.method == method)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Selection {
     pub source_id: String,
@@ -79,6 +112,13 @@ impl std::fmt::Debug for Client {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AlbumListing {
+    Omitted,
+    Null,
+    Supplied,
+}
+
 impl Client {
     pub fn new(
         source: &Source,
@@ -100,6 +140,9 @@ impl Client {
             folder,
         })
     }
+    pub(crate) fn host(&self) -> &str {
+        self.base.host_str().expect("validated server URL")
+    }
     pub fn http(&self) -> reqwest::Client {
         self.http.clone()
     }
@@ -119,7 +162,7 @@ impl Client {
                 ("t", token.as_str()),
                 ("s", salt.as_str()),
                 ("v", "1.16.1"),
-                ("c", "Textamp"),
+                ("c", "Presa"),
                 ("f", "json"),
             ])
             .extend_pairs(params.iter().map(|(k, v)| (*k, v.as_str())));
@@ -136,6 +179,15 @@ impl Client {
         self.url("stream", &params)
     }
     pub async fn call(&self, method: &str, params: &[(&str, String)]) -> Result<Value> {
+        self.call_with_deadline(method, params, Duration::from_secs(30))
+            .await
+    }
+    async fn call_with_deadline(
+        &self,
+        method: &str,
+        params: &[(&str, String)],
+        deadline: Duration,
+    ) -> Result<Value> {
         let write = matches!(
             method,
             "createPlaylist"
@@ -161,9 +213,17 @@ impl Client {
             } else {
                 self.http.get(self.url(method, params)?)
             };
-            match self.read(request, 32 * 1024 * 1024).await {
+            match self.read(request, 32 * 1024 * 1024, deadline).await {
                 Ok(body) => break body,
-                Err(error) if read_only && !retried && interrupted_request(&error) => {
+                // artists() recovers with smaller pages instead of repeating the whole index.
+                Err(error)
+                    if read_only
+                        && method != "getArtists"
+                        && !(deadline == CATALOG_DEADLINE
+                            && matches!(method, "search3" | "getAlbumList2"))
+                        && !retried
+                        && interrupted_request(&error) =>
+                {
                     retried = true;
                     tracing::warn!(%error, "Retrying interrupted Navidrome {method} request once");
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -171,36 +231,42 @@ impl Client {
                 Err(error) => return Err(error.context(format!("Navidrome {method}"))),
             }
         };
-        let mut value: Value =
-            serde_json::from_slice(&body).context("Navidrome returned malformed JSON")?;
+        let mut value: Value = if body.len() > 256 * 1024 {
+            tokio::task::spawn_blocking(move || serde_json::from_slice(&body)).await?
+        } else {
+            serde_json::from_slice(&body)
+        }
+        .context("Navidrome returned malformed JSON")?;
         let response = value
             .get_mut("subsonic-response")
             .context("Missing Subsonic response")?;
         match response.get("status").and_then(Value::as_str) {
             Some("ok") => Ok(response.take()),
-            Some("failed") => {
-                let code = response["error"]["code"].as_u64().unwrap_or(0);
-                // Do not echo untrusted response bodies (which can contain credentials/HTML).
-                let message = match code {
-                    40 | 41 => "Authentication failed; check account credentials",
-                    50 => "This account does not have permission",
-                    70 => "The requested item is no longer available",
-                    20 | 30 => "The server does not support this API version",
-                    10 => "The server rejected the request parameters",
-                    _ => "The server could not complete the request",
-                };
-                bail!("Navidrome {method}: {message} (API {code})")
+            Some("failed") => Err(ApiError {
+                method: method.to_owned(),
+                code: response["error"]["code"].as_u64().unwrap_or(0),
             }
+            .into()),
             _ => bail!("Navidrome returned an invalid response status"),
         }
     }
     pub async fn bytes(&self, url: reqwest::Url, limit: usize) -> Result<Vec<u8>> {
-        self.read(self.http.get(url), limit).await
+        self.read(self.http.get(url), limit, Duration::from_secs(30))
+            .await
     }
-    async fn read(&self, request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>> {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut response = request.send().await.map_err(|e| e.without_url())?;
-            if !response.status().is_success() {
+    async fn read(
+        &self,
+        request: reqwest::RequestBuilder,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<Vec<u8>> {
+        tokio::time::timeout(deadline, async {
+            let mut response = request
+                .timeout(deadline)
+                .send()
+                .await
+                .map_err(|e| e.without_url())?;
+            if response.status() != reqwest::StatusCode::OK {
                 return Err(HttpFailure(response.status()).into());
             }
             if response.content_length().is_some_and(|n| n > limit as u64) {
@@ -256,7 +322,36 @@ impl Client {
         })
     }
     pub async fn artists(&self) -> Result<Vec<Artist>> {
-        let value = self.call("getArtists", &self.scope()).await?;
+        let value = match self.call("getArtists", &self.scope()).await {
+            Ok(value) => value,
+            Err(error) if temporary_read_failure(&error) => {
+                tracing::warn!(%error, "Artist index request failed; requesting artist pages");
+                let mut params = self.scope();
+                params.extend([
+                    ("query", String::new()),
+                    ("songCount", "0".into()),
+                    ("albumCount", "0".into()),
+                ]);
+                let artists = self
+                    .pages(
+                        "search3",
+                        "searchResult3",
+                        "artist",
+                        params,
+                        "artistCount",
+                        "artistOffset",
+                    )
+                    .await
+                    .context("Navidrome paged artist recovery")?;
+                // Some compatible servers omit artists for an empty search. That is
+                // insufficient evidence to replace a saved index with an empty one.
+                if artists.is_empty() {
+                    return Err(error);
+                }
+                return Ok(artists);
+            }
+            Err(error) => return Err(error),
+        };
         let groups: Vec<Value> = array(&value["artists"], "index")?;
         let mut artists = Vec::new();
         for group in groups {
@@ -285,14 +380,35 @@ impl Client {
         )
     }
     pub async fn album(&self, id: &str) -> Result<Album> {
-        object(&self.call("getAlbum", &[("id", id.into())]).await?, "album")
+        Ok(self.album_detail(id).await?.0)
     }
+
+    pub(crate) async fn album_detail(&self, id: &str) -> Result<(Album, AlbumListing)> {
+        let mut response = self.call("getAlbum", &[("id", id.into())]).await?;
+        let album = response
+            .get_mut("album")
+            .and_then(Value::as_object_mut)
+            .context("Missing album response")?;
+        let listing = match album.get("song") {
+            None => AlbumListing::Omitted,
+            Some(Value::Null) => {
+                album.remove("song");
+                AlbumListing::Null
+            }
+            Some(Value::Array(_)) => AlbumListing::Supplied,
+            _ => bail!("Malformed album song list"),
+        };
+        Ok((object(&response, "album")?, listing))
+    }
+
     pub async fn song(&self, id: &str) -> Result<Song> {
         object(&self.call("getSong", &[("id", id.into())]).await?, "song")
     }
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {
         array(
-            &self.call("getPlaylists", &[]).await?["playlists"],
+            &self
+                .call_with_deadline("getPlaylists", &[], CATALOG_DEADLINE)
+                .await?["playlists"],
             "playlist",
         )
     }
@@ -305,24 +421,40 @@ impl Client {
     pub async fn songs(&self, query: &str) -> Result<Vec<Song>> {
         self.song_pages(query, std::convert::identity).await
     }
-    pub(crate) async fn song_pages<T>(
+    pub(crate) async fn song_pages<T: Send>(
         &self,
         query: &str,
-        project: impl FnMut(Vec<Song>) -> Vec<T> + Send,
+        mut project: impl FnMut(Vec<Song>) -> Vec<T> + Send,
     ) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
+        self.visit_song_pages(query, |page| {
+            rows.extend(project(page));
+            std::future::ready(Ok(()))
+        })
+        .await?;
+        Ok(rows)
+    }
+    pub(crate) async fn visit_song_pages<F>(
+        &self,
+        query: &str,
+        visit: impl FnMut(Vec<Song>) -> F + Send,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<()>> + Send,
+    {
         let mut params = self.scope();
         params.extend([
             ("query", query.into()),
             ("artistCount", "0".into()),
             ("albumCount", "0".into()),
         ]);
-        self.collect_pages(
+        self.visit_pages(
             "search3",
             ("searchResult3", "song"),
             params,
             "songCount",
             "songOffset",
-            project,
+            visit,
         )
         .await
     }
@@ -335,36 +467,84 @@ impl Client {
         count: &str,
         offset: &str,
     ) -> Result<Vec<T>> {
-        self.collect_pages(
+        let mut rows = Vec::new();
+        self.visit_pages(
             method,
             (root, field),
             params,
             count,
             offset,
-            std::convert::identity,
+            |page: Vec<T>| {
+                rows.extend(page);
+                std::future::ready(Ok(()))
+            },
         )
-        .await
+        .await?;
+        Ok(rows)
     }
-    async fn collect_pages<T: DeserializeOwned, U>(
+    async fn visit_pages<T: DeserializeOwned, F: Future<Output = Result<()>>>(
         &self,
         method: &str,
         response: (&str, &str),
-        mut params: Vec<(&str, String)>,
+        params: Vec<(&str, String)>,
         count: &str,
         offset: &str,
-        mut project: impl FnMut(Vec<T>) -> Vec<U> + Send,
-    ) -> Result<Vec<U>> {
+        mut visit: impl FnMut(Vec<T>) -> F,
+    ) -> Result<()> {
         let (root, field) = response;
-        let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        params.push((count, "500".into()));
         use futures::{StreamExt, stream};
-        let fetch = |page: usize| {
+
+        let read = |start: usize, size: usize| {
             let mut query = params.clone();
-            query.push((offset, (page * 500).to_string()));
+            query.push((count, size.to_string()));
+            query.push((offset, start.to_string()));
             async move {
-                let value = self.call(method, &query).await?;
-                array::<Value>(&value[root], field)
+                let mut value = self
+                    .call_with_deadline(method, &query, CATALOG_DEADLINE)
+                    .await?;
+                let container = value
+                    .get_mut(root)
+                    .and_then(Value::as_object_mut)
+                    .with_context(|| format!("Missing response container for {field}"))?;
+                match container.remove(field) {
+                    Some(Value::Array(rows)) => {
+                        anyhow::ensure!(
+                            rows.len() <= size,
+                            "Server exceeded the requested {field} page size"
+                        );
+                        Ok(rows)
+                    }
+                    None => Ok(Vec::new()),
+                    _ => bail!("Malformed {field} list"),
+                }
+            }
+        };
+        let fetch = |page: usize| async move {
+            let start = page * 500;
+            match read(start, 500).await {
+                Err(error) if temporary_read_failure(&error) => {
+                    tracing::warn!(
+                        method,
+                        field,
+                        start,
+                        "Retrying catalog page in smaller requests"
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let mut rows = Vec::new();
+                    for position in (start..start + 500).step_by(100) {
+                        let batch = read(position, 100)
+                            .await
+                            .with_context(|| format!("Reading {field} at offset {position}"))?;
+                        let last = batch.len() < 100;
+                        rows.extend(batch);
+                        if last {
+                            break;
+                        }
+                    }
+                    Ok(rows)
+                }
+                result => result,
             }
         };
         // Small collections need only one request. Larger collections overlap at
@@ -372,14 +552,38 @@ impl Client {
         // the stream cancels speculative reads after the final page or an error.
         let first = fetch(0).await?;
         let pages = stream::once(std::future::ready(Ok(first)))
-            .chain(stream::iter(1..2000).map(fetch).buffered(4));
+            .chain(stream::iter(1..=2000).map(fetch).buffered(4));
         futures::pin_mut!(pages);
+        let mut remaining = 1_000_000;
+        let mut previous = None;
         while let Some(batch) = pages.next().await {
             let batch = batch?;
+            anyhow::ensure!(
+                batch.len() <= remaining,
+                "Navidrome catalog exceeds the supported request limit"
+            );
+            remaining -= batch.len();
             let count = batch.len();
+            if count == 0
+                && let Some(last) = previous.as_deref()
+            {
+                // An overlapping read distinguishes a page boundary from a missing response.
+                let tail = read(1_000_000 - remaining - 1, 2).await?;
+                anyhow::ensure!(
+                    tail.len() == 1 && tail[0]["id"].as_str() == Some(last),
+                    "Unconfirmed end of {field} list"
+                );
+            }
+            previous = batch
+                .last()
+                .and_then(|r| r["id"].as_str())
+                .map(str::to_owned);
             let mut decoded = Vec::with_capacity(count);
             for item in batch {
-                let id = item["id"].as_str().context("Item has no string ID")?;
+                let id = item["id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .context("Item has no nonempty ID")?;
                 if !seen.insert(id.to_owned()) {
                     bail!(
                         "Navidrome pagination repeated an item; retry after the library scan finishes"
@@ -387,9 +591,9 @@ impl Client {
                 }
                 decoded.push(serde_json::from_value(item).context("Invalid Navidrome item")?);
             }
-            result.extend(project(decoded));
+            visit(decoded).await?;
             if count < 500 {
-                return Ok(result);
+                return Ok(());
             }
         }
         bail!("Navidrome catalog exceeds the supported request limit")
@@ -400,7 +604,6 @@ impl Client {
 #[error("HTTP {0}")]
 struct HttpFailure(reqwest::StatusCode);
 
-#[cfg(any(feature = "mobile", feature = "desktop"))]
 pub(crate) fn temporary_read_failure(error: &anyhow::Error) -> bool {
     interrupted_request(error)
         || error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
@@ -408,7 +611,9 @@ pub(crate) fn temporary_read_failure(error: &anyhow::Error) -> bool {
         })
 }
 
-fn interrupted_request(error: &anyhow::Error) -> bool {
+const CATALOG_DEADLINE: Duration = Duration::from_secs(180);
+
+pub(crate) fn interrupted_request(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<reqwest::Error>()
         .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body() || e.is_request())
@@ -430,7 +635,7 @@ pub fn array<T: DeserializeOwned>(value: &Value, field: &str) -> Result<Vec<T>> 
         bail!("Missing response container for {field}");
     }
     match value.get(field) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
         Some(items) => {
             Vec::<T>::deserialize(items).with_context(|| format!("Malformed {field} list"))
         }

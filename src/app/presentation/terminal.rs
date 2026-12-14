@@ -11,8 +11,8 @@ pub struct HitRegions {
     pub text_input: Option<TextInputRegion>,
     /// First visible display item of each rendered column.
     pub miller_offsets: Vec<(usize, usize)>,
-    /// Grid column and adjacent scroll offsets in display-item coordinates.
-    pub grid_scroll_neighbors: Vec<(usize, usize, usize)>,
+    /// Artwork viewport offsets and extent in terminal lines.
+    pub grid_scroll: Vec<(usize, AlbumScroll)>,
     /// Visible artwork item bounds with their column and original item index.
     pub miller_item_rows: Vec<(usize, Rect, usize)>,
     /// Visible album grids, with their column index, tile count per row, and viewport.
@@ -52,7 +52,7 @@ pub struct HitRegions {
     pub library_option_scroll: usize,
     pub biography_google: Option<Rect>,
     pub biography_text: Option<ScrollableTextRegion>,
-    pub settings_textamp: Option<SettingsContentRegion>,
+    pub settings_presa: Option<SettingsContentRegion>,
     /// Actual wrapped help content and viewport.
     pub help: Option<ScrollableTextRegion>,
     // ── Modal popups (checked first, highest priority) ──────────────────────
@@ -236,6 +236,13 @@ pub struct SettingsContentRegion {
 }
 
 impl HitRegions {
+    pub fn album_grid_columns(&self, column: usize) -> usize {
+        self.album_grids
+            .iter()
+            .find(|(index, _, _)| *index == column)
+            .map_or(1, |(_, columns, _)| *columns)
+    }
+
     /// Reset all regions. Called at the start of each render frame.
     pub fn clear(&mut self) {
         *self = Self::default();
@@ -297,8 +304,7 @@ pub struct PopupListRegions {
 pub struct SearchPopupRegions {
     /// Outer popup rect.
     pub outer: Rect,
-    /// Tab bar area (2 rows).
-    pub tab_area: Rect,
+    pub hits: Vec<crate::app::library_details::SearchHit>,
     /// Search input area (3 rows with border).
     pub input_area: Rect,
     /// Results list area.
@@ -324,10 +330,8 @@ pub struct CommandPaletteRegions {
 pub struct SortPopupRegions {
     /// Outer popup rect (border included).
     pub outer: Rect,
-    /// Inner area where options are rendered.
-    pub inner: Rect,
-    /// Number of options.
-    pub option_count: usize,
+    pub controls: Vec<(Rect, usize)>,
+    pub artwork_slider: Option<Rect>,
 }
 
 /// Single Journey form controls and visible endpoint/preview rows.

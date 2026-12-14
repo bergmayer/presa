@@ -811,10 +811,10 @@ pub fn sidebar_options(state: &AppState) -> Vec<SidebarOption> {
 }
 
 impl SidebarTarget {
-    pub fn setting(self) -> TextampSetting {
+    pub fn setting(self) -> PresaSetting {
         match self {
-            Self::Root(root) => TextampSetting::LibraryRootVisible(root),
-            Self::Section(section) => TextampSetting::Sidebar(section),
+            Self::Root(root) => PresaSetting::LibraryRootVisible(root),
+            Self::Section(section) => PresaSetting::Sidebar(section),
         }
     }
 }

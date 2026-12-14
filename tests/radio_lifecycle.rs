@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use textamp::app::action::{PlaybackAction, RadioAction};
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::event::{Event, RadioEvent};
-use textamp::app::handlers::helpers;
-use textamp::app::state::{ActiveStation, PlayStatus, PlaybackMode, RadioRefill};
-use textamp::app::{Action, AppState};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::models::{RadioSource, Track};
+use presa::app::action::{PlaybackAction, RadioAction};
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::event::{Event, RadioEvent};
+use presa::app::handlers::helpers;
+use presa::app::state::{ActiveStation, PlayStatus, PlaybackMode, RadioRefill};
+use presa::app::{Action, AppState};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::models::{RadioSource, Track};
 
 use tokio::sync::mpsc;
 mod common;
@@ -46,7 +46,7 @@ fn loaded() -> Event {
 }
 
 fn sonic_loaded(state: &mut AppState, playback_id: u64) -> Event {
-    state.station_starting = Some(textamp::app::state::StationStart {
+    state.station_starting = Some(presa::app::state::StationStart {
         title: "Sonic Mix".into(),
         continue_playback: Some(playback_id),
     });
@@ -95,7 +95,7 @@ async fn natural_song_end_waits_for_sonic_discovery_instead_of_advancing_old_que
     let id = p.state.playback.request_id;
     let result = sonic_loaded(&mut p.state, id);
     assert!(
-        p.reduce(textamp::app::event::PlaybackEvent::TrackEnded.into())
+        p.reduce(presa::app::event::PlaybackEvent::TrackEnded.into())
             .is_empty()
     );
     assert_eq!(p.state.playback.status, PlayStatus::Stopped);
@@ -142,7 +142,7 @@ impl Player {
             .radio
             .tracks
             .iter()
-            .filter_map(textamp::library::radio::album_key)
+            .filter_map(presa::library::radio::album_key)
             .collect();
         state.radio.track_index = Some(0);
         state.playback.status = PlayStatus::Playing;
@@ -254,7 +254,7 @@ fn empty_and_duplicate_only_refills_finish_without_an_automatic_retry_loop() {
 #[tokio::test]
 async fn stop_rejects_late_station_and_refill_completions() {
     let mut p = Player::new();
-    p.state.station_starting = Some(textamp::app::state::StationStart {
+    p.state.station_starting = Some(presa::app::state::StationStart {
         title: "Candidate".into(),
         continue_playback: None,
     });
@@ -315,7 +315,7 @@ async fn only_latest_station_can_replace_playback_and_empty_results_preserve_it(
 #[tokio::test]
 async fn pause_cancels_station_start_without_stopping_current_music_context() {
     let mut p = Player::new();
-    p.state.station_starting = Some(textamp::app::state::StationStart {
+    p.state.station_starting = Some(presa::app::state::StationStart {
         title: "Candidate".into(),
         continue_playback: None,
     });
@@ -337,15 +337,15 @@ async fn pause_cancels_station_start_without_stopping_current_music_context() {
 #[tokio::test]
 async fn stop_is_available_in_the_palette_and_cancels_station_loading() {
     let mut p = Player::new();
-    p.state.station_starting = Some(textamp::app::state::StationStart {
+    p.state.station_starting = Some(presa::app::state::StationStart {
         title: "Candidate".into(),
         continue_playback: None,
     });
-    let entry = textamp::app::command_palette::materialize_entries(&p.state)
+    let entry = presa::app::command_palette::materialize_entries(&p.state)
         .into_iter()
         .find(|entry| entry.label == "Stop Playback")
         .unwrap();
-    let actions = textamp::app::command_palette::run(entry.command, &mut p.state);
+    let actions = presa::app::command_palette::run(entry.command, &mut p.state);
     for action in actions {
         p.dispatch(action).await;
     }
@@ -356,7 +356,7 @@ async fn stop_is_available_in_the_palette_and_cancels_station_loading() {
 #[test]
 fn library_changes_clear_loading_for_requests_whose_results_will_be_discarded() {
     let mut p = Player::new();
-    p.state.station_starting = Some(textamp::app::state::StationStart {
+    p.state.station_starting = Some(presa::app::state::StationStart {
         title: "Candidate".into(),
         continue_playback: None,
     });

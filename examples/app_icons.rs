@@ -1,10 +1,10 @@
-//! Export platform icon resources from the shared Terminal Note renderer.
+//! Export platform icon resources from the approved Presa Segno masters.
 use anyhow::Result;
-use std::{path::Path, process::Command};
-use textamp::{
+use presa::{
     app::theme::ThemeName,
     icon::{self, Appearance, Platform},
 };
+use std::{path::Path, process::Command};
 
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -18,7 +18,7 @@ fn main() -> Result<()> {
         root.join("ios/IconAssets.xcconfig"),
         format!("ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = {alternate_icons}\n"),
     )?;
-    let ios = root.join("ios/Textamp/Assets.xcassets");
+    let ios = root.join("ios/Presa/Assets.xcassets");
     let mac = root.join("packaging/macos-desktop/assets");
     let variants = root.join("assets/icons");
     std::fs::create_dir_all(&variants)?;
@@ -96,11 +96,11 @@ fn main() -> Result<()> {
         std::fs::write(
             directory.join("Contents.json"),
             serde_json::to_vec_pretty(
-                &serde_json::json!({"images":images,"info":{"author":"Textamp","version":1}}),
+                &serde_json::json!({"images":images,"info":{"author":"Presa","version":1}}),
             )?,
         )?;
     }
-    let iconset = mac.join("Textamp.iconset");
+    let iconset = mac.join("Presa.iconset");
     std::fs::create_dir_all(&iconset)?;
     let master = icon::render(ThemeName::System, Appearance::Light, 1024, Platform::MacOs);
     for size in [16, 32, 128, 256, 512] {
@@ -120,7 +120,7 @@ fn main() -> Result<()> {
         .arg("icns")
         .arg(&iconset)
         .arg("-o")
-        .arg(mac.join("Textamp.icns"))
+        .arg(mac.join("Presa.icns"))
         .status()?;
     anyhow::ensure!(status.success(), "iconutil failed");
     std::fs::remove_dir_all(iconset)?;

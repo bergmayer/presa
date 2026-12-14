@@ -236,6 +236,9 @@ pub(super) enum HistoryOperation {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Transport {
     OutputInterrupted,
+    OutputInterruptionBegan,
+    OutputInterruptionEnded,
+    OutputInterruptionCancelled,
     PlayPause,
     Play,
     Pause,
@@ -277,8 +280,9 @@ pub(super) enum Binding {
     Palette(PaletteCommandKind),
     PaletteSelection(PaletteCommandKind),
     Tool(app::presentation::NpSidebarButton),
-    Search(SearchTab, usize, String),
+    Search(app::library_details::SearchHit),
     RecentSearch(crate::app::library_details::RecentResult),
+    RemoveRecentSearch(crate::app::library_details::RecentResult),
     ViewOption {
         column: usize,
         option: SortPopupOption,
@@ -319,6 +323,7 @@ pub(super) use crate::app::navigation_history::LibraryNavigation;
 
 #[derive(Default)]
 pub(super) struct Adapter {
+    interrupted_preparation: Option<u64>,
     pending_home_action: Option<(HomeAction, u64)>,
     pub visualizer_open: bool,
     pub tab: Tab,
@@ -708,7 +713,7 @@ impl Adapter {
                 Some(Sheet::Downloads) => vec![app::downloads::Command::Manage.into()],
                 Some(Sheet::Search) => {
                     state.palette.open = false;
-                    state.search.tab = SearchTab::Global;
+
                     vec![SearchAction::OpenSearchPopup.into()]
                 }
                 Some(Sheet::Palette) => app::command_palette::open(state),
@@ -1045,8 +1050,38 @@ impl Adapter {
                 )
                 .into(),
             ],
-            Command::Transport { operation } => vec![
-                match operation {
+            Command::Transport {
+                operation: Transport::OutputInterruptionBegan,
+            } => {
+                if state.playback.status == PlayStatus::Playing
+                    || (state.playback.status == PlayStatus::Buffering
+                        && state.playback.paused_buffering_attempt
+                            != Some(state.playback.request_id))
+                {
+                    self.interrupted_preparation =
+                        Some(state.playback.preparation_id.wrapping_add(1));
+                    vec![PlaybackAction::OutputInterrupted.into()]
+                } else {
+                    vec![]
+                }
+            }
+            Command::Transport {
+                operation: Transport::OutputInterruptionEnded,
+            } => {
+                if self.interrupted_preparation.take() == Some(state.playback.preparation_id)
+                    && state.playback.status == PlayStatus::Paused
+                    && state.current_track().is_some()
+                {
+                    vec![PlaybackAction::Play.into()]
+                } else {
+                    vec![]
+                }
+            }
+            Command::Transport { operation } => {
+                if !matches!(operation, Transport::Lyrics) {
+                    self.interrupted_preparation = None;
+                }
+                let action = match operation {
                     Transport::Play => PlaybackAction::Play,
                     Transport::Pause => PlaybackAction::Pause,
                     Transport::PlayPause => PlaybackAction::TogglePlayPause,
@@ -1055,9 +1090,12 @@ impl Adapter {
                     Transport::Next => PlaybackAction::Next,
                     Transport::Stop => PlaybackAction::Stop,
                     Transport::Lyrics => PlaybackAction::ShowLyrics,
-                }
-                .into(),
-            ],
+                    Transport::OutputInterruptionCancelled
+                    | Transport::OutputInterruptionBegan
+                    | Transport::OutputInterruptionEnded => return vec![],
+                };
+                vec![action.into()]
+            }
             Command::Seek {
                 media_id,
                 milliseconds,
@@ -1551,6 +1589,12 @@ impl Adapter {
                     _ => app::command_palette::run(command, state),
                 }
             }
+            Binding::RemoveRecentSearch(result) => {
+                if state.search.query.is_empty() {
+                    return vec![SettingsAction::RemoveRecentSearchResult(Box::new(result)).into()];
+                }
+                vec![]
+            }
             Binding::RecentSearch(result) => {
                 if !state.search.query.is_empty()
                     || !state
@@ -1564,14 +1608,14 @@ impl Adapter {
                 self.tab = Tab::Library;
                 vec![SearchAction::CloseSearchPopup.into(), result.open()]
             }
-            Binding::Search(tab, index, query) => {
-                if state.search.query != query {
+            Binding::Search(hit) => {
+                let Some(index) = hit.resolve(state) else {
                     return vec![];
-                }
-                state.search.tab = tab;
+                };
+
                 state.list_state.search_item_index = index;
                 self.tab = Tab::Library;
-                if matches!(tab, SearchTab::Playlists | SearchTab::Genres) {
+                if matches!(hit.kind, "Playlist" | "Genre") {
                     return vec![SearchAction::SelectSearchResult.into()];
                 }
                 let mut actions = vec![SearchAction::CloseSearchPopup.into()];
@@ -1756,6 +1800,76 @@ fn column_index(state: &AppState, id: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_resume_requires_current_preparation_and_consumes_permission() {
+        let mut adapter = Adapter::default();
+        let mut state = AppState::new();
+        state.queue.tracks.push(Default::default());
+        state.queue.index = Some(0);
+        for status in [PlayStatus::Playing, PlayStatus::Buffering] {
+            for cancel in [
+                None,
+                Some(Transport::Pause),
+                Some(Transport::OutputInterruptionCancelled),
+            ] {
+                state.playback.status = status;
+                let before = state.playback.preparation_id;
+                let begin = adapter.handle(
+                    Command::Transport {
+                        operation: Transport::OutputInterruptionBegan,
+                    },
+                    &mut state,
+                );
+                assert!(matches!(
+                    begin.as_slice(),
+                    [Action::Playback(PlaybackAction::OutputInterrupted)]
+                ));
+                state.playback.preparation_id = before.wrapping_add(1);
+                state.playback.status = PlayStatus::Paused;
+                let expected_resume = cancel.is_none();
+                if let Some(operation) = cancel {
+                    adapter.handle(Command::Transport { operation }, &mut state);
+                }
+                let resume = |adapter: &mut Adapter, state: &mut AppState| {
+                    adapter.handle(
+                        Command::Transport {
+                            operation: Transport::OutputInterruptionEnded,
+                        },
+                        state,
+                    )
+                };
+                assert_eq!(
+                    matches!(
+                        resume(&mut adapter, &mut state).as_slice(),
+                        [Action::Playback(PlaybackAction::Play)]
+                    ),
+                    expected_resume
+                );
+                assert!(resume(&mut adapter, &mut state).is_empty());
+            }
+        }
+
+        state.playback.status = PlayStatus::Playing;
+        adapter.handle(
+            Command::Transport {
+                operation: Transport::OutputInterruptionBegan,
+            },
+            &mut state,
+        );
+        state.playback.preparation_id = state.playback.preparation_id.wrapping_add(2);
+        state.playback.status = PlayStatus::Paused;
+        assert!(
+            adapter
+                .handle(
+                    Command::Transport {
+                        operation: Transport::OutputInterruptionEnded
+                    },
+                    &mut state
+                )
+                .is_empty()
+        );
+    }
+
     use super::*;
     fn with_catalog_source(state: &mut AppState) {
         let source = crate::navidrome::Source {
@@ -1772,6 +1886,42 @@ mod tests {
                 extensions: Default::default(),
             }));
         state.active_library = Some("fixture".into());
+    }
+
+    #[test]
+    fn delayed_back_cannot_pop_a_reopened_artist_with_the_same_column_path() {
+        let mut state = AppState::new();
+        state.view = View::Browse;
+        state.browse_category = BrowseCategory::Library;
+        state.desktop_library_root = LibraryRoot::Artists;
+        state.library_navigation = LibraryNavigation::Columns(None);
+        let artist = BrowseItem::Artist {
+            key: "artist".into(),
+            title: "Artist".into(),
+            thumb: None,
+            is_placeholder: false,
+        };
+        let open = |state: &mut AppState| {
+            app::navigation_history::record(state);
+            state.artist_nav.reset("Artists", vec![artist.clone()]);
+            state
+                .artist_nav
+                .push_column(BrowseColumn::new("Albums — Artist", vec![]));
+        };
+        let mut adapter = Adapter::default();
+        open(&mut state);
+        let path = navigation_columns(&state);
+        let owner = navigation_owner(&state);
+        let back = || Command::Pop {
+            depth: 1,
+            owner: Some(owner.clone()),
+        };
+        adapter.handle(back(), &mut state);
+        assert_eq!(navigation_columns(&state).len(), 1);
+        open(&mut state);
+        assert_eq!(navigation_columns(&state), path);
+        adapter.handle(back(), &mut state);
+        assert_eq!(navigation_columns(&state), path);
     }
 
     #[test]

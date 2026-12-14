@@ -25,11 +25,16 @@ fn sidebar_symbols(state: &AppState) -> Vec<(ratatui::layout::Rect, &'static str
     h.queue_menus
         .iter()
         .map(|(r, m)| (*r, crate::ui::screens::now_playing::queue_menu_symbol(*m)))
-        .chain(
-            h.queue_tabs
-                .iter()
-                .map(|(r, history)| (*r, if *history { "◷" } else { "♫" })),
-        )
+        .chain(h.queue_tabs.iter().map(|(r, history)| {
+            (
+                *r,
+                crate::ui::pane_icons::PaneIcon::queue(
+                    *history,
+                    state.docked_queue.visible() && state.docked_queue.history() == *history,
+                )
+                .symbol(),
+            )
+        }))
         .chain(h.queue_clear.map(|r| (r, "×")))
         .chain(h.player_toggle.map(|r| {
             (
@@ -42,7 +47,12 @@ fn sidebar_symbols(state: &AppState) -> Vec<(ratatui::layout::Rect, &'static str
             )
         }))
         .chain(h.sidebar_back.map(|r| (r, "‹")))
-        .chain(h.sidebar_toggle.map(|r| (r, "◧")))
+        .chain(h.sidebar_toggle.map(|r| {
+            (
+                r,
+                crate::ui::pane_icons::PaneIcon::sidebar(state.tui_sidebar_visible).symbol(),
+            )
+        }))
         .chain(h.rail_radio.map(|r| (r, "≋")))
         .chain(
             h.footer_controls

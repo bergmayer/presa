@@ -51,15 +51,20 @@ fn displayed(state: &AppState, column: usize) -> impl Iterator<Item = (usize, us
             return Some((position, index, row.key.as_str(), row.title.as_str()));
         }
         let row = catalog?.items.get(index)?;
-        match row {
-            BrowseItem::AllArtists
-            | BrowseItem::AllTracks { .. }
-            | BrowseItem::ArtistInfo { .. }
-            | BrowseItem::Compilations
-            | BrowseItem::CompilationTracks { .. } => None,
-            _ => Some((position, index, row.key(), row.title())),
-        }
+        Some((position, index, row.key(), item_title(row)?))
     })
+}
+
+pub(super) fn item_title(row: &BrowseItem) -> Option<&str> {
+    match row {
+        BrowseItem::AllArtists
+        | BrowseItem::AllTracks { .. }
+        | BrowseItem::ArtistInfo { .. }
+        | BrowseItem::Compilations
+        | BrowseItem::Appearances { .. }
+        | BrowseItem::CompilationTracks { .. } => None,
+        _ => Some(row.title()),
+    }
 }
 
 pub fn visible(state: &AppState, column: usize) -> bool {
@@ -202,19 +207,14 @@ pub fn letter_position(
     letter: char,
     second: bool,
 ) -> Option<usize> {
-    let selected = if second {
-        let selected_title = if state.browse_category == BrowseCategory::Folders {
-            let c = state.folder_state.as_ref()?.columns.get(column)?;
-            c.items.get(c.selected_index)?.title.as_str()
+    let first = if second {
+        let title = if state.browse_category == BrowseCategory::Folders {
+            let col = state.folder_state.as_ref()?.columns.get(column)?;
+            col.items.get(col.selected_index)?.title.as_str()
         } else {
-            state
-                .browse_nav()?
-                .columns
-                .get(column)?
-                .selected_item()?
-                .title()
+            item_title(state.browse_nav()?.columns.get(column)?.selected_item()?)?
         };
-        Some(bucket(selected_title, 0))
+        Some(bucket(title, 0))
     } else {
         None
     };
@@ -232,10 +232,38 @@ pub fn letter_position(
     }
     displayed(state, column)
         .find(|(_, _, _, title)| {
-            selected.is_none_or(|initial| bucket(title, 0) == initial)
+            first.is_none_or(|first| bucket(title, 0) == first)
                 && bucket(title, usize::from(second)) == letter
         })
         .map(|(position, _, _, _)| position)
+}
+
+/// Highlight the displayed destination without activating it.
+pub fn jump(state: &mut AppState, column: usize, letter: char, second: bool) -> bool {
+    let Some(position) = letter_position(state, column, letter, second) else {
+        return false;
+    };
+    let count = if state.browse_category == BrowseCategory::Folders {
+        state.folder_state.as_ref().unwrap().columns[column]
+            .items
+            .len()
+    } else {
+        state.browse_nav().unwrap().columns[column].items.len()
+    };
+    let displayed = super::filtering::DisplayedRows::new(state, column, count);
+    let index = displayed.source_index(position);
+    if displayed.filtering {
+        state.list_filter.selected = position;
+    }
+    if state.browse_category == BrowseCategory::Folders {
+        state.folder_state.as_mut().unwrap().columns[column].selected_index = index;
+    } else {
+        let col = &mut state.browse_nav_mut().unwrap().columns[column];
+        col.selected_index = index;
+        col.header_selection = super::state::ColumnHeaderSelection::Items;
+    }
+    state.scroll.browse = Some((column, position));
+    true
 }
 
 #[cfg(test)]
@@ -390,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn alphabet_second_letter_stays_in_selected_bucket() {
+    fn alphabet_jump_highlights_and_establishes_the_second_letter_range() {
         let mut state = AppState::new();
         let rows = ["Air", "Alvvays", "The Alarm", "M83", "McCoy", "Midlake"]
             .into_iter()
@@ -405,8 +433,10 @@ mod tests {
             .artist_nav
             .columns
             .push(BrowseColumn::new("Artists", rows));
-        state.artist_nav.columns[0].selected_index = 3;
-        assert_eq!(letter_position(&state, 0, 'i', true), Some(5));
-        assert_eq!(letter_position(&state, 0, 'l', true), None);
+        assert!(jump(&mut state, 0, 'm', false));
+        assert_eq!(state.artist_nav.columns[0].selected_index, 3);
+        assert!(jump(&mut state, 0, 'i', true));
+        assert_eq!(state.artist_nav.columns[0].selected_index, 5);
+        assert!(!jump(&mut state, 0, 'l', true));
     }
 }

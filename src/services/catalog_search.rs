@@ -305,31 +305,19 @@ impl IndexedCatalog {
         let artist_records = &index.artists;
         let titles = artist_indices
             .iter()
-            .map(|&i| (2, &self.catalog.artists[i].title))
-            .chain(albums.iter().map(|&i| (0, &self.catalog.albums[i].title)))
+            .map(|&i| (0, &self.catalog.artists[i].title))
+            .chain(albums.iter().map(|&i| (1, &self.catalog.albums[i].title)))
             .chain(
                 playlists
                     .iter()
                     .map(|&i| (3, &self.catalog.playlists[i].title)),
             )
             .chain(genres.iter().map(|&i| (4, &self.catalog.genres[i].title)))
-            .chain(tracks.iter().map(|&i| (1, &self.catalog.tracks[i].title)));
+            .chain(tracks.iter().map(|&i| (2, &self.catalog.tracks[i].title)));
         let mut ranked: Vec<_> = titles
             .enumerate()
             .map(|(index, (kind, title))| {
                 let relevance = plan.title_priority(title);
-                // Album and song titles take priority for exact and near matches.
-                // For broader searches, put a matching artist above their recordings.
-                let kind = if relevance >= 2 {
-                    match kind {
-                        2 => 0,
-                        0 => 1,
-                        1 => 2,
-                        other => other,
-                    }
-                } else {
-                    kind
-                };
                 let exact_artist = artist_indices
                     .get(index)
                     .is_some_and(|&i| artist_records[i].exact_artist(&plan));
@@ -337,8 +325,22 @@ impl IndexedCatalog {
             })
             .collect();
         ranked.sort_unstable();
+        let track_offset = artist_indices.len() + albums.len() + playlists.len() + genres.len();
+        let mut ordered_tracks = Vec::with_capacity(tracks.len());
+        let global_order = ranked
+            .into_iter()
+            .map(|(_, _, _, row)| {
+                if row < track_offset {
+                    return row;
+                }
+                let catalog_index = tracks[row - track_offset];
+                let new_row = track_offset + ordered_tracks.len();
+                ordered_tracks.push(self.catalog.tracks[catalog_index].clone());
+                new_row
+            })
+            .collect();
         SearchResults {
-            global_order: ranked.into_iter().map(|(_, _, _, index)| index).collect(),
+            global_order,
             artists: artist_indices
                 .into_iter()
                 .map(|i| self.catalog.artists[i].clone())
@@ -355,10 +357,7 @@ impl IndexedCatalog {
                 .into_iter()
                 .map(|i| self.catalog.genres[i].clone())
                 .collect(),
-            tracks: tracks
-                .into_iter()
-                .map(|i| self.catalog.tracks[i].clone())
-                .collect(),
+            tracks: ordered_tracks,
         }
     }
 }
@@ -393,8 +392,15 @@ mod tests {
         let results = catalog.search(query, || false);
         assert_eq!(results.total_count(), 5);
         use crate::app::{handlers::dispatch_search::resolve_global_index, state::SearchTab};
+        let displayed_tracks = (0..results.total_count())
+            .filter_map(|i| match resolve_global_index(&results, i)? {
+                (SearchTab::Tracks, index) => Some(index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(displayed_tracks, [0, 1, 2]);
         let kinds: Vec<_> = (0..5)
-            .map(|i| resolve_global_index(&results, i).0)
+            .map(|i| resolve_global_index(&results, i).unwrap().0)
             .collect();
         assert_eq!(
             kinds,
@@ -439,6 +445,39 @@ mod tests {
                 assert_eq!(results.artists[0].title, "The Beach Boys");
                 assert_eq!(results.global_order[0], 0);
             }
+        }
+    }
+    #[test]
+    fn tied_fuzzy_search_results_use_the_same_kind_order_as_exact_matches() {
+        use crate::app::{handlers::dispatch_search::resolve_global_index, state::SearchTab::*};
+        let title = String::from("Example");
+        let catalog = CatalogSearch {
+            artists: Arc::new(vec![Artist {
+                title: title.clone(),
+                ..Default::default()
+            }]),
+            albums: Arc::new(vec![Album {
+                title: title.clone(),
+                ..Default::default()
+            }]),
+            tracks: Arc::new(vec![Track {
+                title: title.clone(),
+                ..Default::default()
+            }]),
+            playlists: Arc::new(vec![
+                serde_json::from_value(
+                    serde_json::json!({"ratingKey":"p","key":"p","title":title,"type":"audio"}),
+                )
+                .unwrap(),
+            ]),
+            ..Default::default()
+        };
+        for query in ["Example", "Examp"] {
+            let results = catalog.search(query, || false);
+            let kinds: Vec<_> = (0..results.total_count())
+                .map(|i| resolve_global_index(&results, i).unwrap().0)
+                .collect();
+            assert_eq!(kinds, [Artists, Albums, Tracks, Playlists]);
         }
     }
     #[test]

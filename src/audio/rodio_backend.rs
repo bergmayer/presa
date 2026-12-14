@@ -5,10 +5,10 @@
 //! decoder, or visualization locks; it consumes PCM or emits silence during a
 //! genuine underrun.
 
-use super::traits::{AudioBackend, AudioError};
+use super::{AudioError, output::Output};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use rodio::source::Source;
-use rodio::{ChannelCount, Decoder, OutputStream, OutputStreamBuilder, Sample, SampleRate, Sink};
+use rodio::{ChannelCount, Decoder, Sample, SampleRate, Sink};
 use std::io::{Cursor, Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -143,7 +143,7 @@ pub(crate) enum PipelineEvent {
 
 /// UI-facing consumer for recent stereo sample pairs.
 ///
-/// The audio callback owns the corresponding lock-free producer directly.
+/// The mixer worker owns the corresponding producer.
 /// The mutex is touched only by the UI while swapping/draining consumers, so
 /// UI rendering cannot block the device callback.
 type StereoConsumer = HeapCons<(f32, f32)>;
@@ -201,7 +201,8 @@ struct TapSource<S> {
     inner: S,
     producer: HeapProd<(f32, f32)>,
     pending_left: Option<f32>,
-    is_stereo: bool,
+    channels: u16,
+    channel: u16,
 }
 
 impl<S> TapSource<S>
@@ -212,12 +213,13 @@ where
         let ring = HeapRb::new(SAMPLE_TAP_CAP);
         let (producer, consumer) = ring.split();
         tap.install(consumer);
-        let is_stereo = inner.channels() >= 2;
+        let channels = inner.channels().max(1);
         Self {
             inner,
             producer,
             pending_left: None,
-            is_stereo,
+            channels,
+            channel: 0,
         }
     }
 
@@ -238,14 +240,16 @@ where
     #[inline]
     fn next(&mut self) -> Option<Sample> {
         let sample = self.inner.next()?;
-        if self.is_stereo {
-            match self.pending_left.take() {
-                Some(left) => self.push_pair((left, sample)),
-                None => self.pending_left = Some(sample),
+        match (self.channels, self.channel) {
+            (1, _) => self.push_pair((sample, sample)),
+            (_, 0) => self.pending_left = Some(sample),
+            (_, 1) => {
+                let left = self.pending_left.take().unwrap_or_default();
+                self.push_pair((left, sample));
             }
-        } else {
-            self.push_pair((sample, sample));
+            _ => {}
         }
+        self.channel = (self.channel + 1) % self.channels;
         Some(sample)
     }
 }
@@ -277,9 +281,19 @@ enum PcmFrame {
     Silence(usize),
 }
 
-/// Nonblocking source read by rodio's mixer callback.
+/// Media time excludes silence inserted during decoder starvation.
+#[derive(Default, Clone)]
+struct MediaClock(Arc<AtomicU64>);
+impl MediaClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+}
 struct PcmSource {
+    clock: MediaClock,
+    frames: u64,
     consumer: HeapCons<Sample>,
+    seek_target_ms: Arc<AtomicU64>,
     frame: PcmFrame,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
@@ -318,9 +332,27 @@ impl Iterator for PcmSource {
         };
         *remaining -= 1;
         if *remaining == 0 {
+            if matches!(self.frame, PcmFrame::Data(_))
+                && self.seek_target_ms.load(Ordering::Acquire) == u64::MAX
+            {
+                self.frames += 1;
+                if self.frames.is_multiple_of(64) || self.frames == 1 {
+                    self.clock.0.store(
+                        ((self.frames as u128 * 1_000_000_000)
+                            / u128::from(self.sample_rate.max(1))) as u64,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
             self.frame = PcmFrame::Start;
         }
-        Some(sample)
+        // The actor can be blocked opening a decoder. Gate the mixer itself so
+        // neither the old pipeline nor a superseded seek can leak audio.
+        Some(if self.seek_target_ms.load(Ordering::Acquire) == u64::MAX {
+            sample
+        } else {
+            0.
+        })
     }
 }
 
@@ -360,7 +392,9 @@ impl Drop for DecoderFinished {
 }
 
 pub struct RodioBackend {
-    stream: OutputStream,
+    seek_target_ms: Arc<AtomicU64>,
+    stream: Output,
+    clock: MediaClock,
     sink: Option<Sink>,
     volume: f32,
     tap: SampleTap,
@@ -376,6 +410,7 @@ pub struct RodioBackend {
 }
 
 struct FadingTrack {
+    clock: MediaClock,
     sink: Sink,
     cancelled: Option<Arc<AtomicBool>>,
     decoder: Option<JoinHandle<()>>,
@@ -485,27 +520,24 @@ mod transition_tests {
 }
 
 impl RodioBackend {
-    /// Open the system's default audio output.
-    ///
-    /// # Errors
-    /// Returns an error when the operating system cannot open its default device.
-    pub fn new() -> Result<Self, AudioError> {
-        let stream = OutputStreamBuilder::open_default_stream()
-            .map_err(|error| AudioError::NoDevice(error.to_string()))?;
-        Ok(Self::from_stream(stream))
+    pub(crate) fn open(seek_target_ms: Arc<AtomicU64>, tap: SampleTap) -> Result<Self, AudioError> {
+        let stream = Output::open().map_err(|e| AudioError::NoDevice(e.to_string()))?;
+        Ok(Self::from_stream(stream, seek_target_ms, tap))
     }
-
-    fn from_stream(mut stream: OutputStream) -> Self {
-        stream.log_on_drop(false);
-
+    pub(crate) fn device_failed(&self) -> bool {
+        self.stream.fault.load(Ordering::Acquire)
+    }
+    fn from_stream(stream: Output, seek_target_ms: Arc<AtomicU64>, tap: SampleTap) -> Self {
         // A decoder emits at most Ready plus Failed. Keeping this bounded
         // prevents a detached or buggy worker from growing actor memory.
         let (pipeline_tx, pipeline_rx) = std_mpsc::sync_channel(2);
         Self {
+            seek_target_ms,
             stream,
+            clock: MediaClock::default(),
             sink: None,
             volume: 0.8,
-            tap: SampleTap::default(),
+            tap,
             decoder_cancelled: None,
             decoder_thread: None,
             current_data: None,
@@ -518,10 +550,22 @@ impl RodioBackend {
         }
     }
 
-    pub fn sample_tap(&self) -> SampleTap {
-        self.tap.clone()
+    pub(crate) fn reopen(&mut self, position: Duration, paused: bool) -> Result<(), AudioError> {
+        let id = self.active_playback_id;
+        let data = self.current_data.clone();
+        self.stop();
+        self.stream = Output::open().map_err(|e| AudioError::NoDevice(e.to_string()))?;
+        if let Some(id) = id {
+            let data = data.ok_or_else(|| {
+                AudioError::PlaybackError("Audio device disconnected during streaming".into())
+            })?;
+            self.start_buffered(id, data, position)?;
+            if !paused {
+                self.resume()
+            }
+        }
+        Ok(())
     }
-
     pub(crate) fn try_decode(
         data: impl Into<BufferedInput>,
     ) -> Result<Decoder<Box<dyn AudioReader>>, AudioError> {
@@ -595,9 +639,10 @@ impl RodioBackend {
 
     pub(crate) fn begin_transition(&mut self, duration: Duration) {
         self.fading = self.sink.take().map(|sink| FadingTrack {
+            clock: self.clock.clone(),
             timing: FadeTiming::Waiting {
                 remaining: duration,
-                outgoing_start: sink.get_pos(),
+                outgoing_start: self.clock.elapsed(),
             },
             sink,
             cancelled: self.decoder_cancelled.take(),
@@ -608,10 +653,10 @@ impl RodioBackend {
 
     pub(crate) fn start_buffered(
         &mut self,
+        playback_id: u64,
         data: BufferedInput,
         start_position: Duration,
     ) -> Result<(), AudioError> {
-        let paused = self.is_paused();
         let mut decoder = Self::try_decode(data.clone())?;
         if !start_position.is_zero() {
             decoder
@@ -627,8 +672,13 @@ impl RodioBackend {
         let samples_per_second = sample_rate as usize * channels as usize;
         let capacity = samples_per_second
             .saturating_mul(PCM_BUFFER_SECONDS)
-            .max(8_192);
-        let prebuffer_samples = samples_per_second.saturating_mul(PCM_PREBUFFER_MS) / 1_000;
+            .clamp(8_192, 4_194_304);
+        let prebuffer_ms = if self.seek_target_ms.load(Ordering::Acquire) == u64::MAX {
+            PCM_PREBUFFER_MS
+        } else {
+            50 // The seekable decoder can refill from local data while playing.
+        };
+        let prebuffer_samples = samples_per_second.saturating_mul(prebuffer_ms) / 1_000;
 
         let ring = HeapRb::new(capacity);
         let (mut producer, consumer) = ring.split();
@@ -657,17 +707,30 @@ impl RodioBackend {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_finished = finished.clone();
         let worker_cancelled = cancelled.clone();
+        let failure = self.pipeline_tx.clone();
         let decoder_thread = std::thread::Builder::new()
-            .name("textamp-audio-decoder".to_string())
+            .name("presa-audio-decoder".to_string())
             .spawn(move || {
                 let _finished_guard = DecoderFinished(worker_finished);
-                let _ = crate::util::catch_expected_panic(move || {
+                if crate::util::catch_expected_panic(|| {
                     fill_pcm(&mut decoder, &mut producer, &worker_cancelled);
-                });
+                })
+                .is_err()
+                    && !worker_cancelled.load(Ordering::Acquire)
+                {
+                    let _ = failure.try_send(PipelineMessage::Failed {
+                        playback_id,
+                        message: "Decoder failed while reading buffered media".into(),
+                    });
+                }
             })
             .map_err(|error| AudioError::PlaybackError(error.to_string()))?;
 
+        self.clock = MediaClock::default();
         let source = PcmSource {
+            clock: self.clock.clone(),
+            frames: 0,
+            seek_target_ms: self.seek_target_ms.clone(),
             consumer,
             frame: PcmFrame::Start,
             finished,
@@ -678,17 +741,16 @@ impl RodioBackend {
             duration,
         };
         let tapped = TapSource::new(source, &self.tap);
-        let sink = Sink::connect_new(self.stream.mixer());
+        let sink = Sink::connect_new(&self.stream.mixer);
         sink.set_volume(if self.fading.is_some() {
             0.
         } else {
             self.volume
         });
-        if paused {
-            sink.pause();
-        }
+        sink.pause();
         sink.append(tapped);
 
+        self.active_playback_id = Some(playback_id);
         self.sink = Some(sink);
         self.decoder_cancelled = Some(cancelled);
         self.decoder_thread = Some(decoder_thread);
@@ -703,7 +765,7 @@ impl RodioBackend {
         position: Duration,
     ) -> Result<(), AudioError> {
         self.fading = None;
-        self.start_buffered(data, position)
+        self.start_buffered(self.active_playback_id.unwrap_or_default(), data, position)
     }
 
     /// Start an incremental compressed stream. Decoder construction and PCM
@@ -719,15 +781,17 @@ impl RodioBackend {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let pipeline_tx = self.pipeline_tx.clone();
-        let mixer = self.stream.mixer().clone();
+        let mixer = self.stream.mixer.clone();
         let tap = self.tap.clone();
-        let volume = self.volume;
+        let clock = MediaClock::default();
+        self.clock = clock.clone();
         let underruns = self.underruns.clone();
+        let seek_target_ms = self.seek_target_ms.clone();
         let failure = input.failure.clone();
         let start_position = input.start_position;
 
         let decoder_thread = std::thread::Builder::new()
-            .name("textamp-stream-decoder".to_string())
+            .name("presa-stream-decoder".to_string())
             .spawn(move || {
                 let run_cancelled = worker_cancelled.clone();
                 let run_failure = failure.clone();
@@ -744,7 +808,7 @@ impl RodioBackend {
                         let samples_per_second = sample_rate as usize * channels as usize;
                         let capacity = samples_per_second
                             .saturating_mul(PCM_BUFFER_SECONDS)
-                            .max(8_192);
+                            .clamp(8_192, 4_194_304);
                         let prebuffer_samples =
                             samples_per_second.saturating_mul(PCM_PREBUFFER_MS) / 1_000;
                         let ring = HeapRb::new(capacity);
@@ -772,6 +836,9 @@ impl RodioBackend {
                         let finished = Arc::new(AtomicBool::new(false));
                         let _finished_guard = DecoderFinished(finished.clone());
                         let source = PcmSource {
+                            clock,
+                            frames: 0,
+                            seek_target_ms,
                             consumer,
                             frame: PcmFrame::Start,
                             finished,
@@ -783,7 +850,7 @@ impl RodioBackend {
                         };
                         let tapped = TapSource::new(source, &tap);
                         let sink = Sink::connect_new(&mixer);
-                        sink.set_volume(volume);
+
                         // The actor applies the latest pause state before starting
                         // output, including a seek performed while paused.
                         sink.pause();
@@ -828,9 +895,10 @@ impl RodioBackend {
 
     fn update_transition(&mut self) {
         if let Some(fading) = &mut self.fading {
-            let (outgoing, incoming, complete) = fading
-                .timing
-                .sample(fading.sink.get_pos(), self.sink.as_ref().map(Sink::get_pos));
+            let (outgoing, incoming, complete) = fading.timing.sample(
+                fading.clock.elapsed(),
+                self.sink.as_ref().map(|_| self.clock.elapsed()),
+            );
             fading.sink.set_volume(self.volume * outgoing);
             if let Some(sink) = &self.sink {
                 sink.set_volume(self.volume * incoming);
@@ -859,9 +927,11 @@ impl RodioBackend {
                 PipelineMessage::Ready { playback_id, sink }
                     if self.active_playback_id == Some(playback_id) =>
                 {
-                    if self.fading.is_some() {
-                        sink.set_volume(0.);
-                    }
+                    sink.set_volume(if self.fading.is_some() {
+                        0.
+                    } else {
+                        self.volume
+                    });
                     if !paused {
                         sink.play();
                     }
@@ -899,31 +969,27 @@ impl Drop for RodioBackend {
     }
 }
 
-impl AudioBackend for RodioBackend {
-    fn play_data(&mut self, data: Arc<Vec<u8>>) -> Result<(), AudioError> {
-        self.start_buffered(data.into(), Duration::ZERO)
-    }
-
-    fn pause(&mut self) {
+impl RodioBackend {
+    pub(crate) fn pause(&mut self) {
         if let Some(sink) = &self.sink {
             sink.pause();
         }
     }
 
-    fn resume(&mut self) {
+    pub(crate) fn resume(&mut self) {
         if let Some(sink) = &self.sink {
             sink.play();
         }
     }
 
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.fading = None;
         self.stop_pipeline();
         self.current_data = None;
         self.base_position = Duration::ZERO;
     }
 
-    fn set_volume(&mut self, volume: f32) {
+    pub(crate) fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         if let Some(sink) = &self.sink {
             sink.set_volume(self.volume);
@@ -931,30 +997,30 @@ impl AudioBackend for RodioBackend {
         self.update_transition();
     }
 
-    fn volume(&self) -> f32 {
+    pub(crate) fn volume(&self) -> f32 {
         self.volume
     }
 
-    fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         self.sink.as_ref().is_some_and(Sink::empty)
     }
 
-    fn is_playing(&self) -> bool {
+    pub(crate) fn is_playing(&self) -> bool {
         self.sink
             .as_ref()
             .is_some_and(|sink| !sink.is_paused() && !sink.empty())
     }
 
-    fn is_paused(&self) -> bool {
+    pub(crate) fn is_paused(&self) -> bool {
         self.sink.as_ref().is_some_and(Sink::is_paused)
     }
 
-    fn seek(&mut self, position: Duration) -> bool {
+    pub(crate) fn seek(&mut self, position: Duration) -> bool {
         self.fading = None;
         let Some(data) = self.current_data.clone() else {
             return false;
         };
-        match self.start_buffered(data, position) {
+        match self.start_buffered(self.active_playback_id.unwrap_or_default(), data, position) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!("Seek failed: {}", error);
@@ -963,10 +1029,10 @@ impl AudioBackend for RodioBackend {
         }
     }
 
-    fn position(&self) -> Option<Duration> {
+    pub(crate) fn position(&self) -> Option<Duration> {
         self.sink
             .as_ref()
-            .map(|sink| self.base_position.saturating_add(sink.get_pos()))
+            .map(|_| self.base_position.saturating_add(self.clock.elapsed()))
     }
 }
 
@@ -975,12 +1041,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multichannel_tap_keeps_front_pair_per_frame() {
+        let tap = SampleTap::default();
+        let source = rodio::buffer::SamplesBuffer::new(
+            6,
+            48000,
+            vec![1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        );
+        let mut samples = Vec::new();
+        assert_eq!(TapSource::new(source, &tap).count(), 12);
+        tap.drain_into(&mut samples, 20);
+        assert_eq!(samples, vec![(1., 2.), (7., 8.)]);
+    }
+    #[test]
     fn pcm_underruns_preserve_channel_alignment_and_drain_completed_frames() {
         for channels in [1, 2, 6] {
             let (mut producer, consumer) = HeapRb::new(64).split();
             let finished = Arc::new(AtomicBool::new(false));
             let underruns = Arc::new(AtomicU64::new(0));
             let mut source = PcmSource {
+                clock: MediaClock::default(),
+                frames: 0,
+                seek_target_ms: Arc::new(AtomicU64::new(u64::MAX)),
                 consumer,
                 frame: PcmFrame::Start,
                 finished: finished.clone(),
@@ -996,9 +1078,14 @@ mod tests {
             for _ in 1..channels {
                 assert_eq!(source.next(), Some(0.));
             }
+            assert_eq!(source.clock.elapsed(), Duration::ZERO);
             for sample in &frame {
                 assert_eq!(source.next(), Some(*sample));
             }
+            assert_eq!(
+                source.clock.elapsed(),
+                Duration::from_nanos(1_000_000_000 / 48000)
+            );
             assert_eq!(underruns.load(Ordering::Relaxed), u64::from(channels));
             if channels > 1 {
                 producer.try_push(10.).unwrap();
@@ -1012,6 +1099,12 @@ mod tests {
                     assert_eq!(source.next(), Some(*sample));
                 }
             }
+            source.seek_target_ms.store(100, Ordering::Release);
+            producer.push_slice(&frame);
+            for _ in &frame {
+                assert_eq!(source.next(), Some(0.));
+            }
+            source.seek_target_ms.store(u64::MAX, Ordering::Release);
             producer.push_slice(&frame);
             finished.store(true, Ordering::Release);
             for sample in &frame {

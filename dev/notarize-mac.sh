@@ -1,45 +1,8 @@
-#!/usr/bin/env bash
-# Package textamp as a Finder-launchable, signed, notarized .app
-# bundle. The TUI needs a terminal host, so the bundle's entry point
-# is a launcher script that opens one (Ghostty if installed, else
-# Terminal.app) and execs the embedded binary inside it.
-#
-# What it does:
-#   1. cargo build --release the binary.
-#   2. Generate AppIcon.icns from icon.jpg.
-#   3. Stage Textamp.app under /tmp:
-#        Contents/MacOS/launch    — bash launcher (CFBundleExecutable)
-#        Contents/MacOS/textamp   — the actual binary
-#        Contents/Resources/      — AppIcon.icns
-#        Contents/Info.plist
-#   4. Sign launcher + binary + bundle (hardened runtime, timestamp,
-#      entitlements).
-#   5. Submit to notarytool and wait, then staple the ticket.
-#   6. Zip the stapled bundle for distribution.
-#
-# Recipient experience: unzip → drag .app to /Applications →
-# double-click. No "unidentified developer" warning.
-#
-# Prerequisites (one-time):
-#   • Developer ID Application certificate in login keychain.
-#   • Developer ID G2 intermediate CA installed.
-#   • Keychain pre-authorised for codesign.
-#   • notarytool keychain profile (default name: TEXTAMP_NOTARY).
-#
-# Usage:
-#   dev/notarize-mac.sh              # full pipeline
-#   dev/notarize-mac.sh --no-notary  # build + sign + skip notary
-#   dev/notarize-mac.sh --build-only # just build the binary
-#   dev/notarize-mac.sh --clean      # rm staging + dist artifacts
-#
-# Override defaults via env vars:
-#   SIGN_IDENTITY    — full Developer ID Application identity string.
-#   NOTARY_PROFILE   — keychain profile name (default: TEXTAMP_NOTARY).
-#   APP_NAME         — bundle display name (default: Textamp).
-#   BUNDLE_ID        — reverse-DNS bundle id (default: com.bergmayer.textamp).
-#   APP_VERSION      — Info.plist version (default: from Cargo.toml).
-#   ICON_SOURCE      — path to source PNG/JPG (default: icon.jpg).
-#   OUTPUT_DIR       — where final .app and .zip land (default: ~/Desktop).
+#!/bin/bash
+# Package the desktop-enabled Presa bundle for distribution.
+# Usage: dev/notarize-mac.sh [--build-only | --no-notary | --clean]
+# SIGN_IDENTITY and NOTARY_PROFILE select distribution credentials.
+# OUTPUT_DIR defaults to the Desktop.
 
 set -euo pipefail
 
@@ -47,20 +10,15 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 ENTITLEMENTS="$REPO_ROOT/dev/entitlements.plist"
-BIN_PATH="$REPO_ROOT/target/release/textamp"
 
-APP_NAME="${APP_NAME:-Textamp}"
-BUNDLE_ID="${BUNDLE_ID:-com.bergmayer.textamp}"
-ICON_SOURCE="${ICON_SOURCE:-$REPO_ROOT/icon.jpg}"
+APP_NAME="${APP_NAME:-Presa}"
 OUTPUT_DIR="${OUTPUT_DIR:-$HOME/Desktop}"
-NOTARY_PROFILE="${NOTARY_PROFILE:-TEXTAMP_NOTARY}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-PRESA_NOTARY}"
 
-APP_VERSION="${APP_VERSION:-$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)}"
 
-WORK_DIR="/tmp/textamp_pkg_workspace"
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
 APP_BUNDLE="$WORK_DIR/${APP_NAME}.app"
-ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
-ICNS_PATH="$WORK_DIR/AppIcon.icns"
 SUBMIT_ZIP="$WORK_DIR/${APP_NAME}-submit.zip"
 DIST_ZIP="$OUTPUT_DIR/${APP_NAME}.zip"
 DEST_APP="$OUTPUT_DIR/${APP_NAME}.app"
@@ -96,137 +54,13 @@ MSG
     exit 1
 fi
 
-echo "==> Repo:        $REPO_ROOT"
-echo "==> Bundle:      $APP_BUNDLE"
-echo "==> App version: $APP_VERSION"
-echo "==> Bundle ID:   $BUNDLE_ID"
-[ -n "$SIGN_IDENTITY" ] && echo "==> Identity:    $SIGN_IDENTITY"
-echo "==> Profile:     $NOTARY_PROFILE  (mode=$MODE)"
-echo
-
-echo "==> Building textamp (release)"
-cargo build --release --bin textamp
-
+packaging/macos-desktop/build.sh --release
 if [ "$MODE" = build_only ]; then
-    echo "Done. Binary at: $BIN_PATH"
     exit 0
 fi
-
-[ -x "$BIN_PATH" ] || { echo "Error: $BIN_PATH not found after build." >&2; exit 1; }
-
-echo "==> Generating AppIcon.icns from $ICON_SOURCE"
-[ -f "$ICON_SOURCE" ] || { echo "Error: ICON_SOURCE '$ICON_SOURCE' not found." >&2; exit 1; }
-rm -rf "$ICONSET_DIR" "$ICNS_PATH"
-mkdir -p "$ICONSET_DIR"
-for spec in "16 16x16" "32 16x16@2x" "32 32x32" "64 32x32@2x" \
-            "128 128x128" "256 128x128@2x" "256 256x256" \
-            "512 256x256@2x" "512 512x512" "1024 512x512@2x"; do
-    read -r sz name <<<"$spec"
-    sips -z "$sz" "$sz" -s format png "$ICON_SOURCE" \
-         --out "$ICONSET_DIR/icon_${name}.png" >/dev/null
-done
-iconutil -c icns "$ICONSET_DIR"
-[ -f "$ICNS_PATH" ] || { echo "Error: iconutil produced no .icns." >&2; exit 1; }
-
-echo "==> Staging $APP_BUNDLE"
+mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-
-# Copy the binary in via a clean byte-copy to drop iCloud/file-
-# provider xattrs that codesign would later reject as "detritus".
-python3 - "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/textamp" <<'PY'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-with open(src, 'rb') as r, open(dst, 'wb') as w:
-    w.write(r.read())
-PY
-chmod +x "$APP_BUNDLE/Contents/MacOS/textamp"
-
-# Launcher script — the bundle's CFBundleExecutable. Finder runs
-# this; it opens a terminal host and execs the embedded binary
-# inside it. Prefers Ghostty when present (truecolor and sixel
-# defaults) and falls back to Terminal.app otherwise.
-cat > "$APP_BUNDLE/Contents/MacOS/launch" <<'LAUNCH'
-#!/bin/bash
-# Resolve the bundle's MacOS dir from the running script — works
-# regardless of where the user dragged the .app to (/Applications,
-# Desktop, ~/Downloads, etc.).
-DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$DIR/textamp"
-
-# Prefer Ghostty if installed. Spotlight finds it wherever the user
-# placed it; the standard install paths are checked as a fallback in
-# case Spotlight is disabled.
-GHOSTTY_APP="$(mdfind \
-    "kMDItemCFBundleIdentifier == 'com.mitchellh.ghostty'" 2>/dev/null \
-    | head -n1)"
-if [ -z "$GHOSTTY_APP" ]; then
-    for cand in "/Applications/Ghostty.app" "$HOME/Applications/Ghostty.app"; do
-        if [ -d "$cand" ]; then
-            GHOSTTY_APP="$cand"
-            break
-        fi
-    done
-fi
-
-if [ -n "$GHOSTTY_APP" ] && [ -d "$GHOSTTY_APP" ]; then
-    # `open -na` opens a new Ghostty instance and detaches from our
-    # process, so the launcher exits cleanly while Ghostty stays
-    # running. `--args -e <bin>` is passed through to ghostty(1),
-    # which runs the binary in a new window.
-    open -na "$GHOSTTY_APP" --args -e "$BIN"
-    exit 0
-fi
-
-# Fall back to Terminal.app. `exec` replaces the host shell so the
-# tab closes (or stays open per user preference) when textamp
-# exits, instead of leaving an idle bash prompt.
-osascript >/dev/null <<EOF
-tell application "Terminal"
-    activate
-    do script "exec '${BIN}'"
-end tell
-EOF
-LAUNCH
-chmod +x "$APP_BUNDLE/Contents/MacOS/launch"
-
-cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-
-cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
-    <key>CFBundleExecutable</key><string>launch</string>
-    <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>${APP_NAME}</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
-    <key>CFBundleVersion</key><string>${APP_VERSION}</string>
-    <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
-    <key>LSMinimumSystemVersion</key><string>11.0</string>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 John Bergmayer.</string>
-</dict>
-</plist>
-EOF
-
-# Sign the inner binary and the launcher script first, then wrap-
-# sign the bundle. Both must carry a signature for notarization.
-echo "==> Signing inner binary"
-codesign --force --options runtime --timestamp \
-         --entitlements "$ENTITLEMENTS" \
-         --sign "$SIGN_IDENTITY" \
-         "$APP_BUNDLE/Contents/MacOS/textamp"
-
-echo "==> Signing launcher script"
-codesign --force --options runtime --timestamp \
-         --sign "$SIGN_IDENTITY" \
-         "$APP_BUNDLE/Contents/MacOS/launch"
+ditto target/desktop/Presa.app "$APP_BUNDLE"
 
 echo "==> Signing app bundle"
 codesign --force --options runtime --timestamp \

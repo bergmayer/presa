@@ -28,15 +28,6 @@ pub(crate) fn identifies_artist(name: &str) -> bool {
         .any(|credit| name.eq_ignore_ascii_case(credit))
 }
 
-/// Explicit user-initiated search; sends only the displayed artist name.
-pub fn google_search_url(artist: &str) -> String {
-    let query = format!("{} music artist biography", artist.trim());
-    format!(
-        "https://www.google.com/search?q={}",
-        urlencoding::encode(&query)
-    )
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct Biography {
     pub unavailable: bool,
@@ -94,13 +85,21 @@ pub async fn wikipedia_for_artist(
     Ok(biography)
 }
 
+/// One pooled client for every lookup, so a new artist does not pay for a new
+/// connection to each Wikimedia host.
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("Textamp/1.0 (music artist biographies; https://github.com/bergmayer/textamp)")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("Presa/1.0 (music artist biographies; https://github.com/bergmayer/presa)")
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+        .build()?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 async fn bytes(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>> {
@@ -413,7 +412,7 @@ async fn lookup(
         .as_u64()
         .context("Wikipedia revision unavailable")?;
     let source_url = format!("https://en.wikipedia.org/w/index.php?oldid={revision}");
-    text.push_str(&format!("\n\nSource: Wikipedia contributors — {title}\n{source_url}\nText: CC BY-SA 4.0 — https://creativecommons.org/licenses/by-sa/4.0/\nHTML reformatted for Textamp; navigation, references and tables omitted."));
+    text.push_str(&format!("\n\nSource: Wikipedia contributors — {title}\n{source_url}\nText: CC BY-SA 4.0 — https://creativecommons.org/licenses/by-sa/4.0/\nHTML reformatted for Presa; navigation, references and tables omitted."));
     Ok((
         Biography {
             text,

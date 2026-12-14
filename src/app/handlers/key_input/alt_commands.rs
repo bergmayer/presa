@@ -2,7 +2,7 @@
 //! display and the key handler dispatch.
 
 use crate::app::AppState;
-use crate::app::state::{BrowseCategory, BrowseItem, Focus, PlaybackMode, RightPanelMode, View};
+use crate::app::state::{BrowseCategory, BrowseItem, Focus, PlaybackMode, View};
 
 /// Modifier key for a shortcut command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,24 +197,9 @@ fn has_track_context(state: &AppState) -> bool {
             {
                 return col.items.iter().any(|item| item.rating_key.is_some());
             }
-            // Right-panel tracks
-            matches!(
-                state.library.right_panel_mode,
-                RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks
-            ) && state.list_state.tracks_index < state.library.selected_album_tracks.len()
+            false
         }
-        View::Search => {
-            // Search popup tracks: check if a track tab result is selected
-            matches!(
-                state.search.tab,
-                crate::app::state::SearchTab::Tracks | crate::app::state::SearchTab::Global
-            ) && state
-                .search
-                .results
-                .as_ref()
-                .map(|r| !r.tracks.is_empty())
-                .unwrap_or(false)
-        }
+        View::Search => crate::app::result_details::track_list(state).is_some(),
         View::Similar => {
             state.similar.mode == crate::app::state::SimilarMode::Tracks
                 && !state.similar.tracks.is_empty()
@@ -226,31 +211,18 @@ fn has_track_context(state: &AppState) -> bool {
 /// Is there an album highlighted in the current view?
 fn has_album_context(state: &AppState) -> bool {
     match state.view {
-        View::Browse => {
-            // Check Miller columns first
-            if state
-                .browse_nav()
-                .and_then(|n| n.selected_item())
-                .map(|i| matches!(i, BrowseItem::Album { .. }))
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            // Use the right-panel selection.
-            match state.library.right_panel_mode {
-                RightPanelMode::ArtistAlbums => {
-                    // Index 0 is "All Tracks", 1+ are albums
-                    state.list_state.right_albums_index > 0
-                        && state.list_state.right_albums_index
-                            <= state.library.selected_artist_albums.len()
-                }
-                RightPanelMode::CategoryAlbums => {
-                    state.library.tag_albums_index < state.library.tag_albums.len()
-                }
-                _ => false,
-            }
+        View::Browse => matches!(
+            state.browse_nav().and_then(|nav| nav.selected_item()),
+            Some(BrowseItem::Album { .. })
+        ),
+        View::Similar => {
+            state.similar.mode == crate::app::state::SimilarMode::Albums
+                && state
+                    .similar
+                    .albums
+                    .get(state.list_state.similar_index)
+                    .is_some()
         }
-        View::Similar => !state.similar.albums.is_empty(),
         View::Related => {
             // Album row selected in related view
             let idx = state.list_state.related_index;
@@ -272,69 +244,15 @@ fn has_enqueue_context(state: &AppState) -> bool {
             if state.focus == Focus::Left && state.browse_category == BrowseCategory::Library {
                 return !state.library.artists.is_empty();
             }
-            // Right panel with albums or tracks
-            match state.library.right_panel_mode {
-                RightPanelMode::ArtistAlbums => true,
-                RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => {
-                    !state.library.selected_album_tracks.is_empty()
-                }
-                RightPanelMode::CategoryAlbums => !state.library.tag_albums.is_empty(),
-                _ => false,
-            }
+            false
         }
-        View::NowPlaying => true, // Can always re-queue from now playing
         _ => false,
     }
 }
 
 /// Is there a selected track that has album info (parent_rating_key)?
 fn has_track_with_album(state: &AppState) -> bool {
-    match state.view {
-        View::NowPlaying | View::Queue => {
-            let idx = state.list_state.queue_index;
-            let track = match state.playback_mode {
-                PlaybackMode::Queue | PlaybackMode::None => state.queue.tracks.get(idx),
-                PlaybackMode::Radio => state.radio.tracks.get(idx),
-            };
-            track
-                .map(|t| t.parent_rating_key.is_some())
-                .unwrap_or(false)
-        }
-        View::Browse => {
-            // Check Miller columns for a Track item with album info
-            if let Some(nav) = state.browse_nav()
-                && let Some(col) = nav.columns.get(nav.focused_column)
-                && matches!(
-                    col.items.get(col.selected_index),
-                    Some(BrowseItem::Track { .. })
-                )
-                && let Some(track) = col.tracks.get(col.selected_index)
-                && track.parent_rating_key.is_some()
-            {
-                return true;
-            }
-            // Right-panel tracks
-            match state.library.right_panel_mode {
-                RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => state
-                    .library
-                    .selected_album_tracks
-                    .get(state.list_state.tracks_index)
-                    .map(|t| t.parent_rating_key.is_some())
-                    .unwrap_or(false),
-                _ => false,
-            }
-        }
-        View::Similar => {
-            state.similar.mode == crate::app::state::SimilarMode::Tracks
-                && state
-                    .similar
-                    .tracks
-                    .get(state.list_state.similar_index)
-                    .map(|t| t.parent_rating_key.is_some())
-                    .unwrap_or(false)
-        }
-        _ => false,
-    }
+    super::get_selected_track(state).is_some_and(|track| track.parent_rating_key.is_some())
 }
 
 /// Is there a Track or Album selected in Miller columns that has album context?

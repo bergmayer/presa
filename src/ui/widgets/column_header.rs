@@ -278,6 +278,23 @@ pub fn render(frame: &mut Frame, state: &RenderState<'_>) {
                     }
                 }
                 ColumnControl::ArtistMix => "◉ ",
+                ColumnControl::FavoriteAlbum => {
+                    let favorite = state
+                        .browse_nav()
+                        .and_then(|nav| nav.columns.get(region.col_idx))
+                        .and_then(|column| match &column.play_all_row {
+                            Some(crate::app::state::PlayAllRow::Album { rating_key, .. }) => {
+                                crate::app::column_controls::album_favorite(state, rating_key)
+                            }
+                            _ => None,
+                        });
+                    if favorite == Some(true) {
+                        "♥ "
+                    } else {
+                        "♡ "
+                    }
+                }
+                ColumnControl::RemoveAlbumDownload => "✓ ",
                 ColumnControl::DownloadAlbum => "↓ ",
                 ColumnControl::Options => "≡ ",
                 ColumnControl::Close => "× ",

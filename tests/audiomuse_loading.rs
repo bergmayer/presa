@@ -1,13 +1,13 @@
 //! Shared analysis loading, without credentials, a server, or audio hardware.
+use presa::app::sources::{ActiveSource, audiomuse, navidrome, sonic};
+use presa::app::state::{BrowseCategory, View};
+use presa::app::{Action, AppState, Event};
+use presa::audiomuse::{Analysis, Connection, Feature, Snapshot, SyncProgress};
 use std::sync::Arc;
-use textamp::app::sources::{ActiveSource, audiomuse, navidrome, sonic};
-use textamp::app::state::{BrowseCategory, View};
-use textamp::app::{Action, AppState, Event};
-use textamp::audiomuse::{Analysis, Connection, Feature, Snapshot, SyncProgress};
 use tokio::sync::mpsc;
 
 fn state() -> AppState {
-    let source = textamp::navidrome::Source {
+    let source = presa::navidrome::Source {
         id: "analysis-fixture".into(),
         name: "Music".into(),
         url: "http://example.invalid".into(),
@@ -15,7 +15,7 @@ fn state() -> AppState {
         libraries: vec![],
     };
     let session = navidrome::Session {
-        client: textamp::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
+        client: presa::navidrome::Client::new(&source, "unused".into(), None).unwrap(),
         source,
         extensions: Default::default(),
     };
@@ -37,17 +37,17 @@ fn pending(state: &mut AppState) -> tokio::task::JoinHandle<()> {
     let task = tokio::spawn(std::future::pending::<()>());
     state.sources.nav_tasks.insert(
         audiomuse::SYNC_SLOT,
-        (7, textamp::app::tasks::TaskLease::new(&task)),
+        (7, presa::app::tasks::TaskLease::new(&task)),
     );
     task
 }
 
 async fn dispatch(state: &mut AppState, tx: &mpsc::Sender<Event>, action: impl Into<Action>) {
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         action.into(),
         state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
-        &mut textamp::config::Config::default(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
+        &mut presa::config::Config::default(),
         tx,
     )
     .await
@@ -80,15 +80,23 @@ async fn weekly_maintenance_keeps_navigation_and_fresh_data_and_manual_refresh_b
     add_catalog_track(&mut state);
     state.view = View::NowPlaying;
     let mut fresh = snapshot().as_ref().clone();
-    fresh.updated = textamp::library::cache::now();
-    state.sources.audiomuse.snapshot = Some(Arc::new(fresh));
+    fresh.updated = presa::library::cache::now();
     let (tx, _rx) = mpsc::channel(8);
+    dispatch(
+        &mut state,
+        &tx,
+        audiomuse::Command::Loaded {
+            snapshot: Arc::new(fresh),
+            warning: None,
+        },
+    )
+    .await;
     audiomuse::check_staleness(&mut state, &tx);
     assert!(state.sources.nav_tasks.is_empty());
     assert_eq!(state.view, View::NowPlaying);
 
     Arc::make_mut(state.sources.audiomuse.snapshot.as_mut().unwrap()).updated -=
-        textamp::library::cache::REFRESH_INTERVAL.as_secs();
+        presa::library::cache::REFRESH_INTERVAL.as_secs();
     audiomuse::check_staleness(&mut state, &tx);
     let request = state.sources.nav_tasks[audiomuse::SYNC_SLOT].0;
     assert_eq!(state.view, View::NowPlaying);
@@ -109,7 +117,7 @@ async fn weekly_maintenance_keeps_navigation_and_fresh_data_and_manual_refresh_b
     state.sources.nav_tasks.clear();
 
     Arc::make_mut(state.sources.audiomuse.snapshot.as_mut().unwrap()).updated =
-        textamp::library::cache::now();
+        presa::library::cache::now();
     audiomuse::open(Feature::Labels, true, &mut state, &tx);
     assert!(state.sources.nav_tasks.contains_key(audiomuse::SYNC_SLOT));
     assert!(
@@ -125,7 +133,7 @@ async fn failed_analysis_refresh_keeps_cache_and_requires_manual_retry() {
     add_catalog_track(&mut state);
     state.sources.audiomuse.snapshot = Some(snapshot());
     Arc::make_mut(state.sources.audiomuse.snapshot.as_mut().unwrap()).updated = 1;
-    state.browse_category = textamp::app::BrowseCategory::Library;
+    state.browse_category = presa::app::BrowseCategory::Library;
     state.sources.nav_collection = Some(navidrome::commands::CollectionKind::AudioMuse(
         Feature::Labels,
     ));
@@ -234,7 +242,7 @@ async fn analysis_views_share_loading_and_completion_follows_the_current_view() 
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let text: String = terminal
@@ -408,7 +416,7 @@ async fn completed_import_preserves_the_preview_group_and_open_child() {
     state
         .artist_nav
         .columns
-        .push(textamp::app::state::BrowseColumn::new("rock songs", vec![]));
+        .push(presa::app::state::BrowseColumn::new("rock songs", vec![]));
     state.artist_nav.focused_column = 1;
     let mut complete = snapshot().as_ref().clone();
     complete.tracks.get_mut("one").unwrap().mood_vector = Some("ambient:0.7,rock:0.8".into());
@@ -498,7 +506,7 @@ async fn analysis_opened_before_a_cold_catalog_resumes_when_tracks_arrive() {
         let actions = navidrome::dispatch(
             action,
             &mut state,
-            &mut textamp::audio::AudioPlayer::new_without_audio(),
+            &mut presa::audio::AudioPlayer::new_without_audio(),
             &mut Default::default(),
             &tx,
         )
@@ -506,7 +514,7 @@ async fn analysis_opened_before_a_cold_catalog_resumes_when_tracks_arrive() {
         .unwrap();
         if success {
             assert!(
-                matches!(actions.as_slice(), [Action::Source(textamp::app::sources::SourceAction::AudioMuse(command))]
+                matches!(actions.as_slice(), [Action::Source(presa::app::sources::SourceAction::AudioMuse(command))]
                 if matches!(command.as_ref(), audiomuse::Command::Open { feature: Feature::Labels, refresh: false }))
             );
             assert_eq!(state.library.all_tracks.len(), 1);
@@ -518,16 +526,12 @@ async fn analysis_opened_before_a_cold_catalog_resumes_when_tracks_arrive() {
     }
 }
 
-async fn act(
-    state: &mut AppState,
-    config: &mut textamp::config::Config,
-    action: impl Into<Action>,
-) {
+async fn act(state: &mut AppState, config: &mut presa::config::Config, action: impl Into<Action>) {
     let (tx, _rx) = mpsc::channel(16);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         action.into(),
         state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
         config,
         &tx,
     )
@@ -536,10 +540,10 @@ async fn act(
 }
 async fn press(
     state: &mut AppState,
-    config: &mut textamp::config::Config,
+    config: &mut presa::config::Config,
     code: crossterm::event::KeyCode,
 ) {
-    let actions = textamp::app::handlers::key_input::handle_key(
+    let actions = presa::app::handlers::key_input::handle_key(
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
         state,
         config,
@@ -550,7 +554,7 @@ async fn press(
 }
 async fn results(
     state: &mut AppState,
-    config: &mut textamp::config::Config,
+    config: &mut presa::config::Config,
     query: &str,
     ids: &[&str],
 ) {
@@ -573,10 +577,10 @@ async fn results(
 #[tokio::test]
 async fn description_history_survives_restart_is_library_scoped_and_arrows_never_prompt() {
     use crossterm::event::KeyCode;
-    use textamp::app::state::{BrowseItem, CategoryRow, LibraryRoot};
+    use presa::app::state::{BrowseItem, CategoryRow, LibraryRoot};
     let mut state = state();
     add_catalog_track(&mut state);
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     results(&mut state, &mut config, "Quiet piano", &["one"]).await;
     results(&mut state, &mut config, "Bright strings", &["one"]).await;
     results(&mut state, &mut config, "Quiet piano", &["one"]).await;
@@ -588,33 +592,35 @@ async fn description_history_survives_restart_is_library_scoped_and_arrows_never
     );
     assert_eq!(state.artist_nav.focused_column, 1);
     let saved = toml::to_string(&config).unwrap();
-    let config_loaded: textamp::config::Config = toml::from_str(&saved).unwrap();
-    state.sources.audiomuse.description_history.clear();
-    textamp::app::sources::manager::initialize(&mut state, &config_loaded);
-    // This fixture's connection was in memory; startup normally loads it from config too.
-    state.sources.audiomuse.connections.insert(
-        library_key.clone(),
-        Connection {
-            url: "http://example.invalid".into(),
-            username: "listener".into(),
-            server: "Music".into(),
-        },
-    );
-    state.sources.nav_collection = None;
+    let config_loaded: presa::config::Config = toml::from_str(&saved).unwrap();
+    let mut state = self::state();
+    add_catalog_track(&mut state);
+    let connection = state.sources.audiomuse.connections[&library_key].clone();
+    presa::app::sources::manager::initialize(&mut state, &config_loaded);
+    state
+        .sources
+        .audiomuse
+        .connections
+        .insert(library_key.clone(), connection);
     state.category_column_index = state
         .category_rows()
         .iter()
         .position(|row| matches!(row, CategoryRow::Root(LibraryRoot::DescribeMusic)))
         .unwrap();
     state.category_column_focused = true;
-    press(&mut state, &mut config, KeyCode::Right).await;
+    press(&mut state, &mut config, KeyCode::Enter).await;
     assert!(!state.category_column_focused);
     assert!(state.popups.input_dialog().is_none());
     assert_eq!(state.artist_nav.focused_column, 0);
     assert_eq!(state.artist_nav.columns[0].items[0].title(), "Quiet piano");
     assert_eq!(state.artist_nav.columns.len(), 1);
     press(&mut state, &mut config, KeyCode::Down).await;
-    assert!(!state.tui_description_focused);
+    assert!(state.tui_description_submit_focused);
+    press(&mut state, &mut config, KeyCode::Down).await;
+    assert!(!state.tui_description_submit_focused);
+    assert!(state.tui_column_header.is_some());
+    press(&mut state, &mut config, KeyCode::Down).await;
+    assert!(state.tui_column_header.is_none());
     press(&mut state, &mut config, KeyCode::Down).await;
     assert_eq!(
         state.artist_nav.columns[0].selected_item().unwrap().title(),
@@ -623,6 +629,8 @@ async fn description_history_survives_restart_is_library_scoped_and_arrows_never
     assert_eq!(state.artist_nav.columns.len(), 1);
     assert!(state.popups.input_dialog().is_none());
     press(&mut state, &mut config, KeyCode::Right).await;
+    assert_eq!(state.artist_nav.columns.len(), 1);
+    press(&mut state, &mut config, KeyCode::Enter).await;
     assert_eq!(state.artist_nav.focused_column, 1);
     assert_eq!(state.artist_nav.columns[1].title, "Bright strings");
     assert!(matches!(
@@ -640,7 +648,7 @@ async fn description_history_survives_restart_is_library_scoped_and_arrows_never
     assert_eq!(state.artist_nav.columns[0].items.len(), 2);
     assert!(state.queue.tracks.is_empty());
     // A different folder of the same account has independent history.
-    if let textamp::app::sources::ActiveSource::Navidrome(session) = &mut state.sources.active {
+    if let presa::app::sources::ActiveSource::Navidrome(session) = &mut state.sources.active {
         session.client.folder = Some("other".into());
     }
     let other_key = audiomuse::key(state.sources.active.navidrome().unwrap());
@@ -667,7 +675,7 @@ async fn description_results_use_playlist_rows_and_both_rows_click_the_same_trac
         {"ratingKey":"navidrome:analysis-fixture:one", "title":"First song", "grandparentTitle":"First artist", "parentTitle":"First album"},
         {"ratingKey":"navidrome:analysis-fixture:two", "title":"Second song", "grandparentTitle":"Second artist", "parentTitle":"Second album"}
     ])).unwrap());
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     results(
         &mut state,
         &mut config,
@@ -680,7 +688,7 @@ async fn description_results_use_playlist_rows_and_both_rows_click_the_same_trac
     state.terminal_height = 30;
     let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let text: String = terminal
         .backend()
@@ -691,7 +699,7 @@ async fn description_results_use_playlist_rows_and_both_rows_click_the_same_trac
         .collect();
     assert!(text.contains("Second artist"));
     assert!(text.contains("Second album"));
-    if let Ok(dir) = std::env::var("TEXTAMP_SETTINGS_PREVIEW_DIR") {
+    if let Ok(dir) = std::env::var("PRESA_SETTINGS_PREVIEW_DIR") {
         let cells: Vec<_> = terminal.backend().buffer().content.iter().map(|c| serde_json::json!({"s":c.symbol(),"fg":format!("{:?}",c.fg),"bg":format!("{:?}",c.bg)})).collect();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -717,7 +725,7 @@ async fn description_results_use_playlist_rows_and_both_rows_click_the_same_trac
     for offset in [2, 3] {
         state.artist_nav.columns[1].selected_index = 0;
         state.scroll.browse_last_click = None;
-        let actions = textamp::app::handlers::mouse_input::handle_mouse(
+        let actions = presa::app::handlers::mouse_input::handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: region.inner.x + 2,
@@ -739,7 +747,7 @@ async fn description_results_use_playlist_rows_and_both_rows_click_the_same_trac
 async fn history_is_bounded_and_stale_results_do_not_write_it() {
     let mut state = state();
     add_catalog_track(&mut state);
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     for i in 0..32 {
         results(
             &mut state,
@@ -773,7 +781,7 @@ async fn history_is_bounded_and_stale_results_do_not_write_it() {
     );
     assert!(!state.category_rows().iter().any(|r| matches!(
         r,
-        textamp::app::state::CategoryRow::NavidromeCollection(
+        presa::app::state::CategoryRow::NavidromeCollection(
             navidrome::commands::CollectionKind::AudioMuse(Feature::Analyzed)
         )
     )));
@@ -781,7 +789,7 @@ async fn history_is_bounded_and_stale_results_do_not_write_it() {
 
 #[tokio::test]
 async fn background_sync_failure_never_interrupts_biography_or_playback_even_without_cache() {
-    use textamp::app::state::{ArtistBioPopup, PlayStatus};
+    use presa::app::state::{ArtistBioPopup, PlayStatus};
     for preview in [false, true] {
         let mut state = state();
         add_catalog_track(&mut state);
@@ -836,7 +844,7 @@ async fn background_sync_failure_never_interrupts_biography_or_playback_even_wit
         state
             .sources
             .nav_tasks
-            .insert("audiomuse", (8, textamp::app::tasks::TaskLease::new(&task)));
+            .insert("audiomuse", (8, presa::app::tasks::TaskLease::new(&task)));
         dispatch(
             &mut state,
             &tx,
@@ -860,7 +868,7 @@ async fn background_sync_failure_never_interrupts_biography_or_playback_even_wit
 async fn description_search_preserves_history_and_results_until_its_matching_completion() {
     let mut state = state();
     add_catalog_track(&mut state);
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     results(&mut state, &mut config, "Quiet piano", &["one"]).await;
     results(&mut state, &mut config, "Bright strings", &["one"]).await;
     let old_request = state.artist_nav_request_id;
@@ -917,7 +925,7 @@ async fn description_search_preserves_history_and_results_until_its_matching_com
 #[tokio::test]
 async fn deleting_from_description_history_keeps_a_closed_result_column_closed() {
     let mut state = state();
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     results(&mut state, &mut config, "Quiet piano", &["one"]).await;
     results(&mut state, &mut config, "Bright strings", &["two"]).await;
     audiomuse::browse_descriptions(&mut state, true);
@@ -939,7 +947,7 @@ async fn deleting_description_history_is_persistent_scoped_and_rejects_pending_r
     use crossterm::event::KeyCode;
     let mut state = state();
     add_catalog_track(&mut state);
-    let mut config = textamp::config::Config::default();
+    let mut config = presa::config::Config::default();
     results(&mut state, &mut config, "Quiet piano", &["one"]).await;
     results(&mut state, &mut config, "Bright strings", &["one"]).await;
     let library_key = audiomuse::key(state.sources.active.navidrome().unwrap());
@@ -954,7 +962,7 @@ async fn deleting_description_history_is_persistent_scoped_and_rejects_pending_r
         .insert("another-library".into(), other);
     state.artist_nav.focused_column = 0;
     state.category_column_focused = false;
-    state.focus = textamp::app::state::Focus::Right;
+    state.focus = presa::app::state::Focus::Right;
     let request_id = state.artist_nav_request_id;
     press(&mut state, &mut config, KeyCode::Delete).await;
     assert_eq!(config.description_history[&library_key].len(), 1);
@@ -988,7 +996,7 @@ async fn deleting_description_history_is_persistent_scoped_and_rejects_pending_r
     );
     assert_eq!(state.artist_nav.columns.len(), 1);
     assert!(state.artist_nav.columns[0].items.is_empty());
-    let restored: textamp::config::Config =
+    let restored: presa::config::Config =
         toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
     assert!(!restored.description_history.contains_key(&library_key));
     assert_eq!(restored.description_history["another-library"].len(), 2);

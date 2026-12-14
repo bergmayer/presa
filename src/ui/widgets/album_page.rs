@@ -464,6 +464,17 @@ pub(in crate::ui) fn render_related_artist(
     artist: &crate::library::models::Artist,
     selected: bool,
 ) {
+    render_related_artist_slice(frame, state, tile, size, 0, artist, selected);
+}
+pub(in crate::ui) fn render_related_artist_slice(
+    frame: &mut Frame,
+    state: &RenderState<'_>,
+    tile: Rect,
+    size: u16,
+    skip: u16,
+    artist: &crate::library::models::Artist,
+    selected: bool,
+) {
     let style = if selected {
         crate::ui::theme::theme().colors.focused_row()
     } else {
@@ -471,22 +482,25 @@ pub(in crate::ui) fn render_related_artist(
     };
     frame.render_widget(ratatui::widgets::Block::default().style(style), tile);
     let width = tile.width.min(size * 2);
-    let art = Rect::new(tile.x + (tile.width - width) / 2, tile.y, width, size);
+    let art = Rect::new(
+        tile.x + (tile.width - width) / 2,
+        tile.y,
+        width,
+        size.saturating_sub(skip).min(tile.height),
+    );
     let key = &artist.rating_key;
-    if !state
-        .artwork
-        .grid_cache
-        .get(key)
-        .is_some_and(|bytes| artwork::render_grid_portrait(frame, art, key, bytes))
-    {
-        artwork::render_placeholder(frame, art, artwork::Placeholder::Artist);
+    if !state.artwork.grid_cache.get(key).is_some_and(|bytes| {
+        artwork::render_grid_portrait_slice(frame, art, key, bytes, skip, size)
+    }) {
+        artwork::render_placeholder_slice(frame, art, artwork::Placeholder::Artist, skip, size);
     }
-    let caption = Rect::new(tile.x, art.bottom(), tile.width, tile.height - size);
+    let caption = Rect::new(tile.x, art.bottom(), tile.width, tile.height - art.height);
     frame.render_widget(
         Paragraph::new(crate::app::view_options::wrapped_caption(
             &artist.title,
             usize::from(tile.width),
         ))
+        .scroll((skip.saturating_sub(size), 0))
         .alignment(ratatui::layout::Alignment::Center)
         .style(style),
         caption,

@@ -1,11 +1,11 @@
 //! Preference values projected from the same catalog used by the terminal frontend.
 use crate::app::{
     AppState,
-    state::{SettingsPage, TextampSetting},
+    state::{PresaSetting, SettingsPage},
 };
 #[derive(Clone)]
 pub struct Item {
-    pub id: TextampSetting,
+    pub id: PresaSetting,
     pub description: &'static str,
     pub group: &'static str,
     pub value_kind: crate::app::preferences::Value,
@@ -25,7 +25,7 @@ pub fn project(state: &AppState) -> Vec<Page> {
             page,
             items: crate::app::preferences::page(state, page)
                 .into_iter()
-                .filter(|item| !matches!(item.id, TextampSetting::LibraryRootVisible(_)))
+                .filter(|item| !matches!(item.id, PresaSetting::LibraryRootVisible(_)))
                 .map(|item| Item {
                     id: item.id,
                     description: item.description,
@@ -146,6 +146,6 @@ mod tests {
             .iter()
             .find(|item| item.label == "Allow same artist")
             .unwrap();
-        assert!(matches!(item.id, TextampSetting::RemixAllowSameArtist));
+        assert!(matches!(item.id, PresaSetting::RemixAllowSameArtist));
     }
 }

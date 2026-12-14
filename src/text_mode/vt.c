@@ -10,20 +10,20 @@ typedef struct {
     GhosttyRenderStateRowCells cells;
     GhosttyRenderStateImageIterator images;
     GhosttyColorRgb foreground, background;
-} TextampVt;
+} PresaVt;
 
 typedef struct {
     uint8_t foreground[3], background[3];
     uint16_t flags;
     uint8_t wide, selected;
-} TextampVtCell;
+} PresaVtCell;
 
 typedef struct {
     uint16_t x, y;
     uint8_t visible, blinking, wide_tail, style;
-} TextampVtCursor;
+} PresaVtCursor;
 
-void textamp_vt_free(TextampVt *vt) {
+void presa_vt_free(PresaVt *vt) {
     if (!vt) return;
     if (vt->images) ghostty_render_state_image_iterator_free(vt->images);
     if (vt->cells) ghostty_render_state_row_cells_free(vt->cells);
@@ -33,17 +33,17 @@ void textamp_vt_free(TextampVt *vt) {
     free(vt);
 }
 
-int textamp_vt_png_decoder(GhosttySysDecodePngFn decoder) {
+int presa_vt_png_decoder(GhosttySysDecodePngFn decoder) {
     return ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, decoder);
 }
-uint8_t *textamp_vt_image_alloc(const GhosttyAllocator *allocator, size_t length) {
+uint8_t *presa_vt_image_alloc(const GhosttyAllocator *allocator, size_t length) {
     return ghostty_alloc(allocator, length);
 }
 
-TextampVt *textamp_vt_new(uint16_t cols, uint16_t rows, int *error) {
-    TextampVt *vt = calloc(1, sizeof(*vt));
+PresaVt *presa_vt_new(uint16_t cols, uint16_t rows, int *error) {
+    PresaVt *vt = calloc(1, sizeof(*vt));
     if (!vt) { *error = GHOSTTY_OUT_OF_MEMORY; return NULL; }
-#define CREATE(call) do { *error = (call); if (*error != GHOSTTY_SUCCESS) { textamp_vt_free(vt); return NULL; } } while (0)
+#define CREATE(call) do { *error = (call); if (*error != GHOSTTY_SUCCESS) { presa_vt_free(vt); return NULL; } } while (0)
     CREATE(ghostty_terminal_new(NULL, &vt->terminal, cols, rows));
     CREATE(ghostty_render_state_new(NULL, &vt->render));
     CREATE(ghostty_render_state_row_iterator_new(NULL, &vt->rows));
@@ -54,13 +54,13 @@ TextampVt *textamp_vt_new(uint16_t cols, uint16_t rows, int *error) {
 #undef CREATE
     return vt;
 }
-int textamp_vt_resize(TextampVt *vt, uint16_t cols, uint16_t rows, uint32_t cw, uint32_t ch) {
+int presa_vt_resize(PresaVt *vt, uint16_t cols, uint16_t rows, uint32_t cw, uint32_t ch) {
     return ghostty_terminal_resize(vt->terminal, cols, rows, cw, ch);
 }
-void textamp_vt_write(TextampVt *vt, const uint8_t *data, size_t length) {
+void presa_vt_write(PresaVt *vt, const uint8_t *data, size_t length) {
     ghostty_terminal_vt_write(vt->terminal, data, length);
 }
-int textamp_vt_update(TextampVt *vt, uint8_t *dirty, TextampVtCursor *cursor) {
+int presa_vt_update(PresaVt *vt, uint8_t *dirty, PresaVtCursor *cursor) {
     GhosttyResult result = ghostty_render_state_update(vt->render, vt->terminal);
     if (result != GHOSTTY_SUCCESS) return result;
     GhosttyRenderStateDirty changed;
@@ -78,7 +78,7 @@ int textamp_vt_update(TextampVt *vt, uint8_t *dirty, TextampVtCursor *cursor) {
     }
     return ghostty_render_state_get(vt->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &vt->rows);
 }
-int textamp_vt_row(TextampVt *vt, int32_t *y, uint8_t *dirty) {
+int presa_vt_row(PresaVt *vt, int32_t *y, uint8_t *dirty) {
     if (!ghostty_render_state_row_iterator_next(vt->rows)) return 0;
     bool changed=false;
     ghostty_render_state_row_get(vt->rows, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, y);
@@ -89,7 +89,7 @@ int textamp_vt_row(TextampVt *vt, int32_t *y, uint8_t *dirty) {
     ghostty_render_state_row_get(vt->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &vt->cells);
     return 1;
 }
-int textamp_vt_cell(TextampVt *vt, uint16_t x, TextampVtCell *out, uint8_t *text, size_t capacity, size_t *length) {
+int presa_vt_cell(PresaVt *vt, uint16_t x, PresaVtCell *out, uint8_t *text, size_t capacity, size_t *length) {
     GhosttyResult result=ghostty_render_state_row_cells_select(vt->cells,x);
     if (result != GHOSTTY_SUCCESS) return result;
     GhosttyStyle style={0}; GhosttyCell raw={0}; GhosttyCellWide wide=GHOSTTY_CELL_WIDE_NARROW;
@@ -108,7 +108,7 @@ int textamp_vt_cell(TextampVt *vt, uint16_t x, TextampVtCell *out, uint8_t *text
     *length=buffer.len;
     return result;
 }
-void textamp_vt_finish(TextampVt *vt) {
+void presa_vt_finish(PresaVt *vt) {
     GhosttyRenderStateDirty dirty=GHOSTTY_RENDER_STATE_DIRTY_FALSE;
     ghostty_render_state_set(vt->render,GHOSTTY_RENDER_STATE_OPT_DIRTY,&dirty);
 }
@@ -123,11 +123,11 @@ typedef struct {
     uint8_t layer, format;
     const uint8_t *pixels;
     size_t length;
-} TextampVtImage;
-int textamp_vt_images_start(TextampVt *vt) {
+} PresaVtImage;
+int presa_vt_images_start(PresaVt *vt) {
     return ghostty_render_state_get(vt->render,GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,&vt->images);
 }
-int textamp_vt_image(TextampVt *vt, TextampVtImage *out) {
+int presa_vt_image(PresaVt *vt, PresaVtImage *out) {
     if (!ghostty_render_state_image_iterator_next(vt->images)) return 0;
     memset(out,0,sizeof(*out));
     GhosttyImageLayer layer;

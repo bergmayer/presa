@@ -1,21 +1,15 @@
 //! Settings persistence, cache management and shared adventure completion.
 
 use crate::app::action::SettingsAction;
-use crate::app::state::{PlaybackMode, QueueSortMode, SettingsSection, View};
+use crate::app::state::{PlaybackMode, SettingsSection, View};
 use crate::app::{Action, AppState, Event};
 use crate::audio::AudioPlayer;
 use crate::config::Config;
 
 use anyhow::Result;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 use super::helpers;
-
-static CONFIG_SAVE_REVISION: AtomicU64 = AtomicU64::new(1);
-static LAST_CONFIG_SAVE_REVISION: AtomicU64 = AtomicU64::new(0);
-static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serialize atomic config-file replacements on a blocking worker. A monotonic
 /// revision prevents an older worker that starts late from overwriting a newer
@@ -25,21 +19,11 @@ pub(crate) fn save_config_in_background(
     config: &Config,
     operation: &'static str,
 ) {
-    let revision = CONFIG_SAVE_REVISION.fetch_add(1, Ordering::Relaxed);
+    let revision = crate::config::next_save_revision();
     let snapshot = config.clone();
     let event_tx = event_tx.clone();
     crate::app::tasks::spawn_blocking(move || {
-        let _guard = CONFIG_SAVE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if revision < LAST_CONFIG_SAVE_REVISION.load(Ordering::Acquire) {
-            return;
-        }
-        // Claim the revision before touching disk. If this write fails, an
-        // older snapshot must still not be allowed to "recover" by replacing
-        // the newer in-memory configuration.
-        LAST_CONFIG_SAVE_REVISION.store(revision, Ordering::Release);
-        match crate::config::save_config(&snapshot) {
+        match crate::config::save_config_revision(&snapshot, revision) {
             Ok(()) => {}
             Err(error) => {
                 let _ = event_tx.blocking_send(Event::Effect(
@@ -71,7 +55,6 @@ fn reset_view_preferences(state: &mut AppState, config: &mut Config) {
     config.ui.dated_album_sorts.clear();
     config.ui.library_view_settings.clear();
     config.ui.artwork_mode = defaults.artwork_mode;
-    config.ui.album_art_size = defaults.album_art_size;
     config.ui.show_album_art = defaults.show_album_art;
     config.ui.ui_scale = defaults.ui_scale;
     config.ui.hidden_sections = defaults.hidden_sections;
@@ -188,8 +171,32 @@ pub fn dispatch(
                 if !recent.first().is_some_and(|item| item.same_item(&result)) {
                     recent.retain(|old| !old.same_item(&result));
                     recent.insert(0, *result);
-                    recent.truncate(12);
+                    recent.truncate(crate::app::library_details::RECENT_SEARCH_LIMIT);
                     state.search.recent.clone_from(recent);
+                    save_config_in_background(event_tx, config, "save recent search results");
+                }
+            }
+        }
+        SettingsAction::RemoveRecentSearchResult(result) => {
+            if let Some(recent) = state
+                .active_library
+                .as_ref()
+                .and_then(|key| config.recent_search_results.get_mut(key))
+            {
+                let previous = recent.len();
+                recent.retain(|item| !item.same_item(&result));
+                if recent.len() != previous {
+                    state.search.recent.clone_from(recent);
+                    if state.search.query.is_empty() {
+                        state.list_state.search_item_index = state
+                            .list_state
+                            .search_item_index
+                            .min(recent.len().saturating_sub(1));
+                        state.scroll.search = None;
+                        if recent.is_empty() {
+                            state.search.focus = crate::app::state::SearchFocus::Input;
+                        }
+                    }
                     save_config_in_background(event_tx, config, "save recent search results");
                 }
             }
@@ -268,7 +275,7 @@ pub fn dispatch(
         }
         SettingsAction::ActivatePreference(item) => {
             if state
-                .textamp_settings_for(crate::app::preferences::page_for(item))
+                .presa_settings_for(crate::app::preferences::page_for(item))
                 .contains(&item)
             {
                 follow_ups.extend(apply_preference(event_tx, state, config, item));
@@ -287,7 +294,7 @@ pub fn dispatch(
             state.settings_state.activity_history = Some(text)
         }
         SettingsAction::SettingsSelect => match state.settings_state.section {
-            SettingsSection::Textamp
+            SettingsSection::Presa
                 if state.settings_state.page == crate::app::state::SettingsPage::Caches =>
             {
                 if let Some(choice) = crate::app::sources::library_choices(state)
@@ -304,9 +311,9 @@ pub fn dispatch(
                     }
                 }
             }
-            SettingsSection::Textamp => {
+            SettingsSection::Presa => {
                 let Some(item) = state
-                    .textamp_settings()
+                    .presa_settings()
                     .get(state.settings_state.item_index)
                     .copied()
                 else {
@@ -393,7 +400,7 @@ pub fn dispatch(
                     state.sources.audiomuse.refresh_failed = analysis_failed;
                     state.cache_mgmt.category_timestamps.clear();
                     state.cache_mgmt.failures.clear();
-                    crate::app::sources::navidrome::open(state, event_tx);
+                    crate::app::sources::navidrome::reload_saved(state, event_tx);
                 } else {
                     follow_ups.push(crate::app::action::FolderAction::LoadFolderRoot.into());
                 }
@@ -560,8 +567,7 @@ pub fn dispatch(
             }
             state.queue.tracks = tracks;
             state.queue.index = Some(0);
-            state.queue.original.clear();
-            state.queue.sort_mode = QueueSortMode::QueueOrder;
+            state.queue.shuffle = crate::app::state::QueueShuffle::Original;
             state.set_playback_mode(PlaybackMode::Queue);
             state.set_view(View::Queue);
             helpers::play_current_track(event_tx, state, audio);
@@ -701,40 +707,6 @@ pub fn dispatch(
                 follow_ups.push(SettingsAction::SaveSettings.into());
             }
         }
-        SettingsAction::ArtistRadioComplete(outcome) => {
-            if outcome.items.is_empty() {
-                if let Some(error) = outcome.first_error {
-                    state.set_error(error.message.clone());
-                } else {
-                    state.set_error(
-                        "Artist radio: the selected artists have no playable tracks".to_string(),
-                    );
-                }
-                return Ok(vec![]);
-            }
-            // Clear radio state if switching from radio mode
-            if state.playback_mode == PlaybackMode::Radio {
-                state.radio.clear();
-            }
-            let count = outcome.items.len();
-            state.queue.tracks = outcome.items;
-            state.queue.index = Some(0);
-            state.queue.selected.clear();
-            state.queue.original.clear();
-            state.queue.sort_mode = QueueSortMode::QueueOrder;
-            state.set_playback_mode(PlaybackMode::Queue);
-            state.list_state.queue_index = 0;
-            state.set_view(View::Queue);
-            if outcome.failed > 0 {
-                state.set_status(format!(
-                    "Artist radio: {} tracks; {} of {} artist requests failed",
-                    count, outcome.failed, outcome.attempted
-                ));
-            } else {
-                state.set_status(format!("Artist radio: {} tracks", count));
-            }
-            helpers::play_current_track(event_tx, state, audio);
-        }
     }
     Ok(follow_ups)
 }
@@ -743,25 +715,25 @@ fn apply_preference(
     event_tx: &mpsc::Sender<Event>,
     state: &mut AppState,
     config: &mut Config,
-    item: crate::app::state::TextampSetting,
+    item: crate::app::state::PresaSetting,
 ) -> Vec<Action> {
-    use crate::app::state::TextampSetting;
+    use crate::app::state::PresaSetting;
     let mut follow_ups = Vec::new();
     match item {
-        TextampSetting::Presentation(mode) => {
+        PresaSetting::Presentation(mode) => {
             if !state.windowed_presentation.can_activate(mode) {
                 return follow_ups;
             }
             follow_ups.push(crate::app::action::NavigationAction::SwitchPresentation(mode).into());
         }
-        TextampSetting::LibraryRootVisible(root) => follow_ups.push(
+        PresaSetting::LibraryRootVisible(root) => follow_ups.push(
             SettingsAction::SetLibraryRootVisible {
                 root,
                 visible: !crate::app::sidebar::library_root_visible(state, root),
             }
             .into(),
         ),
-        TextampSetting::SinglesTrackLimit => {
+        PresaSetting::SinglesTrackLimit => {
             state
                 .popups
                 .set_input_dialog(Some(crate::app::state::InputDialog {
@@ -770,18 +742,18 @@ fn apply_preference(
                     action_type: crate::app::state::InputDialogAction::SinglesTrackLimit,
                 }));
         }
-        TextampSetting::RemixAllowSameArtist => {
+        PresaSetting::RemixAllowSameArtist => {
             follow_ups.push(
                 SettingsAction::SetRemixAllowSameArtist(!state.remix_allow_same_artist).into(),
             );
         }
-        TextampSetting::Theme(name) => {
+        PresaSetting::Theme(name) => {
             state.theme = name;
             state.set_status(format!("Theme: {}", name.display_name()));
             config.ui.theme = name.config_name().to_string();
             save_config_in_background(event_tx, config, "save theme preference");
         }
-        TextampSetting::Artwork(mode) => {
+        PresaSetting::Artwork(mode) => {
             state.artwork.mode = mode;
             if let Some(key) = state.active_library.as_deref() {
                 config.set_artwork_mode(key, mode);
@@ -789,7 +761,7 @@ fn apply_preference(
                 save_config_in_background(event_tx, config, "save artwork preference");
             }
         }
-        TextampSetting::Transcode => {
+        PresaSetting::Transcode => {
             let options = crate::app::preferences::TRANSCODE_BITRATES;
             let current = options
                 .iter()
@@ -798,15 +770,15 @@ fn apply_preference(
             let next = options[(current + 1) % options.len()];
             follow_ups.push(SettingsAction::SetTranscodeBitrate(next).into());
         }
-        TextampSetting::Sidebar(section) => {
+        PresaSetting::Sidebar(section) => {
             follow_ups.push(SettingsAction::ToggleSectionVisibility(section).into());
         }
-        TextampSetting::WebSearch(provider) => {
+        PresaSetting::WebSearch(provider) => {
             state.web_search_provider = provider;
             config.ui.web_search_provider = provider;
             save_config_in_background(event_tx, config, "save browser search preference");
         }
-        TextampSetting::ExternalSearch(target) => {
+        PresaSetting::ExternalSearch(target) => {
             follow_ups.push(SettingsAction::ToggleExternalSearchService(target).into())
         }
     }

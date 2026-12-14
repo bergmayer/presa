@@ -24,15 +24,17 @@ pub mod sonic_adventure;
 
 pub use crate::library::models::{FolderColumn, FolderItem, FolderItemType, FolderNavigationState};
 
-pub(crate) use list_filter_service::CommandSearch;
 pub use list_filter_service::{
     BrowseFilterRecord, DEFAULT_MAX_RESULTS, ListFilterResults, filter_browse_records,
     filter_browse_records_until, filter_with_priority, filter_with_priority_until,
     search_albums_with_ranking, search_tracks_with_ranking, search_tracks_with_ranking_until,
     search_with_ranking,
 };
+pub(crate) use list_filter_service::{
+    CommandSearch, search_albums_with_ranking_until, search_with_ranking_until,
+};
 pub use navigation_service::NavigationService;
-pub use playback_service::shuffle_queue;
+pub(crate) use playback_service::{restore_occurrences, shuffle_occurrences};
 
 pub mod biography;
 pub mod catalog_search;

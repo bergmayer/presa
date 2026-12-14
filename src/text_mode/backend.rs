@@ -511,6 +511,47 @@ mod tests {
     }
 
     #[test]
+    fn partially_visible_cover_preserves_its_visible_pixels() {
+        let mut renderer = Renderer::new(Metrics {
+            columns: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 8,
+        })
+        .unwrap();
+        let pixels = image::RgbaImage::from_fn(32, 32, |_, y| image::Rgba([y as u8, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        renderer
+            .terminal
+            .draw(|frame| {
+                for (x, skip) in [(1, 0), (8, 2)] {
+                    assert!(crate::ui::artwork::render_grid_image_slice(
+                        frame,
+                        Rect::new(x, 1, 4, 2),
+                        "gradient",
+                        png.get_ref(),
+                        skip,
+                        4,
+                    ));
+                }
+            })
+            .unwrap();
+        let bytes = std::mem::take(&mut *renderer.terminal.backend_mut().pending.borrow_mut());
+        renderer.vt.write(&bytes);
+        let frame = renderer.vt.frame().unwrap();
+        assert!(frame.images.iter().any(|image| image.column == 1));
+        assert!(frame.images.iter().any(|image| image.column == 8));
+        for image in &frame.images {
+            let pixels = &image.pixels;
+            assert_eq!((pixels.width, pixels.height), (32, 16));
+            let first = if image.column == 1 { 0 } else { 16 };
+            assert_eq!(pixels.rgba[0], first);
+            assert_eq!(pixels.rgba[pixels.rgba.len() - 4], first + 15);
+        }
+    }
+
+    #[test]
     fn repeated_artwork_has_independent_thumbnail_and_album_placements() {
         let mut renderer = Renderer::new(Metrics {
             columns: 80,

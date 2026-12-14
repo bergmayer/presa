@@ -1,5 +1,5 @@
 [package]
-name = "textamp-ios"
+name = "presa-ios"
 version = "1.0.0"
 edition = "2024"
 license = "Unlicense"
@@ -8,5 +8,5 @@ license = "Unlicense"
 crate-type = ["staticlib"]
 
 [dependencies]
-textamp = { path = "../..", default-features = false, features = ["mobile"] }
+presa = { path = "../..", default-features = false, features = ["mobile"] }
 serde_json = "1"

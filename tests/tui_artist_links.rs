@@ -1,11 +1,11 @@
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     Action, AppState, action::BrowseAction, handlers::mouse_input, presentation::ArtistLink,
     state::*,
 };
-use textamp::library::models::{Artist, SearchResults, Track};
-use textamp::services::biography::Biography;
+use presa::library::models::{Artist, SearchResults, Track};
+use presa::services::biography::Biography;
+use ratatui::{Terminal, backend::TestBackend};
 
 fn fixture() -> AppState {
     let mut state = AppState::new();
@@ -39,7 +39,7 @@ fn draw(state: &mut AppState) -> ratatui::buffer::Buffer {
     state.terminal_height = 48;
     let mut terminal = Terminal::new(TestBackend::new(180, 48)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     terminal.backend().buffer().clone()
 }
@@ -55,7 +55,7 @@ fn click(state: &mut AppState, link: &ArtistLink) -> Vec<Action> {
     )
 }
 fn opens_artist(actions: &[Action], key: &str) -> bool {
-    matches!(actions,[Action::Browse(BrowseAction::OpenDetailsInLibrary{track, destination: textamp::app::library_details::Destination::Artist})] if track.grandparent_rating_key.as_deref()==Some(key))
+    matches!(actions,[Action::Browse(BrowseAction::OpenDetailsInLibrary{track, destination: presa::app::library_details::Destination::Artist})] if track.grandparent_rating_key.as_deref()==Some(key))
 }
 #[test]
 fn queue_artist_labels_open_library_without_playing_or_matching_track_titles() {
@@ -121,7 +121,7 @@ fn track_metadata_and_search_artist_spans_are_clickable() {
     assert!(opens_artist(&click(&mut state, &link), "a"));
     state.view = View::Search;
     state.search.query = "Artist".into();
-    state.search.tab = SearchTab::Tracks;
+
     state.search.results = Some(SearchResults {
         tracks: vec![track],
         ..Default::default()
@@ -220,7 +220,7 @@ fn artist_labels_handle_unicode_and_clipped_names_and_modal_capture() {
             name.chars().next().unwrap().to_string()
         );
         assert!(opens_artist(&click(&mut state, &link), "a"));
-        textamp::app::command_palette::open_with_query(&mut state, "");
+        presa::app::command_palette::open_with_query(&mut state, "");
         draw(&mut state);
         assert!(
             !opens_artist(&click(&mut state, &link), "a"),
@@ -294,7 +294,7 @@ fn an_artist_name_containing_a_comma_is_one_album_metadata_destination() {
 
 #[test]
 fn now_playing_track_and_album_names_open_details_without_flipping_or_playing() {
-    use textamp::app::library_details::Destination;
+    use presa::app::library_details::Destination;
     let mut state = fixture();
     draw(&mut state);
     let links = state.hit_regions.detail_links.clone();
@@ -351,7 +351,7 @@ fn transport_metadata_opens_now_playing_and_keeps_it_open() {
             assert!(matches!(
                 actions.first(),
                 Some(Action::Navigation(
-                    textamp::app::action::NavigationAction::SetView(View::NowPlaying)
+                    presa::app::action::NavigationAction::SetView(View::NowPlaying)
                 ))
             ));
         }

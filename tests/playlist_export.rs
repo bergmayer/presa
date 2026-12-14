@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use textamp::{
+use presa::{
     app::{
         Action, AppState, Event,
         action::QueueAction,
@@ -33,7 +33,7 @@ fn playlist_selection_recovers_a_missing_root_and_retains_loaded_tracks() {
     state
         .playlist_nav
         .columns
-        .push(textamp::app::state::BrowseColumn::new("B tracks", vec![]));
+        .push(presa::app::state::BrowseColumn::new("B tracks", vec![]));
     assert!(state.select_playlist("B"));
     assert_eq!(state.playlist_nav.columns.len(), 2);
     assert!(state.select_playlist("A"));
@@ -114,7 +114,7 @@ async fn terminal_export_uses_the_captured_queue_and_rejects_an_old_library() {
 
 #[test]
 fn playlist_export_rejects_a_retained_column_from_another_playlist() {
-    use textamp::app::state::{BrowseColumn, BrowseItem, PlayAllRow};
+    use presa::app::state::{BrowseColumn, BrowseItem, PlayAllRow};
     let mut state = AppState::new();
     state.playlist_nav.columns = vec![
         BrowseColumn::new(
@@ -155,7 +155,7 @@ fn playlist_export_rejects_a_retained_column_from_another_playlist() {
 
 #[test]
 fn imported_playlists_preserve_order_repeats_and_quoted_metadata() {
-    use textamp::services::playlist_export::{encode, read_playlist};
+    use presa::services::playlist_export::{encode, read_playlist};
     let directory = tempfile::tempdir().unwrap();
     let mut first = Track::from_folder("fixture", "Artist/Album/#1.flac");
     first.title = "Song, \"part one\"\nand two".into();

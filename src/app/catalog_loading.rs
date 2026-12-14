@@ -76,6 +76,17 @@ pub fn defer(state: &mut AppState, action: &Action) -> bool {
     state.artist_nav.loading = true;
     true
 }
+fn pending_is_current(state: &AppState, pending: &Pending) -> bool {
+    pending.request_id == state.artist_nav_request_id
+        && pending.category == state.browse_category
+        && pending.root == state.desktop_library_root
+        && pending.column == state.artist_nav.focused_column
+        && (pending.key.is_none() || pending.key == selected(state))
+        && state.view == View::Browse
+        && !state.popups.search_active()
+        && !state.palette.open
+}
+
 /// Release an all-tracks destination as soon as its first real page is available.
 pub fn preview_ready(state: &mut AppState) -> Option<Action> {
     let State::Browsing {
@@ -84,19 +95,12 @@ pub fn preview_ready(state: &mut AppState) -> Option<Action> {
     else {
         return None;
     };
-    if state.view != View::Browse
-        || state.popups.search_active()
-        || state.palette.open
-        || state.library.all_tracks.is_empty()
+    if state.library.all_tracks.is_empty()
         || !matches!(
             pending.action,
             MillerAction::LoadAllLibraryTracksForMiller { .. }
         )
-        || pending.request_id != state.artist_nav_request_id
-        || pending.category != state.browse_category
-        || pending.root != state.desktop_library_root
-        || pending.column != state.artist_nav.focused_column
-        || (pending.key.is_some() && pending.key != selected(state))
+        || !pending_is_current(state, pending)
     {
         return None;
     }
@@ -113,15 +117,8 @@ pub fn complete(state: &mut AppState) -> Option<Action> {
     else {
         return None;
     };
-    (pending.request_id == state.artist_nav_request_id
-        && pending.category == state.browse_category
-        && pending.root == state.desktop_library_root
-        && pending.column == state.artist_nav.focused_column
-        && (pending.key.is_none() || pending.key == selected(state))
-        && state.view == View::Browse
-        && !state.popups.search_active()
-        && !state.palette.open)
-        .then(|| pending.action.into())
+    state.artist_nav.loading = false;
+    pending_is_current(state, &pending).then(|| pending.action.into())
 }
 pub fn failed(state: &mut AppState) {
     if matches!(state.library.catalog_loading, State::Browsing { .. }) {

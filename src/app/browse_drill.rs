@@ -15,249 +15,42 @@ pub struct ClickContext {
 
 /// Select the clicked row and return any actions needed to open its destination.
 pub fn plan_drill(state: &mut AppState, ctx: ClickContext) -> Vec<Action> {
-    // Any click inside a Miller column moves keyboard focus out of
-    // the leftmost category column.
-    state.category_column_focused = false;
-
     let pane_open = state.track_pane_open;
-
-    // Selection / focus / truncate, plus a probe of the clicked item
-    // type for the click-drill rule. The cloned `BrowseItem` is the
-    // payload for the rest of the function so the borrow on `nav`
-    // ends before we re-borrow `state` for category-specific work.
-    let (item, grouped_album_col, auto_drill) = {
-        let Some(nav) = state.browse_nav_mut() else {
-            return vec![];
-        };
-        let had_child = ctx.column_index + 1 < nav.columns.len() || pane_open;
-        let Some(col) = nav.columns.get_mut(ctx.column_index) else {
-            return vec![];
-        };
-
-        // Leaf-style rows (AllTracks / AllArtists / Compilations /
-        // CompilationTracks / Track) drill on a single click — they
-        // have no further child to navigate to, so the two-step
-        // "select then drill" gesture is misleading. Probe before
-        // mutating selection so the read uses the click's target.
-        let click_drills = matches!(
-            col.items.get(ctx.item_index),
-            Some(BrowseItem::AllTracks { .. })
-                | Some(BrowseItem::AllArtists)
-                | Some(BrowseItem::Compilations)
-                | Some(BrowseItem::CompilationTracks { .. })
-                | Some(BrowseItem::Track { .. })
-        );
-
-        col.selected_index = ctx.item_index;
-        nav.focused_column = ctx.column_index;
-
-        // Drill triggers:
-        //   1. `activate` (double-click / Enter equivalent)
-        //   2. `had_child` — something rightward is open
-        //   3. `click_drills` — leaf rows always drill on one click
-        let auto_drill = !ctx.activate && (had_child || click_drills);
-
-        // Stale rightward columns are truncated on a non-activate
-        // click; the drill (if any) repopulates them via the
-        // dispatcher.
-        if !ctx.activate {
-            nav.columns.truncate(ctx.column_index + 1);
-        }
-
-        if !ctx.activate && !auto_drill {
-            return vec![];
-        }
-
-        let item = nav
-            .columns
-            .get(ctx.column_index)
-            .and_then(|c| c.items.get(ctx.item_index))
-            .cloned();
-
-        // Grouped playlists already contain the tracks needed for the child column.
-        let grouped_album_col = if state.browse_category == BrowseCategory::Playlists {
-            state
-                .playlist_nav
-                .columns
-                .get(ctx.column_index)
-                .and_then(|c| crate::app::handlers::helpers::drill_grouped_album(c, ctx.item_index))
-        } else {
-            None
-        };
-
-        (item, grouped_album_col, auto_drill)
+    let Some(nav) = state.browse_nav_mut() else {
+        return vec![];
     };
-    let Some(item) = item else { return vec![] };
-
-    // Auto-drilling onto a non-Track row leaves the track-details
-    // pane stranded — close it. The Track arm below reopens the
-    // pane via OpenTrackDetails.
-    if auto_drill && !matches!(item, BrowseItem::Track { .. }) {
+    let Some(col) = nav.columns.get_mut(ctx.column_index) else {
+        return vec![];
+    };
+    let Some(item) = col.items.get(ctx.item_index) else {
+        return vec![];
+    };
+    let leaf = matches!(
+        item,
+        BrowseItem::AllTracks { .. }
+            | BrowseItem::AllArtists
+            | BrowseItem::Compilations
+            | BrowseItem::Appearances { .. }
+            | BrowseItem::CompilationTracks { .. }
+            | BrowseItem::Track { .. }
+    );
+    let track = matches!(item, BrowseItem::Track { .. });
+    col.selected_index = ctx.item_index;
+    nav.focused_column = ctx.column_index;
+    let open = ctx.activate || pane_open || leaf || nav.columns.len() > ctx.column_index + 1;
+    if !ctx.activate {
+        nav.truncate_right();
+    }
+    state.category_column_focused = false;
+    if !open {
+        return vec![];
+    }
+    if !ctx.activate && !track {
         state.track_pane_open = false;
         state.track_pane_focused = false;
         state.track_pane_index = 0;
     }
-
-    // Per-item dispatch. Click drills set `replace_child: true` so
-    // the dispatcher replaces the rightward slot in place — the
-    // click already moved focus to the clicked column and we don't
-    // want push_column to advance focus to the new child.
-    match item {
-        BrowseItem::Description { query } => vec![
-            crate::app::sources::audiomuse::Command::RestoreDescription {
-                query,
-                replace_child: true,
-            }
-            .into(),
-        ],
-        BrowseItem::Artist { key, title, .. } => {
-            state.library.selected_artist_name = title;
-            vec![
-                MillerAction::LoadArtistAlbumsForMiller {
-                    artist_key: key,
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            if let Some(new_col) = grouped_album_col {
-                state.playlist_nav.push_column(new_col);
-                Vec::new()
-            } else {
-                state.library.selected_album_title = title;
-                // Tag sections share `tag_nav`; their dispatcher
-                // pushes onto that nav. Library / Playlists push
-                // onto `artist_nav` / `playlist_nav` via
-                // `LoadAlbumTracksForMiller`.
-                let action = if state.browse_category.is_tag_section() {
-                    MillerAction::LoadGenreTracksForMiller {
-                        album_key: key,
-                        replace_child: true,
-                    }
-                } else {
-                    MillerAction::LoadAlbumTracksForMiller {
-                        album_key: key,
-                        replace_child: true,
-                    }
-                };
-                vec![action.into()]
-            }
-        }
-        BrowseItem::Track { .. } => {
-            // Tracks are leaves: clicking opens the derived
-            // track-details pane on the now-focused row. The
-            // OpenTrackDetails action carries no payload because
-            // the pane reads from `focused_track()`.
-            vec![BrowseAction::OpenTrackDetails.into()]
-        }
-        BrowseItem::Playlist { key, .. } => {
-            vec![
-                MillerAction::LoadPlaylistTracksForMiller {
-                    playlist_key: key,
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Genre { key, .. } => {
-            vec![
-                MillerAction::LoadGenreAlbumsForMiller {
-                    genre_key: key,
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::AllTracks { scope, .. } => match scope {
-            AllTracksScope::Library => {
-                state.library.selected_album_title = "All Tracks".to_string();
-                vec![
-                    MillerAction::LoadAllLibraryTracksForMiller {
-                        replace_child: true,
-                    }
-                    .into(),
-                ]
-            }
-            AllTracksScope::AllCompilations => {
-                state.library.selected_album_title = "All Tracks".to_string();
-                vec![
-                    MillerAction::LoadAllCompilationTracksForMiller {
-                        replace_child: true,
-                    }
-                    .into(),
-                ]
-            }
-            AllTracksScope::CompilationsByArtist {
-                artist_key,
-                artist_name,
-            } => {
-                vec![
-                    MillerAction::LoadCompilationAllTracksForMiller {
-                        artist_key,
-                        artist_name,
-                        replace_child: true,
-                    }
-                    .into(),
-                ]
-            }
-            AllTracksScope::Artist {
-                artist_key,
-                artist_name,
-            } => {
-                state.library.selected_album_title = format!("All tracks by {}", artist_name);
-                vec![
-                    MillerAction::LoadArtistAllTracksForMiller {
-                        artist_key,
-                        replace_child: true,
-                    }
-                    .into(),
-                ]
-            }
-        },
-        BrowseItem::AllArtists => {
-            vec![
-                MillerAction::LoadAllAlbumsForMiller {
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Compilations => {
-            vec![
-                MillerAction::LoadCompilationsForMiller {
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::CompilationTracks {
-            artist_key,
-            artist_name,
-        } => {
-            vec![
-                MillerAction::LoadCompilationAlbumsForMiller {
-                    artist_key,
-                    artist_name,
-                    replace_child: true,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::ArtistInfo {
-            artist_key,
-            artist_name,
-            ..
-        } => {
-            vec![
-                crate::app::action::SearchAction::ShowArtistInfo {
-                    artist_key,
-                    artist_name,
-                }
-                .into(),
-            ]
-        }
-    }
+    drill_selection(state, state.browse_category, Drill::Click)
 }
 
 /// Close the focused content column. The cat ("section") column is
@@ -365,267 +158,162 @@ pub fn close_browse_column_at(state: &mut AppState, col_idx: usize) {
     }
 }
 
-/// Action(s) that drilling into the currently-selected artist_nav row
-/// should produce. Used by both the Enter/Right handler AND the
-/// auto-drill-on-selection-change path that fires when a child column
-/// or the track-details pane is already open. `allow_radio` is true
-/// only for the Enter key; selection alone does not open Artist Info.
-pub(crate) fn drill_actions_for_focused_artist_item(
+/// Clicks keep focus on the source row, Enter opens its destination, and moving
+/// an existing selection updates its child without opening transient details.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drill {
+    Click,
+    Enter,
+    FollowSelection,
+}
+
+pub(crate) fn drill_selection(
     state: &mut AppState,
-    allow_radio: bool,
-    replace_child: bool,
+    category: BrowseCategory,
+    gesture: Drill,
 ) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.artist_nav.selected_item().cloned() else {
+    let Some(nav) = state.navigation_for_category_mut(category) else {
         return vec![];
     };
-    match item {
-        BrowseItem::Description { query } => vec![
+    let Some(col) = nav.focused() else {
+        return vec![];
+    };
+    let Some(item) = col.selected_item().cloned() else {
+        return vec![];
+    };
+    let replace_child = gesture != Drill::Enter;
+    let action = match item {
+        BrowseItem::Description { query } => {
             crate::app::sources::audiomuse::Command::RestoreDescription {
                 query,
                 replace_child,
             }
-            .into(),
-        ],
-        BrowseItem::Genre { key, .. } => vec![
-            MillerAction::LoadGenreAlbumsForMiller {
-                genre_key: key,
-                replace_child,
-            }
-            .into(),
-        ],
+            .into()
+        }
         BrowseItem::Artist { key, title, .. } => {
             state.library.selected_artist_name = title;
-            vec![
-                MillerAction::LoadArtistAlbumsForMiller {
-                    artist_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
+            MillerAction::LoadArtistAlbumsForMiller {
+                artist_key: key,
+                replace_child,
+            }
+            .into()
         }
         BrowseItem::Album { key, title, .. } => {
-            state.library.selected_album_title = title;
-            vec![
-                MillerAction::LoadAlbumTracksForMiller {
-                    album_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::AllArtists => {
-            vec![MillerAction::LoadAllAlbumsForMiller { replace_child }.into()]
-        }
-        BrowseItem::ArtistInfo {
-            artist_key,
-            artist_name,
-            ..
-        } if allow_radio => {
-            vec![
-                crate::app::action::SearchAction::ShowArtistInfo {
-                    artist_key,
-                    artist_name,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::ArtistInfo { .. } => vec![],
-        BrowseItem::AllTracks { scope, .. } => {
-            use crate::app::state::AllTracksScope;
-            match scope {
-                AllTracksScope::Library => {
-                    state.library.selected_album_title = "All Tracks".to_string();
-                    vec![MillerAction::LoadAllLibraryTracksForMiller { replace_child }.into()]
-                }
-                AllTracksScope::AllCompilations => {
-                    state.library.selected_album_title = "All Tracks".to_string();
-                    vec![MillerAction::LoadAllCompilationTracksForMiller { replace_child }.into()]
-                }
-                AllTracksScope::CompilationsByArtist {
-                    artist_key,
-                    artist_name,
-                } => {
-                    vec![
-                        MillerAction::LoadCompilationAllTracksForMiller {
-                            artist_key,
-                            artist_name,
-                            replace_child,
-                        }
-                        .into(),
-                    ]
-                }
-                AllTracksScope::Artist {
-                    artist_key,
-                    artist_name,
-                } => {
-                    state.library.selected_album_title = format!("All tracks by {}", artist_name);
-                    vec![
-                        MillerAction::LoadArtistAllTracksForMiller {
-                            artist_key,
-                            replace_child,
-                        }
-                        .into(),
-                    ]
-                }
-            }
-        }
-        BrowseItem::Compilations => {
-            vec![MillerAction::LoadCompilationsForMiller { replace_child }.into()]
-        }
-        BrowseItem::CompilationTracks {
-            artist_key,
-            artist_name,
-        } => {
-            vec![
-                MillerAction::LoadCompilationAlbumsForMiller {
-                    artist_key,
-                    artist_name,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Track { .. } => {
-            // The pane is a passive viewer that follows the focused
-            // track automatically. Auto-drill is a no-op (just keep
-            // sweeping). On explicit Right/Enter:
-            //   - pane closed → open it (focus stays on the tracks
-            //     column; pane is just a side viewer)
-            //   - pane already open → move focus *into* the pane so
-            //     the user can use Up/Down to navigate similar
-            //     tracks / Play. Right is the explicit "cross to
-            //     the next column" gesture; with the pane already
-            //     visible, that next column is the pane itself.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
-            } else {
-                vec![]
-            }
-        }
-        _ => vec![],
-    }
-}
-
-/// Drill action for the currently-selected genre_nav row.
-pub(crate) fn drill_actions_for_focused_genre_item(
-    state: &mut AppState,
-    replace_child: bool,
-) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.tag_nav.selected_item().cloned() else {
-        return vec![];
-    };
-    match item {
-        BrowseItem::Genre { key, .. } => {
-            vec![
-                MillerAction::LoadGenreAlbumsForMiller {
-                    genre_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            if let Some(col) = state.tag_nav.focused()
-                && col.grouped_by_album()
-                && let Some(new_col) =
+            if (category == BrowseCategory::Playlists || category.is_tag_section())
+                && let Some(child) =
                     crate::app::handlers::helpers::drill_grouped_album(col, col.selected_index)
             {
-                state.tag_nav.push_column(new_col);
+                nav.push_column(child);
                 return vec![];
             }
             state.library.selected_album_title = title;
-            vec![
+            if category.is_tag_section() {
                 MillerAction::LoadGenreTracksForMiller {
                     album_key: key,
                     replace_child,
                 }
-                .into(),
-            ]
-        }
-        BrowseItem::Track { .. } => {
-            // See artist drill helper — passive viewer; opens
-            // without taking focus, second drill enters the pane.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
             } else {
-                vec![]
-            }
-        }
-        _ => vec![],
-    }
-}
-
-/// Drill action for the currently-selected playlist_nav row.
-pub(crate) fn drill_actions_for_focused_playlist_item(
-    state: &mut AppState,
-    replace_child: bool,
-) -> Vec<Action> {
-    use crate::app::state::BrowseItem;
-    let Some(item) = state.playlist_nav.selected_item().cloned() else {
-        return vec![];
-    };
-    match item {
-        BrowseItem::Playlist { key, .. } => {
-            vec![
-                MillerAction::LoadPlaylistTracksForMiller {
-                    playlist_key: key,
-                    replace_child,
-                }
-                .into(),
-            ]
-        }
-        BrowseItem::Album { key, title, .. } => {
-            if let Some(col) = state.playlist_nav.focused()
-                && col.grouped_by_album()
-                && let Some(new_col) =
-                    crate::app::handlers::helpers::drill_grouped_album(col, col.selected_index)
-            {
-                state.playlist_nav.push_column(new_col);
-                return vec![];
-            }
-            state.library.selected_album_title = title;
-            vec![
                 MillerAction::LoadAlbumTracksForMiller {
                     album_key: key,
                     replace_child,
                 }
-                .into(),
-            ]
+            }
+            .into()
         }
         BrowseItem::Track { .. } => {
-            // See artist drill helper — passive viewer; opens
-            // without taking focus, second drill enters the pane.
-            if replace_child {
-                vec![]
-            } else if state.track_pane_open {
-                state.track_pane_focused = true;
-                state.track_pane_index = 0;
-                state.category_column_focused = false;
-                vec![]
-            } else if state.focused_track().is_some() {
-                vec![BrowseAction::OpenTrackDetails.into()]
+            if gesture == Drill::Click {
+                BrowseAction::OpenTrackDetails.into()
             } else {
-                vec![]
+                return drill_track(state, replace_child);
             }
         }
-        _ => vec![],
+        BrowseItem::Playlist { key, .. } => MillerAction::LoadPlaylistTracksForMiller {
+            playlist_key: key,
+            replace_child,
+        }
+        .into(),
+        BrowseItem::Genre { key, .. } => MillerAction::LoadGenreAlbumsForMiller {
+            genre_key: key,
+            replace_child,
+        }
+        .into(),
+        BrowseItem::AllTracks { scope, .. } => match scope {
+            AllTracksScope::Library => {
+                state.library.selected_album_title = "All Tracks".into();
+                MillerAction::LoadAllLibraryTracksForMiller { replace_child }
+            }
+            AllTracksScope::AllCompilations => {
+                state.library.selected_album_title = "All Tracks".into();
+                MillerAction::LoadAllCompilationTracksForMiller { replace_child }
+            }
+            AllTracksScope::CompilationsByArtist {
+                artist_key,
+                artist_name,
+            } => MillerAction::LoadCompilationAllTracksForMiller {
+                artist_key,
+                artist_name,
+                replace_child,
+            },
+            AllTracksScope::Artist {
+                artist_key,
+                artist_name,
+            } => {
+                state.library.selected_album_title = format!("All tracks by {artist_name}");
+                MillerAction::LoadArtistAllTracksForMiller {
+                    artist_key,
+                    replace_child,
+                }
+            }
+        }
+        .into(),
+        BrowseItem::AllArtists => MillerAction::LoadAllAlbumsForMiller { replace_child }.into(),
+        BrowseItem::Compilations => {
+            MillerAction::LoadCompilationsForMiller { replace_child }.into()
+        }
+        BrowseItem::Appearances { artist_key } => MillerAction::LoadAppearancesForMiller {
+            artist_key,
+            replace_child,
+        }
+        .into(),
+        BrowseItem::CompilationTracks {
+            artist_key,
+            artist_name,
+        } => MillerAction::LoadCompilationAlbumsForMiller {
+            artist_key,
+            artist_name,
+            replace_child,
+        }
+        .into(),
+        BrowseItem::ArtistInfo {
+            artist_key,
+            artist_name,
+            ..
+        } => {
+            if gesture == Drill::FollowSelection {
+                return vec![];
+            }
+            crate::app::action::SearchAction::ShowArtistInfo {
+                artist_key,
+                artist_name,
+            }
+            .into()
+        }
+    };
+    vec![action]
+}
+
+/// Explicit drill opens the passive track pane, then moves focus into it.
+fn drill_track(state: &mut AppState, replace_child: bool) -> Vec<Action> {
+    if !replace_child {
+        if state.track_pane_open {
+            state.track_pane_focused = true;
+            state.track_pane_index = 0;
+            state.category_column_focused = false;
+        } else if state.focused_track().is_some() {
+            return vec![BrowseAction::OpenTrackDetails.into()];
+        }
     }
+    vec![]
 }
 
 /// Update the column's selected_index for the filter's target category/column.
@@ -633,86 +321,90 @@ pub fn update_filter_column_selection(state: &mut AppState, item_idx: usize) {
     let category = state.list_filter.category;
     let column = state.list_filter.column;
 
-    match category {
-        BrowseCategory::Library => {
-            if let Some(col) = state.artist_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
+    if category == BrowseCategory::Folders {
+        if let Some(col) = state
+            .folder_state
+            .as_mut()
+            .and_then(|nav| nav.columns.get_mut(column))
+            && item_idx < col.items.len()
+        {
+            col.selected_index = item_idx;
         }
-        BrowseCategory::Playlists => {
-            if let Some(col) = state.playlist_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
-        }
-        BrowseCategory::Folders => {
-            if let Some(ref mut folder_state) = state.folder_state
-                && let Some(col) = folder_state.columns.get_mut(column)
-            {
-                col.selected_index = item_idx;
-            }
-        }
-        cat if cat.is_tag_section() => {
-            if let Some(col) = state.tag_nav.columns.get_mut(column) {
-                col.selected_index = item_idx;
-            }
-        }
-        _ => {}
+    } else if let Some(col) = state
+        .navigation_for_category_mut(category)
+        .and_then(|nav| nav.columns.get_mut(column))
+        && item_idx < col.items.len()
+    {
+        col.selected_index = item_idx;
     }
 }
 
-/// Truncate columns to the right of the filter's target column and move focus there.
-/// Call this when the filter query or selection changes to remove stale drill-down columns.
+/// Commit the row visible in the filter. Enter during a pending or empty search
+/// must leave the query available for editing.
+pub(crate) fn confirm_filter(state: &mut AppState) -> Vec<Action> {
+    let filter = &state.list_filter;
+    let category = filter.category;
+    if !filter.active || category != state.browse_category {
+        return vec![];
+    }
+    let column = filter.column;
+    let selection = if category == BrowseCategory::Folders {
+        state
+            .folder_state
+            .as_ref()
+            .and_then(|n| n.columns.get(column))
+            .map(|c| (c.selected_index, c.items.len()))
+    } else {
+        state
+            .browse_nav()
+            .and_then(|n| n.columns.get(column))
+            .map(|c| (c.selected_index, c.items.len()))
+    };
+    let Some((current, len)) = selection else {
+        return vec![];
+    };
+    let index = match &filter.results {
+        Some(results) => results.matched_indices.get(filter.selected).copied(),
+        None if filter.query.is_empty() => Some(current),
+        None => None,
+    };
+    let Some(index) = index.filter(|i| *i < len) else {
+        return vec![];
+    };
+    update_filter_column_selection(state, index);
+    truncate_filter_right_columns(state);
+    state.list_filter.deactivate();
+    state.miller_scroll_manual = false;
+    state.category_column_focused = false;
+    state.alphabet_strip_focused = false;
+    state.track_pane_focused = false;
+    get_filter_drilldown_actions(state)
+}
+
+/// Close children only if the filter's column still exists.
 pub fn truncate_filter_right_columns(state: &mut AppState) {
-    let column = state.list_filter.column;
-
-    match state.list_filter.category {
-        BrowseCategory::Library => {
-            state.artist_nav.columns.truncate(column + 1);
-            state.artist_nav.focused_column = column;
+    let category = state.list_filter.category;
+    let index = state.list_filter.column;
+    if category == BrowseCategory::Folders {
+        if let Some(nav) = state.folder_state.as_mut()
+            && index < nav.columns.len()
+        {
+            nav.focused_column = index;
+            nav.truncate_right();
         }
-        BrowseCategory::Playlists => {
-            state.playlist_nav.columns.truncate(column + 1);
-            state.playlist_nav.focused_column = column;
-        }
-        BrowseCategory::Folders => {
-            if let Some(ref mut fs) = state.folder_state {
-                fs.columns.truncate(column + 1);
-                fs.focused_column = column;
-            }
-        }
-        cat if cat.is_tag_section() => {
-            state.tag_nav.columns.truncate(column + 1);
-            state.tag_nav.focused_column = column;
-        }
-        _ => {}
+    } else if let Some(nav) = state.navigation_for_category_mut(category)
+        && index < nav.columns.len()
+    {
+        nav.focused_column = index;
+        nav.truncate_right();
     }
 }
 
-/// Get the drill-down actions for the selected filtered item.
-/// This simulates pressing Enter on the selected item to drill into it.
+/// A confirmed filter result opens the selected item's destination.
 pub fn get_filter_drilldown_actions(state: &mut AppState) -> Vec<Action> {
-    let category = state.list_filter.category;
-
-    // Bypass `handle_*_browse_keys` and call the per-category drill
-    // helpers directly. The wrapping `handle_*_browse_keys` paths
-    // run extra logic — `intercept_play_row` (so a synthetic
-    // play-row column absorbs Enter as "play whole album"),
-    // `had_open_dependent` (auto-drill bookkeeping for active
-    // child columns), Backspace/Left back-out, alphabet jumps —
-    // none of which apply to "the user just confirmed a filter
-    // match". Skipping the wrapper guarantees Filter + Enter
-    // produces exactly the drill action the highlighted row's
-    // type calls for, regardless of cursor state.
-    //
-    // Folders still routes through `handle_folder_browse_keys`
-    // because its drill logic lives inline in that function
-    // rather than in a standalone helper.
-    match category {
-        BrowseCategory::Library => drill_actions_for_focused_artist_item(state, true, false),
-        BrowseCategory::Playlists => drill_actions_for_focused_playlist_item(state, false),
-        cat if cat.is_tag_section() => drill_actions_for_focused_genre_item(state, false),
+    match state.list_filter.category {
         BrowseCategory::Folders => enter_folder(state),
-        _ => vec![],
+        category => drill_selection(state, category, Drill::Enter),
     }
 }
 

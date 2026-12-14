@@ -84,7 +84,11 @@ pub(super) fn control_icon(control: &super::catalog::Control) -> Option<Glyph> {
                 QueueAction::PlayAlbumNow { .. }
                 | QueueAction::PlayPlaylistNow { .. }
                 | QueueAction::PlayTrack(_)
-                | QueueAction::PlayTracksNow(_),
+                | QueueAction::PlayTracksNow(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Now,
+                    ..
+                },
             ),
         ]
         | [
@@ -94,6 +98,10 @@ pub(super) fn control_icon(control: &super::catalog::Control) -> Option<Glyph> {
             Action::Queue(
                 QueueAction::EnqueueAlbum { .. }
                 | QueueAction::EnqueueTrack(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::End,
+                    ..
+                }
                 | QueueAction::TracksLoaded {
                     intent: QueueLoadIntent::Append { .. },
                     ..
@@ -101,7 +109,14 @@ pub(super) fn control_icon(control: &super::catalog::Control) -> Option<Glyph> {
             ),
         ] => Some(Glyph::Plus),
         [
-            Action::Queue(QueueAction::EnqueueAlbumNext { .. } | QueueAction::EnqueueTracksNext(_)),
+            Action::Queue(
+                QueueAction::EnqueueAlbumNext { .. }
+                | QueueAction::EnqueueTracksNext(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Next,
+                    ..
+                },
+            ),
         ] => Some(Glyph::ListStart),
         [Action::Source(crate::app::sources::SourceAction::Navidrome(action))] => {
             match action.as_ref() {
@@ -176,6 +191,7 @@ fn playback_menu(
 /// Report the range laid out by the stock list, never its measurement callbacks.
 /// UniformList also calls its row renderer with 0..1 to measure row geometry.
 struct ColumnViewport {
+    compact_rows: usize,
     page_scroll: Option<ScrollHandle>,
     owner: WeakEntity<Desktop>,
     column: usize,
@@ -199,6 +215,8 @@ impl UniformListDecoration for ColumnViewport {
             range.start = (to_row(viewport.top()).floor().max(0.) as usize).min(item_count);
             range.end = (to_row(viewport.bottom()).ceil().max(0.) as usize).min(item_count);
         }
+        range.start += self.compact_rows;
+        range.end += self.compact_rows;
         let animate_grid = self.grid.columns > 1 && !cx.reduce_motion();
         let _ = self.owner.update(cx, |this, cx| {
             if let Some(column) = this.snapshot.columns.get(self.column) {
@@ -207,11 +225,8 @@ impl UniformListDecoration for ColumnViewport {
                 let anchor = self.grid.start(band);
                 let now = std::time::Instant::now();
                 let width = f32::from(bounds.size.width);
-                let columns = if column.grid_artwork_size == 0 {
-                    super::filter::columns_for_width(width)
-                } else {
-                    ((width / (64. + column.grid_cover_size())) as usize).max(1)
-                };
+                let columns =
+                    crate::app::view_options::artwork_grid_columns(width, column.grid_artwork_size);
                 let layout = this.grid_layouts.entry(column.identity.clone());
                 let (changed, pending, columns) = match layout {
                     std::collections::hash_map::Entry::Vacant(entry) => (
@@ -272,19 +287,31 @@ impl UniformListDecoration for ColumnViewport {
                 // Center with the measured list geometry.
                 let maximum = (row_height * item_count - bounds.size.height).max(px(0.));
                 let minimum = px(0.);
-                let centered = row_height * this.grid(&this.snapshot, self.column).band(row)
+                let centered = row_height * self.grid.band(row).saturating_sub(self.compact_rows)
                     + row_height / 2.
                     - bounds.size.height / 2.;
                 let top = centered.max(minimum).min(maximum);
                 if let Some(page) = &self.page_scroll {
                     let viewport = window.content_mask().bounds;
-                    let center = bounds.top()
-                        + row_height
-                            * (this.grid(&this.snapshot, self.column).band(row) as f32 + 0.5);
+                    let band = self.grid.band(row);
+                    let (top, height) = if band < self.compact_rows {
+                        (
+                            bounds.top()
+                                - px(4.)
+                                - px(column.navigation_row_height())
+                                    * (self.compact_rows - band) as f32,
+                            px(column.navigation_row_height()),
+                        )
+                    } else {
+                        (
+                            bounds.top() + row_height * (band - self.compact_rows) as f32,
+                            row_height,
+                        )
+                    };
+                    let center = top + height / 2.;
                     let adjustment = if this.snapshot.navigation_origin == browser::Origin::Keyboard
                     {
-                        let top = center - row_height / 2.;
-                        let bottom = center + row_height / 2.;
+                        let bottom = top + height;
                         if top < viewport.top() {
                             viewport.top() - top
                         } else {
@@ -378,9 +405,9 @@ pub(super) fn breadcrumb_items(snapshot: &Snapshot) -> Vec<(String, Option<usize
 impl Desktop {
     fn drop_on_playlist(&mut self, drag: &PlaylistDrag, key: String, cx: &mut Context<Self>) {
         if self.engine.commands.try_send(drag.add_to(key)).is_err() {
-            self.snapshot.status =
-                "Could not add to playlist. Restart Textamp and try again.".into();
+            self.snapshot.status = "Could not add to playlist. Restart Presa and try again.".into();
             self.snapshot.error = Some(self.snapshot.status.clone());
+            self.snapshot.retry_library = false;
             cx.notify();
         }
     }
@@ -405,7 +432,7 @@ impl Desktop {
                 let _ = this.engine.commands.try_send(Command::GuardedActions {
                     generation,
                     target: target.clone(),
-                    actions: control.actions_for(event.modifiers().alt, event.modifiers().shift),
+                    actions: control.actions_for(event.modifiers().alt),
                 });
             }))
     }
@@ -745,7 +772,6 @@ impl Desktop {
                         revision,
                         control: control_index,
                         option: event.modifiers().alt,
-                        shift: event.modifiers().shift,
                     });
                 }))
                 .map(|button| {
@@ -930,7 +956,7 @@ impl Desktop {
                 .into_any_element()
         };
         let body = if self.snapshot.sheet_browser {
-            use gpui::AnimationExt;
+            use ::gpui::AnimationExt;
             let page = if !drilled {
                 "root"
             } else if self.snapshot.sheet_shows_inspector() {
@@ -974,6 +1000,7 @@ impl Desktop {
             .child(
                 div()
                     .h(super::theme::COLUMN_HEADER_HEIGHT)
+                    .bg(super::theme::column_header_background(cx))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -987,9 +1014,16 @@ impl Desktop {
                             .xsmall()
                             .w(px(30.))
                             .h(px(30.))
-                            .icon(Icon::new(Glyph::PanelLeft).size(px(20.)))
-                            .selected(self.sidebar_expanded())
-                            .when(self.sidebar_expanded(), |button| button.primary())
+                            .icon(
+                                Icon::default()
+                                    .data(
+                                        crate::ui::pane_icons::PaneIcon::sidebar(
+                                            self.sidebar_expanded(),
+                                        )
+                                        .svg(),
+                                    )
+                                    .size(px(20.)),
+                            )
                             .accessibility_label(if self.sidebar_expanded() {
                                 "Hide Sidebar"
                             } else {
@@ -1040,7 +1074,13 @@ impl Desktop {
         let sidebar_width = rail + (self.sidebar_width - rail) * sidebar_progress;
         let sidebar_owner = cx.entity().downgrade();
         let browser = if self.snapshot.sheet_browser {
-            div().into_any_element()
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .p(px(16.))
+                .child(super::about::themed_artwork("sheet-workspace-wordmark", cx))
+                .into_any_element()
         } else {
             self.library_content(false, window, cx)
         };
@@ -1394,7 +1434,8 @@ impl Desktop {
             } else {
                 grid.band(entry_count - 1) + 1
             };
-            let content_rows = bands + usize::from(column_snapshot.album_info);
+            let compact_rows = super::filter::compact_rows(&self.snapshot, index);
+            let content_rows = bands - compact_rows + usize::from(column_snapshot.album_info);
             let content_overflows =
                 px(content_rows as f32 * column_snapshot.row_height()) > viewport;
             let shared_scroll =
@@ -1411,15 +1452,16 @@ impl Desktop {
                 .read(cx)
                 .clone();
             let size = if shared_scroll {
-                bands
+                bands - compact_rows
             } else {
-                bands.max(slots)
+                (bands - compact_rows).max(slots)
             } + super::filter::header_count(&self.snapshot, index);
             let list = uniform_list(("column-list", index), size, move |range, window, cx| {
                 owner
                     .update(cx, |this, cx| {
                         range
-                            .map(|row| {
+                            .map(|band| {
+                                let row = band + compact_rows;
                                 if grid.columns > 1 && row >= grid.first {
                                     let start = grid.start(row);
                                     div()
@@ -1477,6 +1519,7 @@ impl Desktop {
                     .unwrap_or_default()
             })
             .with_decoration(ColumnViewport {
+                compact_rows,
                 page_scroll: shared_scroll.then(|| page_scroll.clone()),
                 owner: cx.entity().downgrade(),
                 column: index,
@@ -1526,15 +1569,23 @@ impl Desktop {
                         )
                     },
                 ));
-            let body = if column_snapshot.album_page.is_some()
-                || column_snapshot.artist_header.is_some()
-            {
-                let height = bands as f32 * column_snapshot.row_height() + 8.;
+            let compact_controls = (0..compact_rows)
+                .filter_map(|pos| {
+                    let raw = super::filter::row(&self.snapshot, index, pos)?;
+                    Some(self.browser_row(index, raw, Some(pos), window, cx))
+                })
+                .collect::<Vec<_>>();
+            let body = if shared_scroll {
+                let height = (bands - compact_rows) as f32 * column_snapshot.row_height() + 8.;
                 let tracks = div()
                     .flex_none()
                     .h(px(height))
                     .flex()
                     .child(body)
+                    .into_any_element();
+                let tracks = div()
+                    .children(compact_controls)
+                    .child(tracks)
                     .into_any_element();
                 let scroll = page_scroll;
                 if let Some((key, name, text)) = &column_snapshot.artist_header {
@@ -1616,13 +1667,12 @@ impl Desktop {
                                         })),
                                 ),
                         );
-                    div()
+                    let page = div()
                         .id(("artist-albums-page", index))
                         .debug_selector(move || format!("artist-page-{index}"))
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
-                        .vertical_scrollbar(&scroll)
                         .child(header)
                         .child(tracks)
                         .when(!column_snapshot.similar_artists.is_empty(), |page| {
@@ -1631,16 +1681,29 @@ impl Desktop {
                                     .child(div().px_2().py_2().child("Similar Artists"))
                                     .child(self.related_artist_grid(
                                         &column_snapshot.similar_artists,
-                                        self.grid_columns_for(&self.snapshot, index),
+                                        self.portrait_columns(index),
                                         cx,
                                     )),
                             )
-                        })
+                        });
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(page)
+                        .vertical_scrollbar(&scroll)
                         .into_any_element()
                 } else {
                     self.inspector(Some((index, tracks)), scroll, cx)
                         .into_any_element()
                 }
+            } else if compact_rows > 0 {
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .children(compact_controls)
+                    .child(body)
+                    .into_any_element()
             } else {
                 body.into_any_element()
             };
@@ -1701,6 +1764,7 @@ impl Desktop {
                                             .on_click(cx.listener(move |this, _, _, _| {
                                                 let _ = this.engine.commands.try_send(
                                                     Command::JumpLetter {
+                                                        keyboard: false,
                                                         generation,
                                                         column: index,
                                                         identity: identity.clone(),
@@ -1731,7 +1795,7 @@ impl Desktop {
                         .justify_between()
                         .gap_2()
                         .px_3()
-                        .bg(cx.theme().muted.opacity(0.35))
+                        .bg(crate::desktop::theme::column_header_background(cx))
                         .when(
                             self.snapshot.theme != crate::app::theme::ThemeName::BrushedAluminum,
                             |header| {
@@ -1965,9 +2029,10 @@ impl Desktop {
                     .child(details),
             );
         }
-        let body = if self.snapshot.preview.is_none()
-            && self.snapshot.loading.is_none()
-            && (count == 0 || self.snapshot.columns.iter().all(|c| c.rows.is_empty()))
+        let body = if panel_count == 0
+            || (self.snapshot.preview.is_none()
+                && self.snapshot.loading.is_none()
+                && self.snapshot.columns.iter().all(|c| c.rows.is_empty()))
         {
             let message = if self.snapshot.libraries.is_empty() {
                 Some((
@@ -1980,56 +2045,56 @@ impl Desktop {
                     "Choose a track in your library to start listening.",
                 ))
             } else {
-                self.snapshot
-                    .error
-                    .as_deref()
+                self.library_error_in_body()
+                    .then_some(self.snapshot.error.as_deref())
+                    .flatten()
                     .map(|error| ("Could not load this view", error))
             };
-            let media = div().debug_selector(|| "library-empty-state".into());
-            let header =
-                if let Some((title, description)) = message {
-                    EmptyHeader::new()
-                        .media(EmptyMedia::new().child(media.child(Icon::new(Glyph::LibraryBig))))
-                        .title(EmptyTitle::new().child(title))
-                        .description(EmptyDescription::new().child(description.to_owned()))
-                } else {
-                    EmptyHeader::new()
-                        .max_w(px(660.))
-                        .media(
-                            EmptyMedia::new().w_full().child(
-                                media.w_full().h(px(128.)).flex().child(
-                                    super::about::themed_artwork("library-empty-wordmark", cx),
-                                ),
-                            ),
-                        )
-                        .description(
-                            EmptyDescription::new()
-                                .child("“Why be bleak when you can be Blake?” — john balance"),
-                        )
-                };
-            EmptyState::new()
-                .header(header)
-                .when(
-                    !self.snapshot.libraries.is_empty() && self.snapshot.error.is_some(),
-                    |empty| {
-                        empty.child(
-                            Button::new("retry-library")
-                                .debug_selector(|| "retry-library".into())
-                                .label("Retry")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.command(PaletteCommandKind::Refresh)
-                                })),
-                        )
-                    },
-                )
-                .when(self.snapshot.libraries.is_empty(), |empty| {
-                    empty.child(
-                        Button::new("empty-settings")
-                            .label("Open Settings")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+            if let Some((title, description)) = message {
+                let header = EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new().child(
+                            div()
+                                .debug_selector(|| "library-empty-state".into())
+                                .child(Icon::new(Glyph::LibraryBig)),
+                        ),
                     )
-                })
-                .into_any_element()
+                    .title(EmptyTitle::new().child(title))
+                    .description(EmptyDescription::new().child(description.to_owned()));
+                EmptyState::new()
+                    .header(header)
+                    .when(
+                        !self.snapshot.libraries.is_empty() && self.snapshot.retry_library,
+                        |empty| {
+                            empty.child(
+                                Button::new("retry-library")
+                                    .debug_selector(|| "retry-library".into())
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.command(PaletteCommandKind::Refresh)
+                                    })),
+                            )
+                        },
+                    )
+                    .when(self.snapshot.libraries.is_empty(), |empty| {
+                        empty.child(
+                            Button::new("empty-settings")
+                                .label("Open Settings")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .child(super::about::themed_artwork("library-empty-wordmark", cx))
+                    .into_any_element()
+            }
         } else {
             div()
                 .size_full()
@@ -2135,13 +2200,29 @@ impl Desktop {
             .into_any_element()
     }
 
+    fn library_error_in_body(&self) -> bool {
+        self.snapshot.retry_library
+            && !self.snapshot.libraries.is_empty()
+            && self.snapshot.section != "Queue"
+            && self.snapshot.preview.is_none()
+            && self.snapshot.loading.is_none()
+            && self
+                .snapshot
+                .columns
+                .iter()
+                .all(|column| column.rows.is_empty())
+    }
+
     pub(super) fn status_strip(
         &mut self,
         integrated: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let error = self.snapshot.error.is_some();
-        let message = if self.snapshot.error.is_none() && self.snapshot.loading.is_some() {
+        let error_in_body = self.library_error_in_body();
+        let error = self.snapshot.error.is_some() && !error_in_body;
+        let message = if error_in_body {
+            String::new()
+        } else if self.snapshot.error.is_none() && self.snapshot.loading.is_some() {
             self.snapshot.loading.clone().unwrap_or_default()
         } else if self.snapshot.status.is_empty() {
             self.snapshot.loading.clone().unwrap_or_else(|| {
@@ -2219,6 +2300,28 @@ impl Desktop {
                                 String::new()
                             }),
                     )
+                    .when(error && self.snapshot.retry_library, |row| {
+                        let generation = self.snapshot.generation;
+                        row.child(
+                            Button::new("retry-status-library")
+                                .debug_selector(|| "retry-status-library".into())
+                                .label("Retry")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ =
+                                        this.engine.commands.try_send(Command::GuardedActions {
+                                            generation,
+                                            target: None,
+                                            actions: vec![
+                                                crate::app::action::SystemAction::RefreshCategory(
+                                                    crate::app::state::RefreshCategory::Artists,
+                                                )
+                                                .into(),
+                                            ],
+                                        });
+                                })),
+                        )
+                    })
                     .when(error, |row| {
                         row.child(
                             Button::new("dismiss-status-error")
@@ -2336,7 +2439,7 @@ impl Desktop {
     }
 
     pub(super) fn browser_row(
-        &mut self,
+        &self,
         column: usize,
         row: usize,
         display_row: Option<usize>,
@@ -2388,7 +2491,13 @@ impl Desktop {
             caption
         };
         let queue_row = column == browser::PLAYER_QUEUE;
-        let row_height = if queue_row { 40. } else { data.row_height() };
+        let row_height = if queue_row {
+            40.
+        } else if matches!(item.kind, browser::Kind::Folder | browser::Kind::Info) {
+            data.navigation_row_height()
+        } else {
+            data.row_height()
+        };
         let cover_size = if queue_row {
             32.
         } else if data.album_grid {
@@ -2561,7 +2670,7 @@ impl Desktop {
                 if item.kind == browser::Kind::Artist
                     && self.snapshot.ghost_artist.as_ref() == Some(&item.key)
                 {
-                    format!("{} · Compilation-only artist", item.title)
+                    format!("{} · Compilation-only or guest artist", item.title)
                 } else if is_playing {
                     format!("{} · Now Playing", item.title)
                 } else {
@@ -2598,7 +2707,7 @@ impl Desktop {
                                 .debug_selector(move || format!("playlist-checkbox-{column}-{row}"))
                                 .accessibility_label(item.title.clone())
                                 .checked(checked)
-                                .mixed(data.partial_albums.contains(&row))
+                                .indeterminate(data.partial_albums.contains(&row))
                                 .on_change({
                                     let target = target.clone();
                                     let commands = self.engine.commands.clone();
@@ -2887,12 +2996,12 @@ impl Desktop {
                             .separator();
                     }
                     if column == browser::PLAYER_QUEUE {
-                        for label in ["Remove Above", "Remove Below"] {
+                        for (label, above) in [("Remove Above", true), ("Remove Below", false)] {
                             menu = menu.menu(
                                 label,
                                 Box::new(TrackContextCommand {
                                     target: target.clone(),
-                                    label: label.into(),
+                                    action: TrackMenuAction::RemoveSide { above },
                                 }),
                             );
                         }
@@ -2920,7 +3029,7 @@ impl Desktop {
                                     },
                                     Box::new(TrackContextCommand {
                                         target: target.clone(),
-                                        label: entry.label.clone(),
+                                        action: TrackMenuAction::Track(entry.kind.clone()),
                                     }),
                                 );
                             }
@@ -2995,6 +3104,14 @@ impl Desktop {
                 .into_any_element()
             })
             .into_any_element()
+    }
+
+    fn portrait_columns(&self, index: usize) -> usize {
+        self.grid_layouts
+            .get(&self.snapshot.columns[index].identity)
+            .map_or(2, |layout| {
+                super::filter::columns_for_width(f32::from(layout.width))
+            })
     }
 
     fn related_artist_grid(
@@ -3135,7 +3252,10 @@ impl Desktop {
         for (index, (label, value)) in preview
             .rows
             .iter()
-            .filter(|(label, value)| !(label == "Artist" && value == &preview.subtitle))
+            .filter(|(label, value)| {
+                preview.kind == super::catalog::PreviewKind::Track
+                    || !(label == "Artist" && value == &preview.subtitle)
+            })
             .enumerate()
         {
             if index > 0 {
@@ -3144,10 +3264,13 @@ impl Desktop {
             if let Some(track) = preview
                 .track
                 .as_ref()
-                .filter(|_| label == "Artist" || label == "Album")
+                .filter(|_| matches!(label.as_str(), "Artist" | "Album Artist" | "Album"))
             {
-                let track = track.clone();
-                let artist = label == "Artist";
+                let mut track = track.clone();
+                let artist = label != "Album";
+                if artist {
+                    track.original_title = Some(value.clone());
+                }
                 details = details.item(
                     label.clone(),
                     Button::new(("detail-link", index))
@@ -3237,7 +3360,7 @@ impl Desktop {
                     .justify_between()
                     .gap_2()
                     .px_3()
-                    .bg(cx.theme().muted.opacity(0.35))
+                    .bg(crate::desktop::theme::column_header_background(cx))
                     .when(
                         self.snapshot.theme != crate::app::theme::ThemeName::BrushedAluminum,
                         |header| header.border_b_1().border_color(cx.theme().border),
@@ -3253,7 +3376,7 @@ impl Desktop {
                         Some(Button::new(("details-header-action",index)).debug_selector(move || format!("details-control-{index}")).ghost().xsmall()
                             .map(|button| match control.search_provider { Some(provider) => button.child(super::provider_logo(provider)), None => button.icon(Icon::new(glyph)) }).accessibility_label(control.label.clone()).map(|button| { let mut button = button; gpui_kit::InteractiveElement::interactivity(&mut button).tooltip(control.tooltip()); button })
                             .on_click(cx.listener(move |this,event: &ClickEvent,_,_| {
-                                let _=this.engine.commands.try_send(Command::GuardedActions {generation,target:target.clone(),actions:control.actions_for(event.modifiers().alt, event.modifiers().shift)});
+                                let _=this.engine.commands.try_send(Command::GuardedActions {generation,target:target.clone(),actions:control.actions_for(event.modifiers().alt)});
                             })).map(|button| playback_menu(button, &menu_control, self.engine.commands.clone(), generation, menu_target)))
                     }))
                     .child(
@@ -3325,7 +3448,7 @@ impl Desktop {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
-                            .child(
+                            .when(preview.kind != super::catalog::PreviewKind::Track, |heading| heading.child(
                                 div()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(if let Some(track) = preview.track.clone().filter(|_|!preview.subtitle.is_empty()) {
@@ -3333,7 +3456,7 @@ impl Desktop {
                                             .child(div().flex_1().text_left().hover(|style|style.text_decoration_1()).child(preview.subtitle.clone()))
                                             .on_click(cx.listener(move |this,_,_,_|this.command(PaletteCommandKind::JumpToArtist(Box::new(track.clone()))))).into_any_element()
                                     }else{div().child(preview.subtitle.clone()).into_any_element()}),
-                            ),
+                            )),
                     )
                     .when_some(inline, |pane, index| {
                         let mut notes = div().w_8();
@@ -3429,7 +3552,7 @@ impl Desktop {
                                         let control=super::catalog::compact_controls(controls).remove(0);
                                         let click_control=control.clone();
                                         Button::new(("play-similar",index)).ghost().small().icon(Icon::new(Glyph::Play)).tooltip(if albums {"Play Album"} else {"Play Track"}).on_click(move|event: &ClickEvent,_,_| {
-                                            let _=commands.try_send(Command::GuardedActions{generation,target:None,actions:click_control.actions_for(event.modifiers().alt,false)});
+                                            let _=commands.try_send(Command::GuardedActions{generation,target:None,actions:click_control.actions_for(event.modifiers().alt)});
                                         }).map(|button|playback_menu(button,&control,menu_commands,generation,None))
                                     })
                                     .on_click(cx.listener(move |this,_,_,_| {
@@ -3443,7 +3566,7 @@ impl Desktop {
                     })
                     .when_some(preview.related_artists.filter(|artists|inline.is_none() || !artists.is_empty()), |view, artists| {
                         view.child(div().font_weight(FontWeight::SEMIBOLD).child(if inline.is_some() {"Similar Artists"} else {"Related Artists"}))
-                            .child(self.related_artist_grid(&artists, recommendation_columns,cx))
+                            .child(self.related_artist_grid(&artists, inline.map_or(2, |index| self.portrait_columns(index)),cx))
                     }),
             )
     }
@@ -3659,7 +3782,7 @@ impl Desktop {
                     .text_size(px(10.))
                     .text_color(card_secondary)
                     .track_focus(&self.seek_focus)
-                    .key_context("TextampSlider")
+                    .key_context("PresaSlider")
                     .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         this.seek_focus.focus(window, cx);
                     }))
@@ -3782,7 +3905,7 @@ impl Desktop {
                                 entry.label.clone(),
                                 Box::new(TrackContextCommand {
                                     target: target.clone(),
-                                    label: entry.label.clone(),
+                                    action: TrackMenuAction::Track(entry.kind.clone()),
                                 }),
                             );
                         }
@@ -3828,191 +3951,202 @@ impl Desktop {
                     .flex_auto()
                     .min_w(px(if dense_controls { 204. } else { 260. }))
                     .flex()
-                    .items_center()
-                    .gap_0()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .id("transport-more-hit")
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(more),
-                    )
-                    .child(
-                        div()
-                            .id("transport-lyrics-hit")
-                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap_0()
+                            .w_full()
                             .child(
-                                Button::new("transport-lyrics")
-                                    .ghost()
-                                    .small()
-                                    .when(dense_controls, |button| button.w(px(24.)))
-                                    .icon(Icon::new(Glyph::MessageSquareQuote))
-                                    .selected(lyrics_surface.is_some())
-                                    .when(lyrics_surface.is_some(), |button| button.primary())
-                                    .disabled(
-                                        lyrics_surface.is_none()
-                                            && !self.snapshot.player.lyrics_available,
+                                div()
+                                    .id("transport-more-hit")
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(more),
+                            )
+                            .child(
+                                div()
+                                    .id("transport-volume")
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .debug_selector(|| "transport-volume".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .track_focus(&self.volume_focus)
+                                    .key_context("PresaSlider")
+                                    .capture_any_mouse_down(cx.listener(
+                                        |this, _: &MouseDownEvent, window, cx| {
+                                            this.volume_focus.focus(window, cx);
+                                        },
+                                    ))
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            let action = match event.keystroke.key.as_str() {
+                                                "up" | "down"
+                                                    if event.keystroke.modifiers
+                                                        == Modifiers::default() =>
+                                                {
+                                                    this.pane_focus.step(
+                                                        event.keystroke.key == "up",
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                "left" if this.volume_focus.is_focused(window) => {
+                                                    Some(PlaybackAction::VolumeDown)
+                                                }
+                                                "right" if this.volume_focus.is_focused(window) => {
+                                                    Some(PlaybackAction::VolumeUp)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(action) = action {
+                                                let _ = this
+                                                    .engine
+                                                    .commands
+                                                    .try_send(Command::Action(action.into()));
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        Button::new("transport-mute")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(if self.snapshot.muted {
+                                                Glyph::VolumeX
+                                            } else {
+                                                Glyph::Volume2
+                                            }))
+                                            .selected(self.snapshot.muted)
+                                            .when(self.snapshot.muted, |button| button.primary())
+                                            .accessibility_label(if self.snapshot.muted {
+                                                "Unmute"
+                                            } else {
+                                                "Mute"
+                                            })
+                                            .tooltip(if self.snapshot.muted {
+                                                "Unmute"
+                                            } else {
+                                                "Mute"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                let _ =
+                                                    this.engine.commands.try_send(Command::Action(
+                                                        PlaybackAction::ToggleMute.into(),
+                                                    ));
+                                            })),
                                     )
-                                    .accessibility_label("Lyrics")
-                                    .tooltip("Lyrics")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.tool_windows.get("Lyrics").is_some_and(|w| {
-                                            w.update(cx, |_, window, _| window.activate_window())
-                                                .is_ok()
-                                        }) {
-                                            return;
-                                        }
-                                        this.detached_lyrics = true;
-                                        let _ = this.engine.commands.try_send(Command::Action(
-                                            PlaybackAction::ShowLyrics.into(),
-                                        ));
-                                    })),
+                                    .child(div().flex_1().min_w_0().child(
+                                        Slider::new(&self.volume_slider).accessibility_label(
+                                            if self.snapshot.muted {
+                                                "Volume — Muted"
+                                            } else {
+                                                "Volume"
+                                            },
+                                        ),
+                                    )),
                             ),
                     )
                     .child(
-                        Button::new("transport-favorite")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(Glyph::Heart))
-                            .selected(self.snapshot.player.favorite == Some(true))
-                            .disabled(self.snapshot.player.favorite.is_none())
-                            .tooltip(if self.snapshot.player.favorite == Some(true) {
-                                "Unfavorite Track"
-                            } else {
-                                "Favorite Track"
-                            })
-                            .accessibility_label("Toggle Track Favorite")
-                            .on_click({
-                                let media_id = self.snapshot.player.media_id;
-                                let starred = self.snapshot.player.favorite == Some(false);
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.engine.commands.try_send(Command::Action(
-                                        NavAction::Command(FavoriteCommand::StarPlaying {
-                                            media_id,
-                                            starred,
-                                        })
-                                        .into(),
-                                    ));
-                                })
-                            }),
-                    )
-                    .children(
-                        [
-                            ("toggle-visualizer", "Visualizer", Glyph::AudioWaveform),
-                            ("track-info", "Track Info", Glyph::Info),
-                            ("track-similar", "Show Similar", Glyph::Network),
-                        ]
-                        .into_iter()
-                        .map(|(id, label, icon)| {
-                            Button::new(id)
-                                .debug_selector(move || id.into())
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(icon))
-                                .tooltip(label)
-                                .accessibility_label(label)
-                                .disabled(
-                                    self.snapshot.player.track.is_none()
-                                        || (id == "track-similar"
-                                            && !self.snapshot.player.similar_available),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_player_tool(label, cx);
-                                }))
-                        }),
-                    )
-                    .child(
                         div()
-                            .id("transport-volume")
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .debug_selector(|| "transport-volume".into())
-                            .w(px(if dense_controls {
-                                66.
-                            } else if compact_controls {
-                                84.
-                            } else {
-                                112.
-                            }))
-                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .track_focus(&self.volume_focus)
-                            .key_context("TextampSlider")
-                            .capture_any_mouse_down(cx.listener(
-                                |this, _: &MouseDownEvent, window, cx| {
-                                    this.volume_focus.focus(window, cx);
-                                },
-                            ))
-                            .capture_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, window, cx| {
-                                    let action = match event.keystroke.key.as_str() {
-                                        "up" | "down"
-                                            if event.keystroke.modifiers
-                                                == Modifiers::default() =>
-                                        {
-                                            this.pane_focus.step(
-                                                event.keystroke.key == "up",
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        "left" if this.volume_focus.is_focused(window) => {
-                                            Some(PlaybackAction::VolumeDown)
-                                        }
-                                        "right" if this.volume_focus.is_focused(window) => {
-                                            Some(PlaybackAction::VolumeUp)
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(action) = action {
-                                        let _ = this
-                                            .engine
-                                            .commands
-                                            .try_send(Command::Action(action.into()));
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
+                            .w_full()
+                            .justify_between()
                             .child(
-                                Button::new("transport-mute")
+                                Button::new("transport-favorite")
                                     .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(if self.snapshot.muted {
-                                        Glyph::VolumeX
+                                    .small()
+                                    .icon(if self.snapshot.player.favorite == Some(true) {
+                                        Icon::default().data(include_bytes!(
+                                            "../../assets/icons/transport/heart-filled.svg"
+                                        ))
                                     } else {
-                                        Glyph::Volume2
-                                    }))
-                                    .selected(self.snapshot.muted)
-                                    .when(self.snapshot.muted, |button| button.primary())
-                                    .accessibility_label(if self.snapshot.muted {
-                                        "Unmute"
-                                    } else {
-                                        "Mute"
+                                        Icon::new(Glyph::Heart)
                                     })
-                                    .tooltip(if self.snapshot.muted {
-                                        "Unmute"
+                                    .selected(self.snapshot.player.favorite == Some(true))
+                                    .disabled(self.snapshot.player.favorite.is_none())
+                                    .tooltip(if self.snapshot.player.favorite == Some(true) {
+                                        "Unfavorite Track"
                                     } else {
-                                        "Mute"
+                                        "Favorite Track"
                                     })
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        let _ = this.engine.commands.try_send(Command::Action(
-                                            PlaybackAction::ToggleMute.into(),
-                                        ));
-                                    })),
+                                    .accessibility_label("Toggle Track Favorite")
+                                    .on_click({
+                                        let media_id = self.snapshot.player.media_id;
+                                        let starred = self.snapshot.player.favorite == Some(false);
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.engine.commands.try_send(Command::Action(
+                                                NavAction::Command(FavoriteCommand::StarPlaying {
+                                                    media_id,
+                                                    starred,
+                                                })
+                                                .into(),
+                                            ));
+                                        })
+                                    }),
                             )
-                            .child(div().flex_1().min_w_0().child(
-                                Slider::new(&self.volume_slider).accessibility_label(
-                                    if self.snapshot.muted {
-                                        "Volume — Muted"
-                                    } else {
-                                        "Volume"
-                                    },
-                                ),
-                            )),
+                            .child(
+                                div()
+                                    .id("transport-lyrics-hit")
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        Button::new("transport-lyrics")
+                                            .ghost()
+                                            .small()
+                                            .when(dense_controls, |button| button.w(px(24.)))
+                                            .icon(Icon::new(Glyph::MessageSquareQuote))
+                                            .selected(lyrics_surface.is_some())
+                                            .when(lyrics_surface.is_some(), |button| {
+                                                button.primary()
+                                            })
+                                            .disabled(
+                                                lyrics_surface.is_none()
+                                                    && !self.snapshot.player.lyrics_available,
+                                            )
+                                            .accessibility_label("Lyrics")
+                                            .tooltip("Lyrics")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                let _ =
+                                                    this.engine.commands.try_send(Command::Action(
+                                                        PlaybackAction::ShowLyrics.into(),
+                                                    ));
+                                            })),
+                                    ),
+                            )
+                            .children(
+                                [
+                                    ("track-info", "Track Info", Glyph::Info),
+                                    ("track-similar", "Show Similar", Glyph::Network),
+                                ]
+                                .into_iter()
+                                .map(|(id, label, icon)| {
+                                    Button::new(id)
+                                        .debug_selector(move || id.into())
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(icon))
+                                        .tooltip(label)
+                                        .accessibility_label(label)
+                                        .disabled(
+                                            self.snapshot.player.track.is_none()
+                                                || (id == "track-similar"
+                                                    && !self.snapshot.player.similar_available),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_player_tool(label, window, cx);
+                                        }))
+                                }),
+                            ),
                     ),
             );
         div()

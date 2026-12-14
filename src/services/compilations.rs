@@ -22,6 +22,9 @@ pub struct CompilationIndex {
     pub release_members: HashMap<String, Vec<String>>,
     /// Artists with compilation appearances but no ordinary albums.
     pub artist_keys: HashSet<String>,
+    /// Artists with guest credits and no ordinary release of their own.
+    #[serde(default)]
+    pub guest_only_keys: HashSet<String>,
     pub artist_map: HashMap<String, Vec<String>>,
     /// Ordinary albums on which the artist has a track credit but is not the album owner.
     #[serde(default)]
@@ -55,6 +58,35 @@ fn has_multiple_artists(track: &Track) -> bool {
             .take(2)
             .count()
             == 2
+}
+
+/// Structured credits take precedence over a composite display name. A semicolon
+/// separates names within either representation. Punctuation within a name is literal.
+pub(crate) fn recording_credits(track: &Track) -> impl Iterator<Item = &str> {
+    let primary = track.track_artist().trim();
+    track
+        .joint_artists
+        .is_empty()
+        .then_some(primary)
+        .into_iter()
+        .chain(track.joint_artists.iter().map(String::as_str))
+        .chain(
+            track
+                .credited_artists
+                .iter()
+                .map(String::as_str)
+                .filter(move |credit| {
+                    track.joint_artists.is_empty() || !credit.eq_ignore_ascii_case(primary)
+                }),
+        )
+        .flat_map(|credit| credit.split(';'))
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && !["Unknown Artist", "Various Artists", "Various"]
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p))
+        })
 }
 
 fn performer_name(track: &Track) -> Option<&str> {
@@ -111,6 +143,13 @@ pub(crate) fn order_release_tracks(tracks: &mut Vec<Track>) {
 }
 
 impl CompilationIndex {
+    pub fn excluded_artist(&self, key: &str) -> bool {
+        self.artist_keys.contains(key) || self.guest_only_keys.contains(key)
+    }
+    pub fn excluded_artists(&self) -> HashSet<String> {
+        &self.artist_keys | &self.guest_only_keys
+    }
+
     pub(crate) fn canonical_album<'a>(&'a self, key: &'a str) -> &'a str {
         self.complete_releases.get(key).map_or(key, String::as_str)
     }
@@ -195,7 +234,8 @@ impl CompilationIndex {
             if !track
                 .joint_artists
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(&artist.title))
+                .flat_map(|a| a.split(';'))
+                .any(|a| a.trim().eq_ignore_ascii_case(&artist.title))
                 && !primary
                     .split(';')
                     .any(|name| name.trim().eq_ignore_ascii_case(&artist.title))
@@ -301,9 +341,8 @@ impl ArtistIndex {
             .filter(|album| album.is_compilation_candidate())
             .map(|album| (album.rating_key.as_str(), Vec::new()))
             .collect();
-        let ordinary_albums: HashMap<_, _> = albums
+        let by_album: HashMap<_, _> = albums
             .iter()
-            .filter(|album| !album.is_compilation_candidate())
             .map(|album| (album.rating_key.as_str(), album))
             .collect();
         result.joint_artist_names = tracks
@@ -325,7 +364,7 @@ impl ArtistIndex {
                 t.joint_artists
                     .iter()
                     .chain(&t.credited_artists)
-                    .map(String::as_str)
+                    .flat_map(|name| name.split(';'))
             }))
         {
             result
@@ -340,7 +379,9 @@ impl ArtistIndex {
             });
             !names.is_empty()
         });
-        let mut lookup = build_artist_lookup(artists, &result.aliases);
+        // A uniform track credit can be a search alias for the album owner while
+        // still identifying a distinct performer with a separate discography.
+        let mut lookup = build_artist_lookup(artists, &HashMap::new());
         for track in tracks {
             if let Some(tracks) = track
                 .parent_rating_key
@@ -349,30 +390,10 @@ impl ArtistIndex {
             {
                 tracks.push(track);
             }
-            let name = track.track_artist().trim();
-            if name.is_empty()
-                || ["Unknown Artist", "Various Artists", "Various"]
-                    .iter()
-                    .any(|p| name.eq_ignore_ascii_case(p))
-            {
-                continue;
-            }
             let split = has_multiple_artists(track);
-            let primary = track.joint_artists.is_empty().then_some(name);
             let mut seen = HashSet::new();
-            for name in primary
-                .into_iter()
-                .flat_map(|name| name.splitn(if split { usize::MAX } else { 1 }, ';'))
-                .chain(track.joint_artists.iter().map(String::as_str))
-                .chain(
-                    track
-                        .credited_artists
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|credit| !split || !credit.eq_ignore_ascii_case(name)),
-                )
-                .map(str::trim)
-                .filter(|n| !n.is_empty() && seen.insert(normalize_artist_name(n)))
+            for name in
+                recording_credits(track).filter(|name| seen.insert(normalize_artist_name(name)))
             {
                 let normalized = normalize_artist_name(name);
                 let key = lookup.entry(normalized).or_insert_with(|| {
@@ -383,12 +404,11 @@ impl ArtistIndex {
                 if let Some(album) = track
                     .parent_rating_key
                     .as_deref()
-                    .and_then(|id| ordinary_albums.get(id))
+                    .and_then(|id| by_album.get(id))
                     && (performer_name(track).is_some()
                         || split
                         || !track.credited_artists.is_empty())
-                    && album.parent_rating_key.as_ref() != Some(key)
-                    && !credited_to_album_artist(name, &normalize_artist_name(album.artist_name()))
+                    && normalize_artist_name(name) != normalize_artist_name(album.artist_name())
                 {
                     result
                         .compilations
@@ -641,6 +661,10 @@ impl ArtistIndex {
             .iter()
             .map(|a| &a.rating_key)
             .collect();
+        result.compilations.guest_albums.retain(|_, releases| {
+            releases.retain(|key| !excluded.contains(key));
+            !releases.is_empty()
+        });
         let eligible: HashSet<_> = albums
             .iter()
             .filter(|a| {
@@ -725,6 +749,13 @@ impl ArtistIndex {
             .track_artists
             .sort_by_cached_key(|a| normalize_artist_name(&a.title));
 
+        result.compilations.guest_only_keys = result
+            .compilations
+            .guest_albums
+            .keys()
+            .filter(|key| !ordinary_owners.contains(*key))
+            .cloned()
+            .collect();
         result.compilations.artist_keys.retain(|key| {
             !ordinary_owners.contains(key) && !result.compilations.guest_albums.contains_key(key)
         });
@@ -758,6 +789,64 @@ mod tests {
             parent_rating_key: Some(album.into()),
             original_title: Some(name.into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn album_owner_and_joint_performers_have_independent_discographies() {
+        for (comp_credit, remix_credit) in [
+            (
+                "Richard D. James; Polygon Window",
+                "Richard D. James; Aphex Twin",
+            ),
+            (
+                "Polygon Window; Richard D. James",
+                "Aphex Twin; Richard D. James",
+            ),
+        ] {
+            let mut unowned = album("unowned", "", false, 1);
+            unowned.parent_title = None;
+            unowned.parent_rating_key = None;
+            let albums = [
+                album("own", JAMES, false, 1),
+                album("collection", "Various Artists", false, 2),
+                album("remixes", "Host", false, 2),
+                unowned,
+            ];
+            let tracks: Vec<_> = [
+                ("own", "AFX"),
+                ("collection", comp_credit),
+                ("collection", "Other"),
+                ("remixes", "Host"),
+                ("remixes", remix_credit),
+                ("unowned", remix_credit),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, name))| Track {
+                rating_key: i.to_string(),
+                ..track(key, name)
+            })
+            .collect();
+            let index = ArtistIndex::build(&[artist(JAMES), artist("Host")], &albums, &tracks);
+            let credits = &index.compilations;
+            assert_eq!(credits.artist_map[JAMES], ["collection"]);
+            assert_eq!(
+                credits.artist_map[&performer_key("Polygon Window")],
+                ["collection"]
+            );
+            for key in [JAMES.to_owned(), performer_key("Aphex Twin")] {
+                assert_eq!(
+                    credits.guest_albums[&key],
+                    HashSet::from(["remixes".into(), "unowned".into()])
+                );
+            }
+            // The sole track artist on James's own album still gets a separate page.
+            assert!(credits.guest_albums[&performer_key("AFX")].contains("own"));
+            assert!(!credits.guest_only_keys.contains(JAMES));
+            assert!(credits.guest_only_keys.contains(&performer_key("AFX")));
+            assert!(!credits.artist_keys.contains(JAMES));
+            assert!(!credits.guest_albums.contains_key("Host"));
         }
     }
 

@@ -1,10 +1,10 @@
-use textamp::app::sources::{ActiveSource, navidrome::Session};
-use textamp::app::{
+use presa::app::sources::{ActiveSource, navidrome::Session};
+use presa::app::{
     AppState,
     action::{MillerAction, NavigationAction},
     state::{BrowseCategory, CategoryRow},
 };
-use textamp::library::models::Album;
+use presa::library::models::Album;
 
 #[tokio::test]
 async fn release_decades_browse_the_cached_catalog_in_both_frontend_modes() {
@@ -12,7 +12,7 @@ async fn release_decades_browse_the_cached_catalog_in_both_frontend_modes() {
         let mut state = AppState::new();
         state.desktop_frontend = desktop;
         state.active_library = Some("fixture".into());
-        let source = textamp::navidrome::Source {
+        let source = presa::navidrome::Source {
             id: "fixture".into(),
             name: "Fixture".into(),
             url: "http://127.0.0.1:1".into(),
@@ -20,7 +20,7 @@ async fn release_decades_browse_the_cached_catalog_in_both_frontend_modes() {
             libraries: vec![],
         };
         state.sources.active = ActiveSource::Navidrome(Box::new(Session {
-            client: textamp::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
+            client: presa::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
             source,
             extensions: Default::default(),
         }));
@@ -40,10 +40,10 @@ async fn release_decades_browse_the_cached_catalog_in_both_frontend_modes() {
                 .iter()
                 .any(|row| matches!(row, CategoryRow::Category(BrowseCategory::Decades)))
         );
-        let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-        let mut config = textamp::config::Config::default();
+        let mut audio = presa::audio::AudioPlayer::new_without_audio();
+        let mut config = presa::config::Config::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(32);
-        textamp::app::dispatch::dispatch_action(
+        presa::app::dispatch::dispatch_action(
             NavigationAction::set_category(BrowseCategory::Decades).into(),
             &mut state,
             &mut audio,
@@ -61,7 +61,7 @@ async fn release_decades_browse_the_cached_catalog_in_both_frontend_modes() {
             ["1960s", "1970s", "1980s"]
         );
         state.tag_nav.columns[0].selected_index = 1;
-        textamp::app::dispatch::dispatch_action(
+        presa::app::dispatch::dispatch_action(
             MillerAction::LoadGenreAlbumsForMiller {
                 genre_key: "1970".into(),
                 replace_child: false,

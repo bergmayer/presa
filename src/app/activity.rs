@@ -56,9 +56,7 @@ pub fn message(state: &AppState) -> Option<&str> {
     if state.browse_nav().is_some_and(|nav| nav.loading)
         || (state.browse_category == BrowseCategory::Folders
             && state.folder_state.as_ref().is_some_and(|nav| nav.loading))
-        || state.current_tag_loading()
         || state.library.artists_loading
-        || state.library.albums_loading
         || state.library.playlists_loading
     {
         return Some("Loading music…");

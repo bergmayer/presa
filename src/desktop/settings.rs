@@ -184,7 +184,7 @@ impl ConnectionSettings {
             {
                 let _ = this.commands.try_send(Command::Preference {
                     generation: this.snapshot.generation,
-                    setting: crate::app::state::TextampSetting::Theme(*name),
+                    setting: crate::app::state::PresaSetting::Theme(*name),
                 });
             }
             cx.notify();
@@ -1034,7 +1034,7 @@ impl Render for ConnectionSettings {
                 .group(add)
         };
         let settings = KitSettings::new(SharedString::from(format!(
-            "textamp-settings-{}",
+            "presa-settings-{}",
             self.settings_revision
         )))
         .default_selected_index(gpui_kit::component::setting::SelectIndex {
@@ -1149,7 +1149,7 @@ impl Render for ConnectionSettings {
                 let sender = self.commands.clone();
                 let generation = self.snapshot.generation;
                 let setting = item.id;
-                let field = if matches!(item.id, crate::app::state::TextampSetting::Theme(_)) {
+                let field = if matches!(item.id, crate::app::state::PresaSetting::Theme(_)) {
                     if !choice_groups.insert(item.group) {
                         continue;
                     }
@@ -1241,7 +1241,7 @@ impl Render for ConnectionSettings {
                             },
                         ),
                     )
-                } else if setting == crate::app::state::TextampSetting::Transcode {
+                } else if setting == crate::app::state::PresaSetting::Transcode {
                     let choices = crate::app::preferences::TRANSCODE_BITRATES
                         .into_iter()
                         .map(|rate| {
@@ -1415,7 +1415,7 @@ impl Render for ConnectionSettings {
             .text_color(cx.theme().foreground)
             .text_size(px(13.))
             .track_focus(&self.focus)
-            .key_context("TextampSettings")
+            .key_context("PresaSettings")
             .on_action(
                 cx.listener(|this, _: &super::keyboard::NextFocus, window, cx| {
                     if window.has_active_dialog(cx) {
@@ -1681,7 +1681,7 @@ mod lifecycle_tests {
     }
     #[gpui::test]
     fn theme_highlight_previews_without_saving_and_enter_applies(cx: &mut TestAppContext) {
-        use crate::app::state::TextampSetting;
+        use crate::app::state::PresaSetting;
         let Fixture {
             editor,
             cx,
@@ -1716,7 +1716,7 @@ mod lifecycle_tests {
         );
         cx.simulate_keystrokes("enter");
         let expected = crate::app::theme::ThemeName::all()[row];
-        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|command| matches!(command, Command::Preference { setting: TextampSetting::Theme(name), .. } if name == expected)));
+        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|command| matches!(command, Command::Preference { setting: PresaSetting::Theme(name), .. } if name == expected)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let target = cx.debug_bounds("theme-choice-3").unwrap().center();
         cx.simulate_click(target, Default::default());
@@ -1727,7 +1727,7 @@ mod lifecycle_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.simulate_click(target, Default::default());
         let expected = crate::app::theme::ThemeName::all()[3];
-        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|command| matches!(command, Command::Preference { setting: TextampSetting::Theme(name), .. } if name == expected)));
+        assert!(std::iter::from_fn(|| inbox.try_recv().ok()).any(|command| matches!(command, Command::Preference { setting: PresaSetting::Theme(name), .. } if name == expected)));
     }
 
     #[gpui::test]

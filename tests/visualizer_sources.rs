@@ -1,14 +1,14 @@
+use presa::app::action::SystemAction;
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::sources::{ActiveSource, navidrome::Session};
+use presa::app::state::{PlaybackMode, View};
+use presa::app::{AppState, Event};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::track::Track;
+use presa::library::{FolderLocation, FolderSource, MediaFile};
+use presa::navidrome::{Client, Source};
 use std::time::Duration;
-use textamp::app::action::SystemAction;
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::sources::{ActiveSource, navidrome::Session};
-use textamp::app::state::{PlaybackMode, View};
-use textamp::app::{AppState, Event};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::track::Track;
-use textamp::library::{FolderLocation, FolderSource, MediaFile};
-use textamp::navidrome::{Client, Source};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -93,7 +93,7 @@ async fn large_download_generates_visualizers_offline_without_a_file_extension()
     let mut state = AppState::new();
     let (tx, _) = mpsc::channel(8);
     dispatch_action(
-        textamp::app::downloads::Command::Offline(true).into(),
+        presa::app::downloads::Command::Offline(true).into(),
         &mut state,
         &mut AudioPlayer::new_without_audio(),
         &mut Config::default(),
@@ -108,7 +108,7 @@ async fn large_download_generates_visualizers_offline_without_a_file_extension()
         ..Default::default()
     });
     state.queue.index = Some(0);
-    state.sources.media = textamp::app::sources::MediaPreparation::Ready(MediaFile::local(path));
+    state.sources.media = presa::app::sources::MediaPreparation::Ready(MediaFile::local(path));
     analyze(&mut state).await;
 }
 
@@ -155,12 +155,12 @@ async fn folder_visualizers_wait_for_preparation_then_analyze_all_folder_provide
         assert!(!state.waveform.generating());
         assert!(state.waveform.error().is_none());
         state.sources.media =
-            textamp::app::sources::MediaPreparation::Ready(MediaFile::local(path.clone()));
+            presa::app::sources::MediaPreparation::Ready(MediaFile::local(path.clone()));
         analyze(&mut state).await;
     }
 }
 #[tokio::test]
-async fn navidrome_visualizers_read_the_authenticated_raw_stream_without_plex() {
+async fn navidrome_visualizers_read_the_authenticated_raw_stream() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -211,8 +211,8 @@ async fn navidrome_visualizers_read_the_authenticated_raw_stream_without_plex() 
 
 #[test]
 fn analysis_progress_is_scoped_to_the_current_track() {
-    use textamp::app::event::VisualizerEvent;
-    use textamp::app::state::AnalysisProgress;
+    use presa::app::event::VisualizerEvent;
+    use presa::app::state::AnalysisProgress;
     let mut state = AppState::new();
     state.waveform.track_key = Some("current".into());
     state.waveform.start();
@@ -239,7 +239,7 @@ fn analysis_progress_is_scoped_to_the_current_track() {
 
 #[tokio::test]
 async fn analysis_retry_and_cache_miss_cannot_replace_completed_data() {
-    use textamp::app::{event::VisualizerEvent, state::AnalysisPhase};
+    use presa::app::{event::VisualizerEvent, state::AnalysisPhase};
     let mut state = AppState::new();
     state.waveform.track_key = Some("current".into());
     state.waveform.start();
@@ -256,7 +256,7 @@ async fn analysis_retry_and_cache_miss_cannot_replace_completed_data() {
         state.waveform.phase,
         AnalysisPhase::WaitingToRetry
     ));
-    state.waveform.succeed(textamp::media::WaveformData {
+    state.waveform.succeed(presa::media::WaveformData {
         track_key: "current".into(),
         duration_ms: 1000,
         bins: vec![0.5],

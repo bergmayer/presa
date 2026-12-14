@@ -5,15 +5,11 @@ gpui_kit::actions!(keyboard, [NextFocus, PreviousFocus]);
 
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(
-            "enter",
-            Activate,
-            Some("Textamp && !TextampSlider && !Input"),
-        ),
-        KeyBinding::new("right", NextFocus, Some("TextampMini && !TextampSlider")),
-        KeyBinding::new("down", NextFocus, Some("TextampMini && !TextampSlider")),
-        KeyBinding::new("left", PreviousFocus, Some("TextampMini && !TextampSlider")),
-        KeyBinding::new("up", PreviousFocus, Some("TextampMini && !TextampSlider")),
+        KeyBinding::new("enter", Activate, Some("Presa && !PresaSlider && !Input")),
+        KeyBinding::new("right", NextFocus, Some("PresaMini && !PresaSlider")),
+        KeyBinding::new("down", NextFocus, Some("PresaMini && !PresaSlider")),
+        KeyBinding::new("left", PreviousFocus, Some("PresaMini && !PresaSlider")),
+        KeyBinding::new("up", PreviousFocus, Some("PresaMini && !PresaSlider")),
         KeyBinding::new("tab", NextFocus, None),
         KeyBinding::new("shift-tab", PreviousFocus, None),
     ]);

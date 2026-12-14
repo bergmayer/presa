@@ -18,22 +18,8 @@ pub(super) fn is_mini(viewport: Size<Pixels>) -> bool {
     viewport.width < px(720.) || viewport.height < px(520.)
 }
 
-pub(super) fn tool_options(title: &str, cx: &App) -> WindowOptions {
-    WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(title.to_owned().into()),
-            ..Default::default()
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(610.), px(440.)),
-            cx,
-        ))),
-        ..Default::default()
-    }
-}
-
-struct PlayerTool {
+/// The content of one player tool while it is shown as a dialog in the main window.
+pub(super) struct PlayerTool {
     owner: WeakEntity<Desktop>,
     title: &'static str,
 }
@@ -42,7 +28,6 @@ impl Render for PlayerTool {
         let content = self
             .owner
             .update(cx, |owner, cx| match self.title {
-                "Visualizer" => owner.player_content(false, cx),
                 "Track Info" => div()
                     .child(owner.now_playing_title(cx))
                     .child(owner.now_playing_metadata(cx))
@@ -57,11 +42,7 @@ impl Render for PlayerTool {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .children(content);
-        if self.title == "Visualizer" {
-            body.into_any_element()
-        } else {
-            body.overflow_y_scrollbar().into_any_element()
-        }
+        body.overflow_y_scrollbar().into_any_element()
     }
 }
 impl Desktop {
@@ -105,58 +86,70 @@ impl Desktop {
             }))
             .into_any_element()
     }
-    pub(super) fn open_player_tool(&mut self, title: &'static str, cx: &mut Context<Self>) {
+    /// Show a player tool as a dialog in the main window, like search. The
+    /// dialog owns the view; closing it reports the tool as closed.
+    pub(super) fn open_player_tool(
+        &mut self,
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_views.retain(|_, tool| tool.upgrade().is_some());
+        if self.tool_views.contains_key(title) {
+            return;
+        }
         let owner = cx.entity();
-        let app: &mut App = cx;
-        app.defer(move |cx| {
-            if owner
-                .read(cx)
-                .tool_windows
-                .get(title)
-                .copied()
-                .is_some_and(|handle| {
-                    handle
-                        .update(cx, |_, window, _| window.activate_window())
-                        .is_ok()
+        let port = self.engine.commands.clone();
+        let tool = cx.new(|cx| {
+            if title != "Track Info" {
+                cx.on_release(move |_, _| {
+                    let _ = port.try_send(Command::PlayerTool { open: false });
                 })
-            {
-                return;
+                .detach();
             }
-            let port = owner.read(cx).engine.commands.clone();
-            match open_window(tool_options(title, cx), cx, |_, cx| {
-                cx.new(|cx| {
-                    if title != "Track Info" {
-                        cx.on_release(move |_, _| {
-                            let _ = port.try_send(Command::PlayerTool {
-                                visualizer: title == "Visualizer",
-                                open: false,
-                            });
-                        })
-                        .detach();
-                    }
-                    cx.observe(&owner, |_, _, cx| cx.notify()).detach();
-                    PlayerTool {
-                        owner: owner.downgrade(),
-                        title,
-                    }
-                })
-            }) {
-                Ok((handle, _)) => {
-                    owner.update(cx, |this, _| this.tool_windows.insert(title, handle));
-                    if title != "Track Info" {
-                        let _ = owner
-                            .read(cx)
-                            .engine
-                            .commands
-                            .try_send(Command::PlayerTool {
-                                visualizer: title == "Visualizer",
-                                open: true,
-                            });
-                    }
-                }
-                Err(err) => tracing::warn!("Opening {title} window failed: {err}"),
+            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+            PlayerTool {
+                owner: owner.downgrade(),
+                title,
             }
         });
+        let view = tool.clone();
+        let label = title;
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label.to_owned())
+                        .child(
+                            gpui_kit::base::DialogClose::new().child(
+                                Button::new("close-player-tool")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Glyph::X))
+                                    .accessibility_label("Close"),
+                            ),
+                        ),
+                )
+                .p_3()
+                .child(div().size_full().child(view.clone()))
+                .w(px(610.))
+                .h(px(440.))
+                .entrance(gpui_kit::component::dialog::DialogEntrance::None)
+                .close_button(false)
+        });
+        self.tool_views.insert(title, tool.downgrade());
+        if title != "Track Info" {
+            let _ = self
+                .engine
+                .commands
+                .try_send(Command::PlayerTool { open: true });
+        }
     }
 
     pub(super) fn track_detail_button(
@@ -339,47 +332,39 @@ impl Desktop {
             .label_width(px(80.));
         if let Some(track) = &model.track {
             let rows = crate::app::details::now_playing_rows(track, &model.artist_label);
-            for (label, value) in rows {
-                if label == "Artist" || label == "Album" {
-                    let target = track.clone();
-                    let artist = label == "Artist";
+            for (index, (label, value)) in rows.into_iter().enumerate() {
+                if matches!(label.as_str(), "Artist" | "Album Artist" | "Album") {
+                    let mut target = track.clone();
+                    let artist = label != "Album";
+                    if artist {
+                        target.original_title = Some(value.clone());
+                    }
                     metadata = metadata.item(
                         label,
-                        Button::new(if artist {
-                            "now-playing-artist"
-                        } else {
-                            "now-playing-album"
-                        })
-                        .debug_selector(move || {
-                            if artist {
-                                "now-playing-artist".into()
-                            } else {
-                                "now-playing-album".into()
-                            }
-                        })
-                        .ghost()
-                        .small()
-                        .p_0()
-                        .h_auto()
-                        .justify_start()
-                        .accessibility_label(value.clone())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .text_left()
-                                .hover(|style| style.text_decoration_1())
-                                .child(value),
-                        )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.command(if artist {
-                                PaletteCommandKind::JumpToArtist(Box::new(target.clone()))
-                            } else {
-                                PaletteCommandKind::JumpToAlbum(Box::new(target.clone()))
-                            })
-                        }))
-                        .into_any_element(),
+                        Button::new(("now-playing-metadata-link", index))
+                            .ghost()
+                            .small()
+                            .p_0()
+                            .h_auto()
+                            .justify_start()
+                            .accessibility_label(value.clone())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .text_left()
+                                    .hover(|style| style.text_decoration_1())
+                                    .child(value),
+                            )
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.command(if artist {
+                                    PaletteCommandKind::JumpToArtist(Box::new(target.clone()))
+                                } else {
+                                    PaletteCommandKind::JumpToAlbum(Box::new(target.clone()))
+                                })
+                            }))
+                            .into_any_element(),
                         1,
                     );
                 } else if label == "Genres" {
@@ -453,9 +438,7 @@ impl Desktop {
             .snapshot
             .surface
             .as_ref()
-            .filter(|model| {
-                expanded && model.player_reader && !(self.detached_lyrics && model.lyrics.is_some())
-            })
+            .filter(|model| expanded && model.player_reader)
             .cloned();
         if let Some(model) = reader.as_ref() {
             if self
@@ -779,7 +762,7 @@ impl Desktop {
         }
         if self.mini_return_size.is_some() {
             return div()
-                .key_context("TextampMini")
+                .key_context("PresaMini")
                 .relative()
                 .size_full()
                 .bg(cx.theme().background)
@@ -1046,6 +1029,7 @@ impl Desktop {
             .child(
                 div()
                     .h(super::theme::COLUMN_HEADER_HEIGHT)
+                    .bg(super::theme::column_header_background(cx))
                     .px_3()
                     .flex_none()
                     .flex()
@@ -1150,48 +1134,60 @@ impl Desktop {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(3.))
             .gap_1()
             .bg(cx.theme().sidebar)
             .children(
-                [
-                    (false, Glyph::ListMusic, "Playing Next"),
-                    (true, Glyph::ClockArrowLeft, "Listening History"),
-                ]
-                .into_iter()
-                .map(|(history, icon, label)| {
-                    let selected = visible && self.snapshot.showing_queue_history == history;
-                    let item = gpui_kit::component::sidebar::SidebarMenuItem::new(label)
-                        .collapsed(true)
-                        .active(selected)
-                        .w(px(30.))
-                        .h(px(30.))
-                        .p_0()
-                        .icon(Icon::new(icon))
-                        .accessibility_label(if selected {
-                            format!("Hide {label}")
-                        } else {
-                            label.to_owned()
-                        })
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            if selected {
-                                let _ = this.engine.commands.try_send(Command::ToggleQueue);
-                                return;
-                            }
-                            let actions =
-                                vec![crate::app::action::QueueAction::ShowHistory(history).into()];
-                            let _ = this.engine.commands.try_send(Command::GuardedActions {
-                                generation: this.snapshot.generation,
-                                target: None,
-                                actions,
-                            });
-                        }));
-                    div()
-                        .debug_selector(move || format!("queue-rail-{history}"))
-                        .w(px(30.))
-                        .h(px(30.))
-                        .child(item.render(label, window, cx))
-                }),
+                [(false, "Playing Next"), (true, "Listening History")]
+                    .into_iter()
+                    .map(|(history, label)| {
+                        let selected = visible && self.snapshot.showing_queue_history == history;
+                        let item = gpui_kit::component::sidebar::SidebarMenuItem::new(label)
+                            .collapsed(true)
+                            .w(px(30.))
+                            .h(px(30.))
+                            .p_0()
+                            .icon(Icon::default().data(
+                                crate::ui::pane_icons::PaneIcon::queue(history, selected).svg(),
+                            ))
+                            .accessibility_label(if selected {
+                                format!("Hide {label}")
+                            } else {
+                                label.to_owned()
+                            })
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if selected {
+                                    let _ = this.engine.commands.try_send(Command::ToggleQueue);
+                                    return;
+                                }
+                                let actions = vec![
+                                    crate::app::action::QueueAction::ShowHistory(history).into(),
+                                ];
+                                let _ = this.engine.commands.try_send(Command::GuardedActions {
+                                    generation: this.snapshot.generation,
+                                    target: None,
+                                    actions,
+                                });
+                            }));
+                        div()
+                            .debug_selector(move || format!("queue-rail-{history}"))
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .when(!history, |header| {
+                                header
+                                    .h(super::theme::COLUMN_HEADER_HEIGHT)
+                                    .bg(super::theme::column_header_background(cx))
+                            })
+                            .when(history, |row| row.h(px(30.)))
+                            .child(
+                                div()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .child(item.render(label, window, cx)),
+                            )
+                    }),
             )
             .child(div().h(px(1.)).w(px(24.)).my_1().bg(cx.theme().border))
             .children([
@@ -1329,10 +1325,8 @@ impl Desktop {
                         .relative()
                         .size_full()
                         .overflow_hidden()
-                        .when(
-                            self.snapshot.theme != crate::app::theme::ThemeName::BrushedAluminum,
-                            |pane| pane.border_l_2().border_color(cx.theme().border),
-                        )
+                        .border_l_2()
+                        .border_color(cx.theme().border)
                         .on_prepaint(move |bounds, window, cx| {
                             if settled {
                                 let changed = owner
@@ -1377,7 +1371,10 @@ impl Desktop {
                     .bottom_0()
                     .w(rail)
                     .occlude()
-                    .child(self.queue_shortcuts(window, cx)),
+                    .child(self.queue_shortcuts(window, cx))
+                    .when(!shown, |rail| {
+                        rail.border_l_2().border_color(cx.theme().border)
+                    }),
             )
             .into_any_element()
     }
@@ -1930,7 +1927,7 @@ impl Desktop {
                                     entry.label.clone(),
                                     Box::new(TrackContextCommand {
                                         target: target.clone(),
-                                        label: entry.label.clone(),
+                                        action: super::TrackMenuAction::Track(entry.kind.clone()),
                                     }),
                                 );
                             }

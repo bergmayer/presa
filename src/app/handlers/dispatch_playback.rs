@@ -170,7 +170,7 @@ pub fn dispatch(
             }
         }
         PlaybackAction::OutputInterrupted => {
-            if let Some(position) = audio.position() {
+            if let Some(position) = audio.confirmed_position() {
                 state.playback.position_ms = position.as_millis() as u64;
             }
             audio.interrupt_output();
@@ -212,11 +212,43 @@ pub fn dispatch(
                 Err(error) => state.set_error(format!("Audio is unavailable: {error}")),
             },
             PlayStatus::Stopped if state.current_track().is_some() => {
+                state.consecutive_playback_errors = 0;
                 helpers::play_current_track(event_tx, state, audio);
             }
             _ => {}
         },
+        PlaybackAction::DownloadPrepared {
+            preparation,
+            library,
+            id,
+            valid,
+            artwork,
+        } => {
+            if state.library_generation != library
+                || preparation != state.playback.preparation_id
+                || state.playback.status != PlayStatus::Buffering
+            {
+                return Ok(vec![]);
+            }
+            if valid
+                && state
+                    .current_track()
+                    .and_then(|t| state.downloads.store.find(t))
+                    .is_some_and(|(current, _)| current == id)
+            {
+                crate::app::downloads::play_verified(state, audio, &id, artwork);
+            } else {
+                state.downloads.store.remove_entry(&id);
+                if state.playback.paused_buffering_attempt.take() == Some(state.playback.request_id)
+                {
+                    state.playback.status = PlayStatus::Paused;
+                } else {
+                    helpers::play_current_track(event_tx, state, audio);
+                }
+            }
+        }
         PlaybackAction::Stop => {
+            state.consecutive_playback_errors = 0;
             audio.stop();
             state.playback.request_id = audio.playback_id();
             state.playback.status = PlayStatus::Stopped;

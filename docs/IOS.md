@@ -1,10 +1,7 @@
 # iOS
 
 The iOS target uses SwiftUI for native navigation, lists, gestures, sheets and
-forms. The pinned GPUI Kit 0.9.0 / gpui-pre 0.3.11 dependency graph has desktop
-platform backends and no UIKit application/window backend. It cannot host an iOS
-application without a platform port. macOS continues to use GPUI Kit, and the
-terminal continues to use Ratatui.
+forms. The iPad Library, Playing Next and Listening History controls share their monochrome open and closed artwork with the Mac. Close a library column from its header. With all columns closed, the themed Presa ANSI artwork fits the workspace at its original proportions.
 
 ## Runtime and presentation
 
@@ -32,7 +29,7 @@ descendants with the × button. The bottom queue button hides or shows the queue
 beside Library or Now Playing. In the docked queue, choose Queue Tools → Edit Queue
 to reorder or remove tracks. Done exits editing. Now Playing places artwork beside
 the transport and waveform when both fit. Narrow panes and accessibility text
-sizes stack them vertically. The Visualizer button beside Lyrics opens Waveform, Spectrum, Spectrogram, Vectorscope, Landscape and Meters. The plots keep their signal colors across themes. The spectral modes use cached track analysis. The vectorscope and meters use live stereo samples when the output provides them. Closing the sheet or putting the app in the background stops frame updates.
+sizes stack them vertically. Visualizer opens full screen in landscape and offers Waveform, Spectrum, Spectrogram, Vectorscope, Landscape and Meters. The plots keep their signal colors across themes. The spectral modes use cached track analysis. The vectorscope and meters use live stereo samples when the output provides them. Closing the sheet or putting the app in the background stops frame updates.
 
 On iPhone and in narrow iPad windows, the Library navigation stack displays one column at a time. Both layouts use the same explicit navigation path. Source changes reset the path, and logical destinations replace the corresponding entries. Swipe back and the
 Back chevron return through its column chain. Touch and hold the chevron for
@@ -41,14 +38,14 @@ navigation history. Root categories use icons and
 disclosure arrows: tapping an arrow expands its children in place, while tapping
 the category name opens those destinations in a column. Groups with 1–512 items, including Playlists, have an arrow to expand or collapse them inline. Tapping a column title
 replaces it with its filter field. Swipe down in a list or form to dismiss the onscreen keyboard. Search queries, filters and unfinished form entries stay in place. Search opens a separate library-wide sheet.
-View Options contains sort, grouping and artwork choices. Artist and album columns support Grid and List. With artwork visible, use Decrease Artwork Size or Increase Artwork Size to resize list thumbnails and grid tiles. Textamp remembers the size for each column type. The command palette
+View Options contains sort, grouping and artwork choices. Artist and album columns support Grid and List. In album columns, Decrease Artwork Size and Increase Artwork Size resize album thumbnails and grid covers. Each album column type remembers its size. Artist portraits and navigation rows retain their standard sizes. The command palette
 is directly available in the bottom bar and Settings. Search keeps its own focused toolbar.
-Settings is full screen. Its About section uses the Textamp block-letter logo in the active theme’s accent color.
+Settings is full screen. Its About section uses the Presa block-letter logo in the active theme’s accent color.
 Settings uses SwiftUI forms, switches for independent options, navigation-link
 pickers for themes, artwork, web search and streaming quality, and a stepper for
 the Singles track limit. Streaming quality selects an explicit bitrate through
 the shared settings reducer; changing it takes effect on the next track.
-The Play Queue antenna menu lists queue types first, then Repeat and Continue with Related Tracks in its bottom Playback section. In compact windows the bottom bar provides Play Queue, Search and the command palette. Available commands recently chosen from the palette appear first for ten subsequent openings, including across launches. They also remain in their normal menu groups. Available selection commands appear directly before the menu groups. Music searches also appear under Discover. Compact layouts also include Library to return to the root. Tapping the mini-player opens Now Playing in the wide iPad workspace. In compact windows, tap the transport bar to open Now Playing, or drag it upward. The panel follows the drag and opens fully when you release it after a swipe. Open Track Info for metadata or Similar Tracks for recommendations. Tap a linked genre to browse its albums. From the top, a downward swipe minimizes the player. The handle and close button also return it to the bar. A short, slow drag settles back to full height. Lyrics supports both large and medium sheet heights.
+The Play Queue antenna menu lists queue types first, then Repeat and Continue with Related Tracks in its bottom Playback section. In compact windows the bottom bar provides Play Queue, Search and the command palette. Available commands recently chosen from the palette appear first for ten subsequent openings, including across launches. They also remain in their normal menu groups. Available selection commands appear directly before the menu groups. Music searches also appear under Discover. Compact layouts also include Library to return to the root. Tapping the mini-player opens Now Playing in the wide iPad workspace. In compact windows, tap the transport bar to open Now Playing, or drag it upward. The panel follows the drag and opens fully when you release it after a swipe. Track Info and Similar Tracks open halfway up. Drag either sheet up to expand it. Tap a linked genre to browse its albums. From the top, a downward swipe minimizes the player. The handle and close button also return it to the bar. A short, slow drag settles back to full height. Lyrics opens at full height and can be lowered to half height.
 Failed Navidrome library loads retain existing cached data and offer Retry in the status area. The recovery notice stays visible until retried or dismissed. The command palette omits status notices so they cannot obscure commands; closing it restores the notice.
 
 The mini-player keeps artwork, title, artist and transport controls in a separate
@@ -62,8 +59,8 @@ cannot close a different sheet. Desktop-only commands are omitted from the mobil
 palette. Palette music searches use the selected row or focused details, including similar
 tracks, then the surrounding artist or album context, then playback. Search commands are
 disabled without a music subject. Apple Music and YouTube are enabled by default;
-Spotify is optional in Search settings. For a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Textamp cannot resolve an exact match, it sends the original query to the Music app. Use ⌘⇧A for Search Apple Music. Spotify and YouTube prefer their installed app and use web results if no app accepts the handoff.
-Long-press the Home Screen icon and choose Search to open library search. Matching playlists appear before tracks and open in the library.
+Spotify is optional in Search settings. For a selected song, album, or artist, Presa checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Presa cannot resolve an exact match, it sends the original query to the Music app. Use ⌘⇧A for Search Apple Music. Spotify and YouTube prefer their installed app and use web results if no app accepts the handoff.
+Long-press the Home Screen icon and choose Search to open library search with the keyboard ready for typing. Matching playlists appear before tracks and open in the library.
 Available recent and selection-specific commands precede the shared menu groups. Tapping
 a group opens its commands and submenus; the navigation-bar Back button returns
 to its parent. Typing searches all commands from any group. External keyboards
@@ -98,8 +95,9 @@ iOS, desktop and terminal use the same cache jobs.
 
 Large Navidrome imports fetch up to four pages concurrently within each paginated
 collection, retain server offset order and reject repeated items or failed pages.
-Each request has a 30-second deadline and interrupted read-only requests retry
-once. Imports have a finite page limit rather than a whole-library deadline, so
+Presa gives the full artist index 30 seconds. After a timeout or temporary
+server failure it requests artists in pages of 500. Catalog pages and playlist
+lists have a three-minute deadline per request. An interrupted page retries once. Imports have a finite page limit rather than a whole-library deadline, so
 continued progress through a large library does not produce a premature timeout.
 
 Queue rows support long-press dragging, Edit-mode reordering, swipe deletion and
@@ -115,10 +113,9 @@ open a search sheet with artist and album drill-down; selecting a track commits
 the endpoint, while dismissing the picker preserves the selected track.
 
 Named themes select a matching alternate app icon. System includes light and dark
-icon variants. Assets are generated from the shared palettes with
-`cargo run --example app_icons`; iOS owns icon-change confirmation.
+icon variants. The [Segno PNGs](../assets/Presa/Segno/PNG) supply the icon masters for `cargo run --example app_icons`. iOS owns icon-change confirmation.
 
-The Radio button in the Library header starts Play Random Albums by default. Touch and hold it to choose a different station. Textamp remembers the choice on that device. Stations that need a seed or category open their usual selection screen.
+The Radio button in the Library header starts Play Random Albums by default. Touch and hold it to choose a different station. Presa remembers the choice on that device. Stations that need a seed or category open their usual selection screen.
 
 ## Build
 
@@ -131,11 +128,35 @@ ios/build.sh device Release
 ```
 
 The scripts reuse the workspace `target` directory and generate
-`ios/Textamp.xcodeproj` from `ios/project.yml`. Open that project and choose a
+`ios/Presa.xcodeproj` from `ios/project.yml`. Open that project and choose a
 development team to install on a physical device. Command-line development
 builds disable signing. Simulator builds target Apple Silicon; the deployment
 target is iOS 17. Debug links the development Rust library; Release links the optimized
 Rust library. Use Release when installing or measuring device performance.
+
+### Physical device installation
+
+For an in-place update of `local.textamp.ios` on the development Mac, use
+Presa's existing Xcode team and automatic signing. Build once with the
+unsigned script above to prepare the Rust library and project, or reuse the
+current Release Rust library and generated project.
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+xcodebuild -project ios/Presa.xcodeproj -scheme Presa -configuration Release \
+  -destination 'generic/platform=iOS' -derivedDataPath target/ios-device \
+  DEVELOPMENT_TEAM=2T9LB27UWT CODE_SIGN_STYLE=Automatic build
+```
+
+Xcode caches provisioning profiles under
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles`. If signing fails,
+check that cache and the team used by the working install before requesting
+account changes.
+
+Use `xcrun devicectl list devices` to confirm the unlocked physical target.
+Install the signed bundle in place at
+`target/ios-device/Build/Products/Release-iphoneos/Presa.app` with
+`devicectl device install app`, then confirm the app launches on the device.
 
 For isolated device validation, launch with `--test-profile=NAME` (letters, numbers
 and hyphens). This uses separate Config, Data, State and Cache directories beneath
@@ -157,10 +178,10 @@ the fixture with `--scan-delay 90` for that case.
 ```sh
 python3 tests/fixtures/desktop_ui_server.py --catalog --sonic --port 48791 --ready-file "$(mktemp)"
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-  xcodebuild -project ios/Textamp.xcodeproj -scheme Textamp \
+  xcodebuild -project ios/Presa.xcodeproj -scheme Presa \
   -destination 'platform=iOS Simulator,id=SIMULATOR_UUID' \
   -derivedDataPath target/ios-xcode CODE_SIGNING_ALLOWED=NO \
-  -only-testing:TextampUITests/LibraryFlowTests test
+  -only-testing:PresaUITests/LibraryFlowTests test
 ```
 
 ## Storage and platform boundaries

@@ -5,7 +5,6 @@
 
 use super::analysis::AnalysisAudio;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustfft::FftPlanner;
@@ -318,107 +317,15 @@ pub fn generate_spectrogram_from_pcm(
     data
 }
 
-/// Spectrogram cache for persisting spectrogram data.
-pub struct SpectrogramCache {
-    cache_dir: PathBuf,
-}
+pub type SpectrogramCache = super::analysis_cache::AnalysisCache<SpectrogramData>;
 
-impl SpectrogramCache {
-    /// Create a new spectrogram cache.
-    pub fn new(cache_dir: PathBuf) -> Self {
-        Self { cache_dir }
+impl super::analysis_cache::AnalysisRecord for SpectrogramData {
+    fn key(&self) -> &str {
+        &self.track_key
     }
-
-    /// Get the cache file path for a track.
-    fn cache_path(&self, track_key: &str) -> PathBuf {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        track_key.hash(&mut hasher);
-        let hash = hasher.finish();
-
-        self.cache_dir.join(format!("{:016x}.json", hash))
-    }
-
-    fn scoped_cache_path(&self, scope: &str, track_key: &str) -> PathBuf {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        scope.hash(&mut hasher);
-        track_key.hash(&mut hasher);
-        self.cache_dir
-            .join(format!("{:016x}.json", hasher.finish()))
-    }
-
-    /// Load spectrogram from cache.
-    pub fn load(&self, track_key: &str) -> Option<SpectrogramData> {
-        let path = self.cache_path(track_key);
-        self.load_path(path, track_key)
-    }
-
-    pub fn load_scoped(&self, scope: &str, track_key: &str) -> Option<SpectrogramData> {
-        let path = self.scoped_cache_path(scope, track_key);
-        self.load_path(path, track_key)
-    }
-
-    fn load_path(&self, path: PathBuf, track_key: &str) -> Option<SpectrogramData> {
-        if !path.exists() {
-            return None;
-        }
-
-        match std::fs::read_to_string(&path) {
-            Ok(contents) => match serde_json::from_str::<SpectrogramData>(&contents) {
-                Ok(data) => {
-                    if data.version == SPECTROGRAM_VERSION && data.track_key == track_key {
-                        Some(data)
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                        None
-                    }
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&path);
-                    None
-                }
-            },
-            Err(_) => None,
-        }
-    }
-
-    /// Save spectrogram to cache.
-    pub fn save(&self, data: &SpectrogramData) -> bool {
-        let path = self.cache_path(&data.track_key);
-        self.save_path(path, data)
-    }
-
-    pub fn save_scoped(&self, scope: &str, data: &SpectrogramData) -> bool {
-        let path = self.scoped_cache_path(scope, &data.track_key);
-        self.save_path(path, data)
-    }
-
-    fn save_path(&self, path: PathBuf, data: &SpectrogramData) -> bool {
-        if !self.cache_dir.exists() && std::fs::create_dir_all(&self.cache_dir).is_err() {
-            return false;
-        }
-
-        match serde_json::to_string(data) {
-            Ok(contents) => {
-                let temp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4(),));
-                if std::fs::write(&temp_path, &contents).is_ok() {
-                    let saved = std::fs::rename(&temp_path, &path).is_ok();
-                    if !saved {
-                        let _ = std::fs::remove_file(temp_path);
-                    }
-                    saved
-                } else {
-                    let _ = std::fs::remove_file(temp_path);
-                    false
-                }
-            }
-            Err(_) => false,
-        }
+    fn valid(&self) -> bool {
+        self.version == SPECTROGRAM_VERSION
+            && self.frame_count.checked_mul(self.bins_per_frame) == Some(self.frames.len())
     }
 }
 
@@ -438,6 +345,22 @@ mod tests {
             version: SPECTROGRAM_VERSION,
             created_at: 1,
         }
+    }
+
+    #[test]
+    fn an_invalid_cached_frame_count_is_a_miss_and_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SpectrogramCache::new(dir.path().into());
+        let mut record = data();
+        record.frame_count = usize::MAX;
+        assert!(cache.save_scoped("library", &record));
+        assert!(cache.load_scoped("library", "track").is_none());
+        assert!(cache.save_scoped("library", &data()));
+        assert!(cache.load_scoped("other library", "track").is_none());
+        assert_eq!(
+            cache.load_scoped("library", "track").unwrap().frames,
+            data().frames
+        );
     }
 
     #[test]

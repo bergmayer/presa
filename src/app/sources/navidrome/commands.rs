@@ -118,7 +118,7 @@ impl FavoriteItem {
         }
     }
 
-    #[cfg(any(feature = "mobile", feature = "desktop"))]
+    #[cfg(any(feature = "mobile", feature = "terminal-ui"))]
     async fn read_starred(&self, session: &Session, id: &str) -> anyhow::Result<bool> {
         match self {
             Self::Track(_) => {
@@ -168,7 +168,7 @@ pub(crate) fn reconcile_favorite(state: &mut AppState, tx: &tokio::sync::mpsc::S
     reconcile_visible_favorites(state, tx, false);
 }
 
-#[cfg(any(feature = "mobile", feature = "desktop"))]
+#[cfg(any(feature = "mobile", feature = "terminal-ui"))]
 pub(crate) fn reconcile_visible_favorites(
     state: &mut AppState,
     tx: &tokio::sync::mpsc::Sender<Event>,
@@ -309,18 +309,27 @@ pub async fn load_collection(
             )
         }
     };
-    if let Collection::Albums(albums) = &collection
-        && !albums.is_empty()
-        && let Some(request) = observation
-    {
-        request.albums(albums.clone()).await;
-    }
-    if let Some(ticket) = ticket {
-        let saved = collection.clone();
-        if let Err(error) = crate::app::tasks::spawn_blocking(move || ticket.write(&saved)).await? {
-            tracing::warn!("Save album destination cache: {error}");
+    let observe = async {
+        if let Collection::Albums(albums) = &collection
+            && !albums.is_empty()
+            && let Some(request) = observation
+        {
+            request.albums(albums.clone()).await;
         }
-    }
+    };
+    let save = async {
+        if let Some(ticket) = ticket {
+            let saved = collection.clone();
+            if let Err(error) =
+                crate::app::tasks::spawn_blocking(move || ticket.write(&saved)).await?
+            {
+                tracing::warn!("Save album destination cache: {error}");
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), saved) = tokio::join!(observe, save);
+    saved?;
     Ok(collection)
 }
 

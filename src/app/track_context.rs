@@ -20,7 +20,7 @@ pub struct ContextEntry {
 /// each variant carries any track-specific data the dispatch needs
 /// (rating keys, titles, etc.) so callers don't have to re-derive it
 /// from the original `Track`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextKind {
     /// Visual separator. UIs render a divider; activate is a no-op.
     Separator,

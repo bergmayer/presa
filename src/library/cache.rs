@@ -29,6 +29,7 @@ static REVISION: AtomicU64 = AtomicU64::new(1);
 static WRITES: Mutex<Option<Writes>> = Mutex::new(None);
 #[derive(Default)]
 struct Writes {
+    bytes: HashMap<PathBuf, u64>,
     cleared: HashMap<PathBuf, u64>,
     scopes: HashMap<(PathBuf, String), u64>,
     revisions: HashMap<PathBuf, u64>,
@@ -62,7 +63,7 @@ pub struct Hit<T> {
 }
 
 pub fn root() -> PathBuf {
-    crate::config::XdgPaths::new("textamp")
+    crate::config::XdgPaths::new("presa")
         .cache_dir
         .join("sources")
 }
@@ -142,6 +143,7 @@ impl Store {
     fn clear_files(&self) -> Result<usize> {
         let mut guard = WRITES.lock().unwrap_or_else(|p| p.into_inner());
         let writes = guard.get_or_insert_with(Writes::default);
+        writes.bytes.remove(&self.root);
         writes.scopes.insert(
             (self.root.clone(), self.scope.clone()),
             REVISION.fetch_add(1, Ordering::SeqCst),
@@ -167,6 +169,11 @@ impl Store {
             .sum())
     }
 }
+pub(crate) enum Publication {
+    Invalidated,
+    Published { cleanup: Result<()> },
+}
+
 impl Ticket {
     /// Lock the whole read/modify/write across instances sharing this library.
     pub(crate) fn update<T: Default + Serialize + DeserializeOwned>(
@@ -301,16 +308,15 @@ impl Ticket {
             }
             Err(e) => return Err(e).context("Read library cache"),
         };
+        let size = file.metadata()?.len();
         anyhow::ensure!(
-            file.metadata()?.len() <= if compressed { MAX_FILE } else { MAX_EXPANDED },
+            size <= if compressed { MAX_FILE } else { MAX_EXPANDED },
             "Library cache is too large"
         );
         let reader = std::io::BufReader::new(file);
         let snapshot: Snapshot<T> = if compressed {
-            decode(
-                std::io::BufReader::new(flate2::read::GzDecoder::new(reader)),
-                MAX_EXPANDED,
-            )?
+            let decoder = std::io::BufReader::new(flate2::read::GzDecoder::new(reader));
+            decode(decoder, MAX_EXPANDED)?
         } else {
             decode(reader, MAX_EXPANDED)?
         };
@@ -332,6 +338,17 @@ impl Ticket {
         self.write_at(value, now())
     }
     pub(crate) fn write_at<T: Serialize>(&self, value: &T, timestamp: u64) -> Result<()> {
+        match self.publish_at(value, timestamp)? {
+            Publication::Invalidated => Ok(()),
+            Publication::Published { cleanup } => cleanup,
+        }
+    }
+
+    pub(crate) fn publish<T: Serialize>(&self, value: &T) -> Result<Publication> {
+        self.publish_at(value, now())
+    }
+
+    fn publish_at<T: Serialize>(&self, value: &T, timestamp: u64) -> Result<Publication> {
         std::fs::create_dir_all(&self.store.root)?;
         #[cfg(unix)]
         {
@@ -390,17 +407,24 @@ impl Ticket {
                 .get(&path)
                 .is_some_and(|revision| *revision > self.revision)
         {
-            return Ok(());
+            return Ok(Publication::Invalidated);
         }
+        let root = &self.store.root;
+        let previous = path.metadata().map_or(0, |m| m.len());
+        let size = temporary.as_file().metadata()?.len();
         temporary.persist(&path).context("Save library cache")?;
+        if let Some(bytes) = writes.bytes.get_mut(root) {
+            *bytes = bytes.saturating_sub(previous).saturating_add(size);
+        }
         writes.revisions.insert(path.clone(), self.revision);
         let legacy = path.with_extension("");
-        match std::fs::remove_file(legacy) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("Remove superseded uncompressed cache"),
+        let cleanup = match std::fs::remove_file(legacy) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("Remove superseded uncompressed cache"),
         }
-        trim(&self.store.root, &path, MAX_TOTAL, writes)
+        .and_then(|()| trim(&self.store.root, &path, MAX_TOTAL, writes));
+        Ok(Publication::Published { cleanup })
     }
 }
 
@@ -410,9 +434,13 @@ fn is_checkpoint(path: &Path) -> bool {
 }
 
 fn trim(root: &Path, saved: &Path, limit: u64, writes: &mut Writes) -> Result<()> {
+    if writes.bytes.get(root).is_some_and(|total| *total <= limit) {
+        return Ok(());
+    }
     let mut entries = files(root)?;
     let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
     if total <= limit {
+        writes.bytes.insert(root.to_owned(), total);
         return Ok(());
     }
     // Keep the indexes needed to open a library ahead of individual item snapshots.
@@ -437,6 +465,7 @@ fn trim(root: &Path, saved: &Path, limit: u64, writes: &mut Writes) -> Result<()
             total = total.saturating_sub(size);
         }
     }
+    writes.bytes.insert(root.to_owned(), total);
     Ok(())
 }
 
@@ -461,22 +490,7 @@ fn files(root: &Path) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
     }
     Ok(files)
 }
-#[cfg(not(target_os = "android"))]
 fn decode<T: DeserializeOwned>(reader: impl Read, limit: u64) -> Result<T> {
-    let mut reader = reader.take(limit + 1);
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .context("Read expanded library cache")?;
-    anyhow::ensure!(reader.limit() > 0, "Expanded cache exceeds safety limit");
-    serde_json::from_slice(&bytes).context("Invalid library cache")
-}
-
-#[cfg(target_os = "android")]
-use self::decode_streaming as decode;
-
-#[cfg(any(test, target_os = "android"))]
-fn decode_streaming<T: DeserializeOwned>(reader: impl Read, limit: u64) -> Result<T> {
     // Large libraries can exceed available memory if the expanded JSON and
     // the decoded catalog are resident together.
     let mut reader = reader.take(limit + 1);
@@ -524,13 +538,10 @@ mod tests {
 
     #[test]
     fn streaming_cache_checks_the_expanded_limit_and_trailing_data() {
-        assert_eq!(
-            decode_streaming::<Vec<u32>>(&b"[1,2]"[..], 5).unwrap(),
-            [1, 2]
-        );
-        let error = decode_streaming::<Vec<u32>>(&b"[1,2] "[..], 5).unwrap_err();
+        assert_eq!(decode::<Vec<u32>>(&b"[1,2]"[..], 5).unwrap(), [1, 2]);
+        let error = decode::<Vec<u32>>(&b"[1,2] "[..], 5).unwrap_err();
         assert!(error.to_string().contains("exceeds safety limit"));
-        assert!(decode_streaming::<Vec<u32>>(&b"[1,2]x"[..], 8).is_err());
+        assert!(decode::<Vec<u32>>(&b"[1,2]x"[..], 8).is_err());
     }
 
     #[test]
@@ -579,8 +590,14 @@ mod tests {
         let latest = store.ticket("album");
         std::fs::create_dir(latest.path().with_extension("")).unwrap();
 
-        assert!(latest.write(&"new").is_err());
-        old.write(&"old").unwrap();
+        assert!(matches!(
+            latest.publish(&"new").unwrap(),
+            Publication::Published { cleanup: Err(_) }
+        ));
+        assert!(matches!(
+            old.publish(&"old").unwrap(),
+            Publication::Invalidated
+        ));
         let snapshot = latest.read::<String>(REFRESH_INTERVAL).unwrap().unwrap();
         assert_eq!(snapshot.value, "new");
     }

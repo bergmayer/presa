@@ -1,29 +1,36 @@
-# textamp
+# Presa
 
-A terminal music player for Subsonic-compatible servers (including Navidrome),
-AudioMuse discovery, WebDAV and local folders. Audio plays on this computer.
+<img src="assets/icons/solarized-dark.png" alt="Presa Segno app icon" width="112">
+
+Presa is a music player for the terminal, macOS, iPhone, iPad and Android. It plays local files and connects to WebDAV and Subsonic-compatible servers, including Navidrome. AudioMuse adds music discovery.
+
+The Segno app icon follows the selected theme on supported platforms. The terminal and graphical apps share the [ANSI wordmark](assets/artwork/presa_clean.ansi).
+
+### Upgrading from Textamp
+
+The command is now `presa`. Existing installations keep using their original configuration, data, state and cache directories when the corresponding Presa directory does not exist. New profiles use `presa`. The application identifiers stay the same for in-place updates. Presa also recognizes existing player folders and download markers.
 
 ## Features that need more than stock Navidrome
 
-A standard Navidrome connection supports catalog browsing, playback, server playlists, favorites, ratings and downloads. Textamp generates waveforms and visualizers locally. The following features depend on what the server has installed, what it has indexed, or which external services you configure.
+A standard Navidrome connection supports catalog browsing, playback, server playlists, favorites, ratings and downloads. Presa generates waveforms and visualizers locally. The following features depend on what the server has installed, what it has indexed, or which external services you configure.
 
 | Feature | What to configure |
 | --- | --- |
-| Sonic Mix, Stay Close Mix, sonic queue remixes and Sonic Adventure (Journey) | Enable Sonic features for the library. Textamp can use a server advertising the `sonicSimilarity` extension or a direct connection to AudioMuse with analysis for the selected tracks. The `audiomuseai` Navidrome plugin provides AudioMuse-backed recommendations. |
-| Browse analyzed tracks by inferred label, tempo, energy or key | Connect Textamp to AudioMuse under **Settings → Libraries** and select the matching music server. AudioMuse must expose its analysis export at `/api/sync`. |
+| Sonic Mix, Stay Close Mix, sonic queue remixes and Sonic Adventure (Journey) | Enable Sonic features for the library. Presa can use a server advertising the `sonicSimilarity` extension or a direct connection to AudioMuse with analysis for the selected tracks. The `audiomuseai` Navidrome plugin provides AudioMuse-backed recommendations. |
+| Browse analyzed tracks by inferred label, tempo, energy or key | Connect Presa to AudioMuse under **Settings → Libraries** and select the matching music server. AudioMuse must expose its analysis export at `/api/sync`. |
 | Describe music and Search lyrics across the catalog | Configure direct AudioMuse access. Describe music needs the CLAP index. Search lyrics needs the AudioMuse lyrics index. Displaying lyrics for the playing track uses Navidrome’s lyrics API or embedded lyrics for local files. The optional `nd-lyrics` Navidrome plugin can fetch additional lyrics. |
-| Opposite Day and Enemies | Install the custom **Distant Rank v1** plugin **on the AudioMuse server** and configure direct AudioMuse access in Textamp. This “far distance” plugin ranks tracks by cosine distance. Opposite Day compares candidates with the queue average. Enemies finds a distant match for each analyzed track. |
-| Album Details from local sidecars, with Apple Music editorial fallback | Album Details reads Navidrome’s standard `getAlbumInfo2` response. To serve local reviews, configure the read-only `album-nfo-notes` Navidrome plugin before the `apple-music` metadata agent. Persisting eligible Apple reviews requires a separate exporter with library write access. Paragraphs and source credits belong in the sidecar’s `<review>`; Textamp displays the returned notes. |
-| Artist biographies from local metadata files | Install the `artist-nfo-metadata` plugin on Navidrome to read Kodi-style `artist.nfo` files. Artist portraits use the library artwork cache. Compilation-only performers can have portraits and biographies without an artist folder or sidecar. They remain accessible through search and direct links and are excluded from Similar Artists. Textamp also supports server-supplied biographies and a Wikipedia fallback. |
-| Search Apple Music | Install Apple Music on the device running Textamp. This command opens the native app independently of the server’s `apple-music` metadata agent. |
+| Opposite Day and Enemies | Install the custom **Distant Rank v1** plugin **on the AudioMuse server** and configure direct AudioMuse access in Presa. This “far distance” plugin ranks tracks by cosine distance. Opposite Day compares candidates with the queue average. Enemies finds a distant match for each analyzed track. |
+| Album Details from local sidecars, with Apple Music editorial fallback | Album Details reads Navidrome’s standard `getAlbumInfo2` response. To serve local reviews, configure the read-only `album-nfo-notes` Navidrome plugin before the `apple-music` metadata agent. Persisting eligible Apple reviews requires a separate exporter with library write access. Paragraphs and source credits belong in the sidecar’s `<review>`; Presa displays the returned notes. |
+| Artist biographies from local metadata files | Install the `artist-nfo-metadata` plugin on Navidrome to read Kodi-style `artist.nfo` files. Artist portraits use the library artwork cache. Compilation-only performers can have portraits and biographies without an artist folder or sidecar. They remain accessible through search and direct links and are excluded from Similar Artists. Presa also supports server-supplied biographies and a Wikipedia fallback. |
+| Search Apple Music | Install Apple Music on the device running Presa. This command opens the native app independently of the server’s `apple-music` metadata agent. |
 
 For configuration and behavior, see [Radio and AudioMuse](#radio-and-audiomuse) and [library sources](docs/LIBRARY_SOURCES.md).
 
 ## Build and launch
 
 ```sh
-cargo build --release --bin textamp
-./target/release/textamp
+cargo build --release --bin presa
+./target/release/presa
 ```
 
 Development and test builds omit debug symbols and reuse `target/debug`, including
@@ -34,6 +41,8 @@ exceeds the 20 GiB budget. Use `CARGO_PROFILE_DEV_DEBUG=2` or
 `CARGO_PROFILE_TEST_DEBUG=2` only when debugger symbols are needed.
 
 Go to Random Album opens Album Details for a random catalog album without changing playback: R, Ctrl+Shift+R (or Alt+Shift+R) in the TUI, or ⌘⇧R and Discover → Go to Random Album in the desktop app.
+
+The library workspace shows the themed Presa ANSI wordmark when all its columns are closed.
 
 In the TUI, `[` toggles the left sidebar, `]` toggles the queue, and `^` switches
 between Library and Now Playing. Tab and Shift+Tab switch panels;
@@ -67,7 +76,9 @@ Downloads keep explicit audio copies and artwork in the data directory, separate
 from evictable caches. Clearing a download never deletes the source music. Saved
 tracks play locally, and album and artist details remain available from saved
 metadata. Network-only recommendations show “Unavailable offline” in offline mode. Transfers are bounded to two simultaneous tracks; completed
-copies survive restart, while unfinished jobs must be requested again.
+copies survive restart, while unfinished jobs must be requested again. On iPhone
+and iPad, Presa requests limited background time for the shared transfer queue.
+Android also continues transfers while the app process can run.
 
 Hold **Play** on an album and choose **Play Shuffled** to start a one-time shuffled queue. Album and playlist track lists hide the alphabet jumper in their original order. Now Playing dims **Lyrics** for tracks marked instrumental.
 
@@ -78,6 +89,7 @@ one library column at a time, with Library and Play Queue tabs, a mini-player
 that raises Now Playing,
 search and command-palette sheets, full-screen Settings, themes and character
 artwork. Swipe down to hide the onscreen keyboard and keep editing later.
+On iPhone, iPad and Android, Track Info and Similar Tracks open halfway up. Lyrics opens at full height. Visualizer opens in landscape. The Search shortcut on the app icon opens the keyboard.
 Queue rows support dragging, swipe deletion and Save Queue as Playlist.
 See [iOS build and platform details](docs/IOS.md).
 
@@ -86,15 +98,15 @@ Catalog search puts a matching full artist name first, including when you omit a
 ## macOS application
 
 The Mac GUI and TUI sidebars include **Audio Player**. Connect the player in MTP (file transfer) mode. Choose Navidrome
-playlists in the column (in the terminal, use Up/Down and Space to check a playlist, or / to filter long lists) and select **Review Sync…** to inspect additions, updates, removals and matching files. **Apply Sync** transfers the changes. If an MTP transfer is interrupted, Textamp tries to reconnect to the same player and storage up to three times and retries the interrupted file. **On this player…** searches the indexed files across libraries.
+playlists in the column (in the terminal, use Up/Down and Space to check a playlist, or / to filter long lists) and select **Review Sync…** to inspect additions, updates, removals and matching files. **Apply Sync** transfers the changes. If an MTP transfer is interrupted, Presa tries to reconnect to the same player and storage up to three times and retries the interrupted file. **On this player…** searches the indexed files across libraries.
 The queue has **Next** and **History** tabs. The docked queue starts collapsed on Mac, in the TUI and on wide iPad. Adding tracks opens **Next**. Replacing the queue and starting playback opens the queue, retaining its tab if already open. Undo and automatic radio refill preserve the current pane. On compact iOS screens, adding tracks keeps the current browsing screen. Shuffle keeps the current track first (or the first queued track before playback starts) and shuffles the rest. Playing a later queue entry clears the entries above it. Skipped entries do not count as plays. History retains up to 512 plays across launches. On Mac, the trash button on the right sidebar clears the selected queue tab. Clearing History preserves upcoming music. In the TUI queue, press **h** to switch tabs and **c** in History to clear it.
 
-Audio Player lists the last successful sync with each player on this Mac, including disconnected players. Each new summary includes files copied, unchanged and removed, audio bytes downloaded and listens imported. **Clear Sync History** clears the saved summaries. The activity log separately retains six days of sync activity, including filenames, reasons for transfers, the audio source, and whether Textamp wrote the file or kept the existing copy.
+Audio Player lists the last successful sync with each player on this Mac, including disconnected players. Each new summary includes files copied, unchanged and removed, audio bytes downloaded and listens imported. **Clear Sync History** clears the saved summaries. The activity log separately retains six days of sync activity, including filenames, reasons for transfers, the audio source, and whether Presa wrote the file or kept the existing copy.
 The player carries its sync selections between Macs configured for the same library.
-Synced tracks are organized as `Textamp <library ID>/Artist/Album/01 Title.ext` on the player.
+Synced tracks are organized as `Presa <library ID>/Artist/Album/01 Title.ext` on the player.
 For WebDAV, browse and filter cached folders or open **Synced folders** to review
 and uncheck folders synced from the current library. WebDAV keeps the original
-paths in its own `Textamp <library ID>` folder. Sync compares the server’s file
+paths in its own `Presa <library ID>` folder. Sync compares the server’s file
 versions with the player’s records and reuses matching files, even on a computer with an empty download cache. If WebDAV supplies no usable version, sync downloads a comparison copy on the computer and replaces the player file only when its bytes differ. Navidrome sync uses changes visible in the song catalog to decide which files need comparing. You can browse
 other sections of the app while a sync runs.
 See [MP3 player setup and limitations](docs/MP3_PLAYERS.md).
@@ -102,9 +114,9 @@ See [MP3 player setup and limitations](docs/MP3_PLAYERS.md).
 The desktop-enabled build is one application with three launch modes:
 
 ```sh
-~/Applications/Textamp.app/Contents/MacOS/textamp --gui
-~/Applications/Textamp.app/Contents/MacOS/textamp --text
-~/Applications/Textamp.app/Contents/MacOS/textamp --terminal
+~/Applications/Presa.app/Contents/MacOS/presa --gui
+~/Applications/Presa.app/Contents/MacOS/presa --text
+~/Applications/Presa.app/Contents/MacOS/presa --terminal
 ```
 
 Finder launch and desktop builds without a mode flag restore the last successful
@@ -123,22 +135,22 @@ application focuses its window. New arguments are not forwarded to an existing
 process by `open --args`.
 
 The default Cargo build remains a standalone cross-platform TUI. For a native
-macOS build use `cargo run --features desktop --bin textamp -- --gui`, or package
-with `packaging/macos-desktop/build.sh --release` into `target/desktop/Textamp.app`.
+macOS build use `cargo run --features desktop --bin presa -- --gui`, or package
+with `packaging/macos-desktop/build.sh --release` into `target/desktop/Presa.app`.
 
 For a separate interactive profile, run `packaging/macos-desktop/build.sh --preview`
-and open `target/desktop/Textamp Preview.app`. Preview packaging uses the incremental
+and open `target/desktop/Presa Preview.app`. Preview packaging uses the incremental
 development build and shares the feature graph used by desktop tests. Add
 `--release` for an optimized Preview. That bundle keeps its own XDG
 configuration, credentials, data, state and cache directories, including when
 opened from Finder. It does not use the TUI profile.
 
-The desktop uses GPUI Kit controls throughout: Settings pages/groups and forms,
+The desktop builds with Rust 1.100.1 and GPUI 0.3.0 from the [standalone GPUI repository](https://github.com/zed-industries/gpui). It uses GPUI Kit controls throughout: Settings pages/groups and forms,
 masked credential inputs, list items, menus, tabs, dialogs, breadcrumbs,
 metadata descriptions, scrollbars, status bars and transport sliders. See the
 GUI-only component policy in [AGENTS.md](AGENTS.md).
 
-Settings (**Textamp → Settings…**, **⌘,**) uses an overlay, with the same six categories as the TUI. Libraries, Appearance, Behavior, Sidebar, Caches and About appear in that order. Behavior groups streaming, queue and search preferences.
+Settings (**Presa → Settings…**, **⌘,**) uses an overlay, with the same six categories as the TUI. Libraries, Appearance, Behavior, Sidebar, Caches and About appear in that order. Behavior groups streaming, queue and search preferences.
 Appearance offers Text and GUI in one Mode control; standalone terminals omit it. Theme previews show the highlighted choice; confirmation applies it.
 Libraries accepts Subsonic/Navidrome, WebDAV and local sources plus optional
 AudioMuse credentials. Opening Settings or saving a connection leaves the active
@@ -160,7 +172,7 @@ the last open Miller column. **⌘-click** and **Shift-click** select multiple t
 right-click targets the clicked item and preserves an appropriate existing group.
 Artist columns start with All Tracks. Album pages show cover art, metadata and tracks, with Artist Biography and Album Info on either side of Play. Track Details includes available lyrics and track-specific artwork. In the terminal, Left and Right choose playback controls, Down selects a similar track, and Page Up and Page Down scroll through the lyrics. Similar Albums shows recommended releases in a cover grid beneath the tracks. Similar Artists follows with portraits of artists that Navidrome associates with the album artist. Artist album lists show a centered portrait and biography excerpt above the albums, with a Similar Artists grid below.
 
-Click empty space in the transport bar to open Now Playing or return to the library. Click transport metadata to open Now Playing. On Mac, click the cover to enter mini mode and click it again to return. The Mac sidebar’s top-level icons stay accessible beside the player. The left sidebar has a visibility toggle. Next and History on the right open the queue to that view. Click the selected icon again to close it. Search, Settings, the command palette and Radio sit below Next and History on the right. Click Radio to start the selected station or hold it to choose a station for future clicks. The Mac transport includes a track favorite button and opens Lyrics, Visualizer, Track Info and Similar Tracks in separate windows. In the album toolbar, the heart follows the queue actions. A checkmark opens Remove Download when the whole album is saved.
+Click empty space in the transport bar to open Now Playing or return to the library. Click transport metadata to open Now Playing. On Mac, click the cover to enter mini mode and click it again to return. The Mac sidebar’s top-level icons stay accessible beside the player. The left sidebar has a visibility toggle. Next and History on the right open the queue to that view. Click the selected icon again to close it. Search, Settings, the command palette and Radio sit below Next and History on the right. Click Radio to start the selected station or hold it to choose a station for future clicks. In the terminal, Alt+T focuses the transport. Use arrows and Enter or click Favorite, Lyrics, Track Info and Similar Tracks. On the Mac transport, the track favorite, Lyrics, Track Info and Similar Tracks buttons sit below the volume slider and open inside the main window. In the album toolbar, the heart follows the queue actions. A checkmark opens Remove Download when the whole album is saved.
 A small chevron collapses the player back to the bottom; library selection and
 scroll positions stay in place. The artwork header and queue remain resizable;
 transport controls keep their horizontal alignment throughout the transition.
@@ -214,7 +226,13 @@ below the transport. The focused column’s displayed-row count appears there on
 column headers contain the title and relevant controls.
 Radio Stations is available in the queue’s Radio menu, Discover and the command
 palette. Artist Mix and seed-based stations use a single chooser.
-In text mode, F6 or the column’s ≡ button opens View → View Options in the command palette. The Mac menu bar uses the same submenu. Unavailable options appear dimmed.
+Search opens near the top of the window in both desktop modes. Recent choices appear when available. Typing expands a single ranked list across artists, albums, tracks, playlists and genres. Delete removes the highlighted recent choice. Enter in the field submits the query. Down moves to the results, where Enter opens the highlighted item.
+
+F6 or the column’s View Options button opens a dedicated window in both the GUI and TUI. The command palette and Mac View menu also offer individual view commands.
+
+On a Navidrome artist page, **View Options → Refresh from Server** updates known releases
+and checks for new artist credits in the server’s search results. If you edited music
+tags, let Navidrome pick up the changes first.
 
 Single-album pages keep tracks in release order. View Options puts sort and direction
 first, then layout and grouping, then visibility controls. Recently Played albums
@@ -222,7 +240,7 @@ offer **Last played** (newest first). Choose **Reverse order** for oldest first.
 defaults on and is remembered by column type across both presentations; playlists
 also have Group by album. Album columns default to **Grid**, including grouped downloads and playlists.
 On the Mac, drag tracks or albums onto an editable Navidrome playlist in the sidebar or a playlist column.
-Use **Artwork Size** in View Options to resize grid covers and list thumbnails. Drag the slider on Mac, or highlight it and press Left or Right in the terminal. Artwork size and layout are saved by column type. **Reset View**, available in the command palette, the Mac View menu and mobile Settings, restores layout, sorting, grouping, artwork rendering, artwork visibility and size, compilation artist visibility and sidebar defaults across all libraries. It preserves the theme, library connections, audio settings, playback, queue, history and downloads.
+Use **Artwork Size** in View Options to resize album covers in grids and lists. The GUI and terminal use the same cover dimensions and grid column widths at each size, rounded to whole cells in the terminal. Artist portraits and navigation rows keep their standard size. Drag the slider in either desktop mode. In the terminal, click a slider position or highlight the slider and press Left or Right. Artwork size and layout are saved by column type. **Reset View**, available in the command palette, the Mac View menu and mobile Settings, restores layout, sorting, grouping, artwork rendering, artwork visibility and size, artist visibility and sidebar defaults across all libraries. It preserves the theme, library connections, audio settings, playback, queue, history and downloads.
 
 Choose **List** or **Grid** for album and artist listings. **Show artwork** controls thumbnails independently. Artwork is on by default in grids and album lists. Other lists start with artwork off. In the Mac grid, Left and Right
 move between covers, Up and Down move by row, and Return opens the selected album. On an artist’s page, the web search button appears below the portrait
@@ -237,7 +255,9 @@ View → Reset View restores panel sizes. Artist, album and genre metadata links
 open the corresponding library view and reveal the selected entry in its column.
 Keyboard selection and scrolling are immediate; child inspection waits for a
 250 ms pause during rapid navigation. Existing child columns, details and artwork
-stay visible throughout the pause and any replacement listing request. Queue Return and Play use the existing
+stay visible throughout the pause and any replacement listing request. A single click
+on an album immediately shows its column and fills in the tracks as they arrive.
+Switching albums preserves the column widths. Queue Return and Play use the existing
 queue position, including repeated occurrences of a track.
 
 Journey uses explicit start/end choices and a maximum track count. Preview Journey
@@ -255,7 +275,7 @@ Global command-palette actions are also available in the native menu bar,
 including volume/seek, sorting, radio/queue-edit tools, provider queue commands and the
 current radio-station hierarchy. Bare letter keys jump within the focused column.
 
-Textamp recalculates station availability from each Navidrome catalog when it loads or refreshes. Mood, genre and decade choices require two distinct matching tracks. AudioMuse mood choices are checked against the selected library when Mood Mix opens. Local and WebDAV libraries use playable files found during folder scanning and browsing. A WebDAV album folder can supply artwork in `cover.jpg`; embedded track artwork takes precedence during playback.
+Presa recalculates station availability from each Navidrome catalog when it loads or refreshes. Mood, genre and decade choices require two distinct matching tracks. AudioMuse mood choices are checked against the selected library when Mood Mix opens. Local and WebDAV libraries use playable files found during folder scanning and browsing. A WebDAV album folder can supply artwork in `cover.jpg`; embedded track artwork takes precedence during playback.
 
 Radio in the sidebar, Discover → Radio, and the queue’s Radio button all open the same Radio columns in the library workspace. Radio lists stations and station categories. One-time edits such as Shuffle, Twofer and Stretch live in Queue Tools. Artist Mix opens an artist chooser. On iPhone and iPad, search by name, add or remove artists, then tap Play Mix. Stations requiring an input open their controls immediately in the detail pane; selecting them does not start playback. Discover includes Radio, AI, Journey, Library Mix, random album playback and Go to Random Album.
 The alphabet index has its own strip beside eligible lists and grids. Library navigation dismisses discovery popups and their
@@ -265,6 +285,8 @@ Native dialogs present search and adjacent result details, similar/related music
 biographies, lyrics/analysis, sorting, output
 selection, library management and confirmations. Capability checks, cancellation,
 request identities and stale-response protection remain shared with the TUI.
+In terminal artwork grids, the wheel scrolls one text line at a time. Dragging the scrollbar can reveal part of a cover or caption. Arrow keys move the highlighted item into view.
+
 Library lists alternate subtle row backgrounds across themes, including when filtered or scrolled. The root sidebar, artwork grids, queue and history use uniform backgrounds.
 
 The brushed aluminum theme frames the Mac workspace in textured silver with an inset border. Mobile uses a narrower rim. The terminal uses flat silver surfaces and blue selections.
@@ -282,12 +304,12 @@ label to select it. The command palette includes **Full-screen Visualizer** and
 **Full-screen Artwork**. Missing art shows a placeholder; resizing uses the
 existing artwork and visualizer renderers.
 
-Textamp displays one library per Navidrome account, including music from every
+Presa displays one library per Navidrome account, including music from every
 server folder the account can access. The library switcher and cache settings use
 the saved account name. Settings → About displays
-the original colored ANSI logo.
+the themed Segno ANSI wordmark.
 
-Textamp uses the system audio output. Select speakers or headphones in your OS
+Presa uses the system audio output. Select speakers or headphones in your OS
 sound settings; playback volume remains in the transport bar.
 
 ⌘1 and ⌘3 show Library and Now Playing; ⌘2 toggles Play Queue. Shrinking Now Playing below 720 points wide or 520 points tall shows a
@@ -313,7 +335,7 @@ include shuffle, repeat, Twins, Twofer, Stretch, Doppelganger, Opposite Day, Ene
 Queue Type and Auto-Mix. The queue heading identifies the active station or continuation mode.
 
 Now Playing places the visualizer between the artwork and the transport. Settings has a category pane and a content pane; About displays the
-original colored ANSI logo. Both frontends use the system's audio output.
+themed Segno ANSI wordmark. Both frontends use the system's audio output.
 
 Terminal columns share the available width equally and scroll horizontally when they
 reach their minimum width. Shift+wheel pans the columns; opening a column reveals it.
@@ -422,7 +444,7 @@ press Enter to search. Settings → Appearance previews a highlighted theme usin
 Search boxes support `AND`, `OR`, and `NOT`, with parentheses and quoted exact
 phrases. Adjacent terms imply `AND`; `NOT` binds first, then `AND`, then `OR`.
 The “white on black” theme uses pure black backgrounds and 50% white text, with underlining for selected list items.
-Textamp → Sidebar controls which sections and system lists are shown.
+Presa → Sidebar controls which sections and system lists are shown.
 
 Local/WebDAV browse lazily, directories first, in natural filename order (`2`
 before `10`). Playing a file queues its folder from that point. Search covers
@@ -442,9 +464,20 @@ albums. Artists who appear only on compilations are kept out of the main artist
 list; their music remains available through Compilations and search. Various
 Artists releases remain compilations even when only one performer's tracks are
 present. Single-artist collections, such as greatest hits, stay with the performer
-when the album credit and complete track list agree. Ordinary
-albums with guest artists are not treated as compilations just for having guests. If Artist A owns an album and Artist B performs a track, the full album appears in both artists’ album lists under its original album credit. On another artist’s ordinary album, an explicit Richard D. James or solo alias credit (including a named remix such as “AFX slow mix”) links the whole album to James and the credited alias. Only the credited recordings appear in their track listings.
-Compilation lists start with **All Tracks**. Artist compilation views start with that artist’s tracks. **View Options → Show All Artists** reveals the other performers on the same releases, including in the artist’s All Tracks view.
+when the album credit and complete track list agree.
+
+**Appearances** lists ordinary releases where the artist has a recording credit
+and another artist holds the album credit, or where the album credit is missing.
+Each entry opens the complete release in track order. The album artist keeps the
+release in their regular album list. Structured artist tags and semicolon-separated
+names credit each performer independently. Ampersands and the word “and” remain
+part of artist names. On another artist’s ordinary album, a named Richard D. James
+remix also credits James and the identified recording alias.
+
+Opening an album under **Compilations** also shows its complete track list.
+The separate **All Tracks** row in an artist’s Compilations section starts with
+their credited recordings. **View Options → Show All Artists** expands that list.
+Track Details shows the recording artist and the supplied album artist.
 
 This grouping uses cached album and track metadata, not AI, and never changes
 your music tags. It is rebuilt on cache load and library refresh. Older caches
@@ -462,7 +495,7 @@ ambiguous matches are not guessed, including when another match has no English
 article. Conflicting server identities are withheld; Wikipedia retains its strict
 identity checks. An image failure does not discard loaded biography text. If both biography
 sources are unavailable, the pane says “No biography available”.
-While a biography loads, the artist column offers web search. The preview and its …more button appear when usable text arrives. Textamp keeps up to 32 completed lookups in memory for the active library. A result with prose is reusable for 24 hours and a miss for one hour. Refresh Library clears those results.
+While a biography loads, the artist column offers web search. The preview and its …more button appear when usable text arrives. Presa keeps up to 32 completed lookups in memory for the active library. A result with prose is reusable for 24 hours and a miss for one hour. Refresh Library clears those results.
 
 Navidrome supports biographies through optional external agents, but their
 availability depends on server configuration and coverage. Articles show clean text and photos. Arrows
@@ -474,13 +507,13 @@ Apple Music and YouTube searches are enabled by default; Spotify can be enabled
 under Settings → Behavior. The iOS overflow menu offers app-only searches. External search
 uses visible details first, then the active artist or album column, then the playing
 track; commands are disabled without a music subject. All enabled services are
-available in the contextual palette. Search Apple Music uses ⌘⇧A on Apple keyboards or Ctrl+Shift+A in the desktop and terminal interfaces. On iOS, for a selected song, album, or artist, Textamp checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Textamp cannot resolve an exact match, it sends the original query to the Music app.
+available in the contextual palette. Search Apple Music uses ⌘⇧A on Apple keyboards or Ctrl+Shift+A in the desktop and terminal interfaces. On iOS, for a selected song, album, or artist, Presa checks Apple’s U.S. catalog for an exact match and opens its link in Music. When Presa cannot resolve an exact match, it sends the original query to the Music app.
 
 ## Radio and AudioMuse
 
 Each radio station needs playable music from at least 20 distinct albums credited to 20 distinct album artists. A session queues at most one track from each album, including refills. Starting a new session makes those albums eligible again. Browsing albums and decades has no minimum.
 
-Textamp rebuilds catalog station choices when it loads a library or finishes a refresh. Local folder scans use embedded album and album-artist tags from sampled files. For WebDAV, Textamp learns those credits from files opened for playback in the active library. Artist and sonic mixes check the recommendations for the chosen seed before starting playback.
+Presa rebuilds catalog station choices when it loads a library or finishes a refresh. Local folder scans use embedded album and album-artist tags from sampled files. For WebDAV, Presa learns those credits from files opened for playback in the active library. Artist and sonic mixes check the recommendations for the chosen seed before starting playback.
 **Alt+R** starts Play Random Albums. Sonic Mix continues the current song before
 matches; a different selected seed plays first. It is also in the track menu.
 
@@ -531,12 +564,12 @@ prompt. Track
 details show all track genre tags. Track context menus offer playback and queue operations for the selected track and following tracks.
 
 Results resolve by exact server track IDs, not guessed titles. No playlist is
-created unless you save the queue. Textamp does not start scans, alter tags,
+created unless you save the queue. Presa does not start scans, alter tags,
 change AudioMuse settings or access its database. Disabling Sonic features hides
 AudioMuse discovery; its connection can still be managed in Settings.
 
 **Opposite Day** and **Enemies** require **Distant Rank v1**, a custom plugin
-that must be installed separately on the AudioMuse server. Textamp uses the
+that must be installed separately on the AudioMuse server. Presa uses the
 saved AudioMuse connection and limits replacements to the active Navidrome
 library. The first edit can take longer while AudioMuse loads its ranking index.
 
@@ -566,6 +599,18 @@ Saved data opens first. Metadata refreshes weekly while a library is in use;
 shares the weekly/manual policy and fetches changed records. Folder scans and
 changed AudioMuse metadata batches use up to four concurrent requests.
 
+If a Navidrome refresh fails, you can keep browsing the saved library. Choose
+**Retry** in the desktop error bar to try again immediately. Automatic refresh
+checks pause for 15 minutes after a failure. Returning online can retry sooner.
+If a catalog page times out or the server is temporarily unavailable, Presa
+retries that range in smaller requests and continues from there.
+If the full artist index times out, Presa requests artists in pages of 500.
+A failed page leaves the saved catalog intact. Refreshing an already open
+library keeps its current rows available. For every library size, Presa streams
+the replacement track list into a temporary compressed cache file. It checks
+every page before committing the file, then releases the old track index before
+loading the new one. This applies to the desktop, terminal and mobile apps.
+
 Live Navidrome album collections, including Recently Added, update the selected
 library’s album and artist listings and local search. Opening an album in a
 collection also refreshes its tracks. These updates survive restart and leave
@@ -574,7 +619,9 @@ the weekly full-library refresh schedule intact.
 The Subsonic / Navidrome connection form includes optional AudioMuse fields,
 so both connections can be checked and saved together. Leave the AudioMuse URL
 blank to skip it or retain an existing connection.
-New libraries start their metadata scan in the background.
+Server addresses without a scheme use HTTPS. Include `http://` for an HTTP-only
+server. For aliases that redirect to another host or port, enter the destination
+address directly. New libraries start their metadata scan in the background.
 
 In **Settings → Libraries**, use **A / Add library**, **Enter / Manage**, or
 **F5 / Re-scan** for the selected library. F5 cancels a running scan. Its status
@@ -587,10 +634,10 @@ cache** removes only that library's metadata/analysis; reopen or re-scan to rebu
 Shared artwork has a separately labelled clear control. Music and sign-ins stay
 untouched.
 
-Shared artwork, waveform and spectrogram caches live separately. When a waveform or spectrogram needs its own network transfer, Textamp streams up to 512 MiB per track into a temporary file. Analysis reads downloaded tracks and prepared playback files directly from disk, regardless of size.
+Shared artwork, waveform and spectrogram caches live separately. When a waveform or spectrogram needs its own network transfer, Presa streams up to 512 MiB per track into a temporary file. Analysis reads downloaded tracks and prepared playback files directly from disk, regardless of size.
 Renaming a library does not change its cache identity.
-XDG overrides are honored; macOS defaults are `~/Library/Application Support/textamp`
-for configuration/private credentials and `~/Library/Caches/textamp` for caches.
+XDG overrides are honored; macOS defaults are `~/Library/Application Support/presa`
+for configuration/private credentials and `~/Library/Caches/presa` for caches.
 Provider snapshots live in `sources/` beneath the cache directory.
 
 ## Architecture and checks
@@ -611,7 +658,7 @@ and playback identities reject late completions.
 cargo test
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo build --release --bin textamp
+cargo build --release --bin presa
 ```
 
 `cargo run --example navidrome_check` performs read-only checks using saved access;
@@ -625,7 +672,7 @@ they modify fixture playlists, favorites, ratings, play history and saved queues
 
 ## License
 
-Textamp source is released under the Unlicense. Dependencies retain their own licenses.
+Presa source is released under the Unlicense. Dependencies retain their own licenses.
 
 Library jumps retain six previous library views. Backspace, the Back button,
 or Alt+Left restores the previous view, including its selections and scroll

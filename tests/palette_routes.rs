@@ -1,15 +1,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use textamp::app::action::{QueueAction, RadioAction, SearchAction};
-use textamp::app::command_palette::{self};
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::handlers::key_input;
-use textamp::app::state::{
+use presa::app::action::{QueueAction, RadioAction, SearchAction};
+use presa::app::command_palette::{self};
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::handlers::key_input;
+use presa::app::state::{
     BrowseCategory, BrowseColumn, BrowseItem, PaletteCommandKind, PlaybackMode, View,
 };
-use textamp::app::{Action, AppState};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::models::{Station, Track};
+use presa::app::{Action, AppState};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::models::{Station, Track};
 
 use tokio::sync::mpsc;
 mod common;
@@ -29,7 +29,7 @@ fn column(keys: &[&str]) -> BrowseColumn {
 
 fn enable_library_radio(state: &mut AppState) {
     let albums: Vec<_> = (0..20)
-        .map(|i| textamp::library::models::Album {
+        .map(|i| presa::library::models::Album {
             rating_key: format!("album-{i}"),
             parent_rating_key: Some(format!("artist-{i}")),
             ..Default::default()
@@ -37,14 +37,14 @@ fn enable_library_radio(state: &mut AppState) {
         .collect();
     let tracks: Vec<_> = albums
         .iter()
-        .map(|a| textamp::library::track::Track {
+        .map(|a| presa::library::track::Track {
             rating_key: format!("song-{}", a.rating_key),
             parent_rating_key: Some(a.rating_key.clone()),
             ..Default::default()
         })
         .collect();
     state.library.radio_availability =
-        textamp::services::radio::Availability::build(&tracks, &albums).into();
+        presa::services::radio::Availability::build(&tracks, &albums).into();
 }
 
 fn run_label(state: &mut AppState, label: &str) -> Vec<Action> {
@@ -59,8 +59,8 @@ fn run_label(state: &mut AppState, label: &str) -> Vec<Action> {
 fn track_context_and_palette_start_sonic_radio_from_the_focused_track() {
     let mut state = common::navidrome_state();
     state.sources.audiomuse.connections.insert(
-        textamp::app::sources::audiomuse::key(state.sources.active.navidrome().unwrap()),
-        textamp::audiomuse::Connection {
+        presa::app::sources::audiomuse::key(state.sources.active.navidrome().unwrap()),
+        presa::audiomuse::Connection {
             url: "http://127.0.0.1:1".into(),
             username: "fixture".into(),
             server: "Music".into(),
@@ -71,17 +71,17 @@ fn track_context_and_palette_start_sonic_radio_from_the_focused_track() {
     state.queue.index = Some(0);
     state.list_state.queue_index = 1;
     let entries =
-        textamp::app::track_context::track_context_entries(&state, &track("selected"), false);
+        presa::app::track_context::track_context_entries(&state, &track("selected"), false);
     assert!(
         entries
             .iter()
-            .any(|e| matches!(e.kind, textamp::app::track_context::ContextKind::SonicRadio))
+            .any(|e| matches!(e.kind, presa::app::track_context::ContextKind::SonicRadio))
     );
     let actions = run_label(&mut state, "Start Sonic Mix based on track");
     assert!(
         matches!(actions.as_slice(), [Action::Radio(RadioAction::StartSonicRadio(track))] if track.rating_key == "selected")
     );
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("local".into());
+    state.sources.active = presa::app::sources::ActiveSource::Folder("local".into());
     assert!(
         !command_palette::materialize_entries(&state)
             .iter()
@@ -127,8 +127,8 @@ fn colon_q_enter_quits_from_browse_and_playback_views() {
             assert!(matches!(
                 actions.as_slice(),
                 [
-                    Action::Settings(textamp::app::action::SettingsAction::PersistCommandHistory),
-                    Action::System(textamp::app::action::SystemAction::Quit)
+                    Action::Settings(presa::app::action::SettingsAction::PersistCommandHistory),
+                    Action::System(presa::app::action::SystemAction::Quit)
                 ]
             ));
             assert!(!state.palette.open);
@@ -209,8 +209,8 @@ fn queue_and_radio_contexts_ignore_retained_browse_and_similar_selections() {
             );
             let open = run_label(&mut state, "Open in Library");
             assert!(
-                matches!(open.as_slice(), [Action::Browse(textamp::app::action::BrowseAction::OpenDetailsInLibrary {
-                track, destination: textamp::app::library_details::Destination::Track
+                matches!(open.as_slice(), [Action::Browse(presa::app::action::BrowseAction::OpenDetailsInLibrary {
+                track, destination: presa::app::library_details::Destination::Track
             })] if track.rating_key == expected[0])
             );
             if view == View::NowPlaying {
@@ -281,10 +281,10 @@ fn refresh_palette_matches_f5_in_every_category() {
 
 #[test]
 fn tui_radio_renders_only_the_station_catalog_and_stops_at_its_last_row() {
-    use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::{
+    use presa::app::{
         action::BrowseAction, radio_navigation, sources::navidrome, state::LibraryRoot,
     };
+    use ratatui::{Terminal, backend::TestBackend};
 
     let mut state = common::navidrome_state();
     enable_library_radio(&mut state);
@@ -294,7 +294,7 @@ fn tui_radio_renders_only_the_station_catalog_and_stops_at_its_last_row() {
     navidrome::intercept(&BrowseAction::LoadStations.into(), &mut state, &tx);
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let rows = &state.hit_regions.station_rows;
     assert!(
@@ -319,7 +319,7 @@ fn utility_rows_are_native_commands_not_station_urls_in_both_playback_views() {
         state.active_library = Some("navidrome:fixture:all".into());
         enable_library_radio(&mut state);
         state.view = view;
-        state.station_nav.columns = vec![textamp::app::state::StationColumn::new(
+        state.station_nav.columns = vec![presa::app::state::StationColumn::new(
             None,
             "stations".into(),
             vec![
@@ -395,7 +395,7 @@ fn closing_the_palette_before_station_choices_arrive_does_not_reopen_it() {
 
     let (tx, _) = mpsc::channel(8);
     handle_core_event(
-        textamp::app::event::RadioEvent::StationChildrenLoaded {
+        presa::app::event::RadioEvent::StationChildrenLoaded {
             station_key: "/library/sections/5/mood".into(),
             station_title: "Mood Mix".into(),
             children: vec![station(
@@ -422,7 +422,7 @@ fn filtered_station_choices_are_leaves_regardless_of_their_identifiers() {
         choice.identifier = Some(kind.into());
         assert!(!choice.is_category());
         let mut state = AppState::new();
-        state.station_nav.columns = vec![textamp::app::state::StationColumn::new(
+        state.station_nav.columns = vec![presa::app::state::StationColumn::new(
             None,
             "stations".into(),
             vec![choice],
@@ -481,7 +481,7 @@ fn palette_submenus_preserve_context_and_global_fuzzy_search() {
     let entry = &state.palette.entries[state.palette.matches[0]];
     assert!(matches!(
         entry.command,
-        PaletteCommandKind::ApplySort(textamp::app::state::ColumnSortMode::ByTitle)
+        PaletteCommandKind::ApplySort(presa::app::state::ColumnSortMode::ByTitle)
     ));
     assert!(!state.palette.matches.iter().any(|&index| matches!(
         state.palette.entries[index].command,
@@ -509,7 +509,7 @@ fn palette_puts_selection_actions_before_menu_groups_and_browses_queue_destinati
     assert!(
         commands[..first_group]
             .iter()
-            .all(|command| textamp::app::command_catalog::contextual(command))
+            .all(|command| presa::app::command_catalog::contextual(command))
     );
     assert!(
         !commands
@@ -523,7 +523,7 @@ fn palette_puts_selection_actions_before_menu_groups_and_browses_queue_destinati
             let entry = &state.palette.entries[index];
             (
                 entry.label.clone(),
-                textamp::app::command_catalog::path(&entry.command),
+                presa::app::command_catalog::path(&entry.command),
             )
         })
         .collect();
@@ -583,7 +583,7 @@ fn palette_root_promotes_available_music_searches_with_canonical_routes() {
         PaletteCommandKind::SearchAppleMusic | PaletteCommandKind::OpenSettings
     )));
     command_palette::run(
-        PaletteCommandKind::OpenCommandGroup(vec!["Textamp".into()]),
+        PaletteCommandKind::OpenCommandGroup(vec!["Presa".into()]),
         &mut state,
     );
     assert!(state.palette.matches.iter().any(|&i| matches!(
@@ -610,12 +610,12 @@ fn palette_root_promotes_available_music_searches_with_canonical_routes() {
         .unwrap();
     assert!(search < group);
     let context =
-        textamp::app::track_context::track_context_entries(&state, &track("selected"), false);
+        presa::app::track_context::track_context_entries(&state, &track("selected"), false);
     for entry in context {
         if matches!(
             entry.kind,
-            textamp::app::track_context::ContextKind::Separator
-                | textamp::app::track_context::ContextKind::SearchExternal(_)
+            presa::app::track_context::ContextKind::Separator
+                | presa::app::track_context::ContextKind::SearchExternal(_)
         ) {
             continue;
         }
@@ -623,7 +623,7 @@ fn palette_root_promotes_available_music_searches_with_canonical_routes() {
             kind: entry.kind,
             track: Box::new(track("selected")),
         };
-        if textamp::app::command_catalog::disabled_reason(&state, &command).is_some() {
+        if presa::app::command_catalog::disabled_reason(&state, &command).is_some() {
             continue;
         }
         let index = state
@@ -654,13 +654,13 @@ fn palette_music_search_uses_selected_queue_track_before_the_playing_track() {
     state.queue.index = Some(0);
     state.list_state.queue_index = 1;
     assert_eq!(
-        textamp::app::external_search::query(&state).as_deref(),
+        presa::app::external_search::query(&state).as_deref(),
         Some("Artist - selected")
     );
     state.view = View::Browse;
     state.category_column_focused = true;
     assert_eq!(
-        textamp::app::external_search::query(&state).as_deref(),
+        presa::app::external_search::query(&state).as_deref(),
         Some("Artist - playing")
     );
 }

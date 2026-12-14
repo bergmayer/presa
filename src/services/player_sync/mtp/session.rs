@@ -226,7 +226,7 @@ pub(crate) fn scan(location: u32, name: &str) -> Result<Vec<Volume>> {
         } else {
             (info.identity(storage)?, None)
         };
-        let mount = crate::util::paths::get_cache_dir("textamp")
+        let mount = crate::util::paths::get_cache_dir("presa")
             .context("No cache directory")?
             .join("mtp")
             .join(&uuid);
@@ -238,7 +238,7 @@ pub(crate) fn scan(location: u32, name: &str) -> Result<Vec<Volume>> {
         }
         for dir in items
             .iter()
-            .filter(|o| o.folder && o.name.starts_with("Textamp "))
+            .filter(|o| o.folder && super::super::player_source(&o.name).is_some())
         {
             let path = mount.join(&dir.name);
             fs::create_dir_all(&path)?;
@@ -346,15 +346,15 @@ impl Session {
         self.worker.child.wait()?;
         let mut fresh =
             Self::open_verified(volume, Some(&self.device_identity), &self.worker.program)?;
-        let library = source.map(|id| format!("Textamp {}", super::super::plain_name(id)));
+        let library = source.map(super::super::plain_name);
         let mut stack = Vec::new();
         let mut objects = HashMap::new();
         for object in fresh.objects.into_values() {
             let path = self.root.join(&object.name);
             if !self.incremental
                 && object.folder
-                && object.name.starts_with("Textamp ")
-                && library.as_ref().is_none_or(|active| *active == object.name)
+                && super::super::player_source(&object.name)
+                    .is_some_and(|name| library.as_deref().is_none_or(|active| active == name))
             {
                 stack.push((path.clone(), object.id));
             }
@@ -382,9 +382,10 @@ impl Session {
             .values()
             .filter(|o| {
                 o.folder
-                    && o.name.starts_with("Textamp ")
+                    && super::super::player_source(&o.name).is_some()
                     && source.is_none_or(|id| {
-                        o.name == format!("Textamp {}", super::super::plain_name(id))
+                        super::super::player_source(&o.name)
+                            == Some(super::super::plain_name(id).as_str())
                     })
             })
             .map(|o| (self.root.join(&o.name), o.id))

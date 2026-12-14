@@ -289,11 +289,10 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
     let mut volume = None;
     if right.width >= 7 {
         let menu = Rect::new(right.x, row, 2, 1);
-        let lyrics = Rect::new(right.x + 3, row, 2, 1);
+
         let mute = Rect::new(right.x + 6, row, 2.min(right.width - 6), 1);
         for (rect, label, control) in [
             (menu, "… ", Control::Menu),
-            (lyrics, "¶ ", Control::Lyrics),
             (
                 mute,
                 if state.playback.muted { "× " } else { "◖ " },
@@ -302,6 +301,34 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         ] {
             frame.render_widget(Paragraph::new(label).style(button_style(control)), rect);
             controls.push((rect, control));
+        }
+        if right.height > 1 {
+            for (index, (label, control)) in [
+                (
+                    if crate::app::transport_controls::favorite(state) == Some(true) {
+                        "♥"
+                    } else {
+                        "♡"
+                    },
+                    Control::Favorite,
+                ),
+                ("¶", Control::Lyrics),
+                ("ⓘ", Control::Info),
+                ("≈", Control::Similar),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::new(
+                    right.x + index as u16 * right.width / 4,
+                    row + 1,
+                    (right.width / 4).min(3),
+                    1,
+                )
+                .intersection(right);
+                frame.render_widget(Paragraph::new(label).style(button_style(control)), rect);
+                controls.push((rect, control));
+            }
         }
         speaker = Some(mute);
         if right.width >= 12 {
@@ -331,6 +358,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         }
     }
     controls.push((center, Control::Player));
+    controls.sort_by_key(|(_, control)| Control::ALL.iter().position(|item| item == control));
     controls.retain(|(rect, _)| !rect.is_empty());
     state.hit_regions.borrow_mut().transport = Some(crate::app::presentation::TransportRegions {
         area: outer,

@@ -17,13 +17,13 @@ import tempfile
 import termios
 import time
 
-with tempfile.TemporaryDirectory(prefix="textamp-navidrome-tui-") as temporary:
+with tempfile.TemporaryDirectory(prefix="presa-navidrome-tui-") as temporary:
     root = pathlib.Path(temporary)
     env = os.environ.copy()
     for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         env[name] = str(root / name)
-        (pathlib.Path(env[name]) / "textamp").mkdir(parents=True)
-    config = pathlib.Path(env["XDG_CONFIG_HOME"]) / "textamp/config.toml"
+        (pathlib.Path(env[name]) / "presa").mkdir(parents=True)
+    config = pathlib.Path(env["XDG_CONFIG_HOME"]) / "presa/config.toml"
     config.write_text('''[default_navidrome]
 source_id = "fixture"
 [[navidrome_sources]]
@@ -32,7 +32,7 @@ name = "Fixture account"
 url = "http://127.0.0.1:14533"
 username = "fixture"
 ''')
-    secret = pathlib.Path(env["XDG_DATA_HOME"]) / "textamp/navidrome-credentials.toml"
+    secret = pathlib.Path(env["XDG_DATA_HOME"]) / "presa/navidrome-credentials.toml"
     secret.write_text('fixture = "fixture-password"\n')
     secret.chmod(0o600)
     env["TERM"] = "xterm-256color"
@@ -104,7 +104,7 @@ username = "fixture"
         assert "[[navidrome_sources.libraries]]" in saved, "discovered libraries were not persisted"
         assert saved.count("[[navidrome_sources]]") == 1, "editing created a duplicate account"
         assert secret.stat().st_mode & 0o777 == 0o600
-        log = pathlib.Path(env["XDG_STATE_HOME"]) / "textamp/textamp.log"
+        log = pathlib.Path(env["XDG_STATE_HOME"]) / "presa/presa.log"
         if log.exists():
             assert "fixture-password" not in log.read_text()
         print("PASS: Navidrome startup, artist/album/track navigation, playback controls, visualizer view, library manager, command palette, masked connection edit, private persistence, terminal restoration")

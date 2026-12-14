@@ -44,7 +44,7 @@ impl State {
             let mut store = self.store.clone();
             let events = events.clone();
             std::thread::Builder::new()
-                .name("textamp-download-store".into())
+                .name("presa-download-store".into())
                 .spawn(move || {
                     for mutation in receiver {
                         let (committed_job, result) = match mutation {
@@ -97,6 +97,16 @@ impl State {
             ),
             None => true,
         }
+    }
+
+    /// A host can request execution time while the shared transfer queue has work.
+    pub fn has_active_transfers(&self) -> bool {
+        !self.collection_requests.is_empty()
+            || self.jobs.values().any(|job| match job.phase {
+                Phase::Transferring { .. } | Phase::Committing { .. } => true,
+                Phase::Queued => !self.is_offline(),
+                Phase::Failed(_) => false,
+            })
     }
 
     /// Manual Offline Mode and network reachability are independent.
@@ -578,6 +588,19 @@ pub async fn dispatch(
                 _ => unreachable!(),
             }
             let offline = state.downloads.is_offline();
+            if !offline
+                && state.sources.active.navidrome().is_some()
+                && state.sources.listing.is_none()
+                && !crate::app::sources::cache::maintenance_paused(state)
+                && let Some(failure) = state
+                    .cache_mgmt
+                    .failures
+                    .get_mut(&crate::app::state::RefreshCategory::Artists)
+                && failure.retry_at.is_some()
+            {
+                failure.retry_at = Some(std::time::Instant::now());
+                crate::app::sources::navidrome::open(state, tx);
+            }
             if was_offline == offline {
                 return Ok(vec![]);
             }
@@ -683,6 +706,7 @@ async fn transfer(
         let bytes = match (source, &entry.track.origin) {
             (Source::Navidrome(session), TrackOrigin::Navidrome { song_id, .. }) => {
                 session
+                    .client
                     .download(song_id, &temporary, |received, total| {
                         let _ = tx.try_send(Event::Effect(
                             Command::Progress {
@@ -1011,7 +1035,11 @@ pub fn summary(state: &AppState, count: usize) -> String {
 }
 
 /// Use committed audio before asking a provider to connect. Never starts a second backend.
-pub fn play(state: &mut AppState, audio: &mut crate::audio::AudioPlayer) -> bool {
+pub fn play(
+    state: &mut AppState,
+    audio: &mut crate::audio::AudioPlayer,
+    tx: &mpsc::Sender<Event>,
+) -> bool {
     let Some(track) = state.current_track().cloned() else {
         return false;
     };
@@ -1019,13 +1047,55 @@ pub fn play(state: &mut AppState, audio: &mut crate::audio::AudioPlayer) -> bool
         return false;
     };
     let path = state.downloads.store.root.join(id).join("audio");
-    if !path.is_file() {
-        return false;
-    }
-    state.artwork.current_data = entry
+    let id = id.to_owned();
+    let expected = entry.bytes;
+    let image = entry
         .artwork
-        .then(|| std::fs::read(state.downloads.store.root.join(id).join("artwork")).ok())
-        .flatten();
+        .then(|| state.downloads.store.root.join(&id).join("artwork"));
+    audio.stop_for_preparation();
+    state.playback.preparation_id = state.playback.preparation_id.wrapping_add(1);
+    state.playback.status = PlayStatus::Buffering;
+    state.playback.request_id = audio.playback_id();
+    let preparation = state.playback.preparation_id;
+    let library = state.library_generation;
+    let tx = tx.clone();
+    crate::app::tasks::spawn(async move {
+        let valid = tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == expected && expected > 0);
+        let artwork = if valid && let Some(path) = image {
+            tokio::fs::read(path).await.ok()
+        } else {
+            None
+        };
+        let _ = tx
+            .send(Event::Effect(
+                PlaybackAction::DownloadPrepared {
+                    preparation,
+                    library,
+                    id,
+                    valid,
+                    artwork,
+                }
+                .into(),
+            ))
+            .await;
+    });
+    true
+}
+
+pub(crate) fn play_verified(
+    state: &mut AppState,
+    audio: &mut crate::audio::AudioPlayer,
+    id: &str,
+    artwork: Option<Vec<u8>>,
+) {
+    let Some(track) = state.current_track().cloned() else {
+        return;
+    };
+    let path = state.downloads.store.root.join(id).join("audio");
+    state.artwork.current_data = artwork;
+    let paused = state.playback.paused_buffering_attempt.take() == Some(state.playback.request_id);
     state.sources.nav_tasks.remove("now-playing");
     state.playback.preparation_id = state.playback.preparation_id.wrapping_add(1);
     state.playback.scrobble = ScrobbleState::Pending;
@@ -1046,7 +1116,12 @@ pub fn play(state: &mut AppState, audio: &mut crate::audio::AudioPlayer) -> bool
             state.playback.request_id = audio.playback_id();
             state.playback.position_ms = 0;
             state.playback.duration_ms = track.duration_ms();
-            state.playback.status = PlayStatus::Playing;
+            state.playback.status = if paused {
+                audio.pause();
+                PlayStatus::Paused
+            } else {
+                PlayStatus::Playing
+            };
             state.playback.playback_started_at = Some(std::time::Instant::now());
         }
         Err(error) => {
@@ -1054,7 +1129,6 @@ pub fn play(state: &mut AppState, audio: &mut crate::audio::AudioPlayer) -> bool
             state.set_error(format!("Playback: {error}"));
         }
     }
-    true
 }
 
 /// Download operations exposed by native menus and both command palettes.
@@ -1353,6 +1427,20 @@ fn drill_saved_album(
             .map(|&i| root.tracks[i].clone())
             .collect::<Vec<_>>()
     } else if state.downloads.is_offline() {
+        // Browsing the library uses its track listing even if only one track
+        // has been downloaded. Downloads itself still shows the saved subset.
+        if state.sources.active.navidrome().is_some()
+            && state.library.compilations.album_keys(key).any(|member| {
+                state.library.track_lookup.albums.contains_key(member)
+                    || state
+                        .library
+                        .visited_album_tracks
+                        .get(member)
+                        .is_some_and(|tracks| !tracks.is_empty())
+            })
+        {
+            return None;
+        }
         saved_album(state, key)
     } else {
         return None;
@@ -1522,7 +1610,6 @@ pub(super) fn offline_artist(
     })
 }
 
-#[cfg(any(feature = "mobile", feature = "desktop"))]
 pub(crate) fn album_download_complete(state: &AppState, key: &str, tracks: &[Track]) -> bool {
     if tracks.is_empty() {
         return false;
@@ -1830,19 +1917,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (album, index, ok) in [
-                ("part-b", 2, true),
-                ("main", 0, false),
-                ("part-b", 2, true),
-                ("main", 0, true),
-                ("part-a", 1, true),
-            ] {
+            let mut fail_main = true;
+            'requests: loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.windows(4).any(|w| w == b"\r\n\r\n") {
                     let mut chunk = [0; 1024];
                     let count = socket.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
+                    if count == 0 {
+                        continue 'requests;
+                    }
                     request.extend_from_slice(&chunk[..count]);
                 }
                 let target = std::str::from_utf8(&request)
@@ -1852,7 +1936,14 @@ mod tests {
                     .unwrap();
                 let target = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
                 assert_eq!(target.path(), "/rest/getAlbum");
-                assert!(target.query_pairs().any(|(k, v)| k == "id" && v == album));
+                let album = target.query_pairs().find(|(k, _)| k == "id").unwrap().1;
+                let index = match album.as_ref() {
+                    "main" => 0,
+                    "part-a" => 1,
+                    "part-b" => 2,
+                    _ => panic!("unexpected member {album}"),
+                };
+                let ok = album != "main" || !std::mem::take(&mut fail_main);
                 let response = if ok {
                     serde_json::json!({"status":"ok","album":{"id":album,"name":"Same album title","songCount":1,
                         "song":[{"id":format!("track-{index}"),"title":"Same title","albumId":album,"track":index+1}]}})
@@ -1944,7 +2035,7 @@ mod tests {
         else {
             panic!("expected collection resolution")
         };
-        server.await.unwrap();
+        server.abort();
         let actions = dispatch(completion, &mut state, &tx).await.unwrap();
         let [Action::System(SystemAction::Downloads(Command::Tracks(selected)))] =
             actions.as_slice()
@@ -2102,7 +2193,12 @@ mod tests {
         state.queue.index = Some(0);
         state.playback_mode = PlaybackMode::Queue;
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
-        assert!(play(&mut state, &mut audio));
+        assert!(play(&mut state, &mut audio, &tx));
+        let Some(Event::Effect(Action::Playback(action))) = rx.recv().await else {
+            panic!("missing download completion")
+        };
+        super::super::handlers::dispatch_playback::dispatch(&tx, action, &mut state, &mut audio)
+            .unwrap();
         let super::super::sources::MediaPreparation::Ready(file) = &state.sources.media else {
             panic!("downloaded audio must be routed locally before a provider request");
         };

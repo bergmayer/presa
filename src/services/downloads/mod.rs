@@ -20,15 +20,17 @@ pub struct Entry {
 pub struct Store {
     pub root: PathBuf,
     entries: BTreeMap<String, Entry>,
+    unavailable: BTreeMap<String, Entry>,
     track_ids: HashMap<String, BTreeSet<String>>,
 }
 impl Default for Store {
     fn default() -> Self {
         Self {
-            root: crate::config::XdgPaths::new("textamp")
+            root: crate::config::XdgPaths::new("presa")
                 .data_dir
                 .join("downloads"),
             entries: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
             track_ids: HashMap::new(),
         }
     }
@@ -39,12 +41,12 @@ impl Store {
     /// Returns corrupt-index and filesystem errors without replacing the index.
     pub fn load(root: PathBuf) -> anyhow::Result<Self> {
         if !root.is_dir() {
-            return Self::read_index(root, true);
+            return Self::read_index(root, None);
         }
         let _lock = Self::lock(&root)?;
-        let mut store = Self::read_index(root, false)?;
+        let mut store = Self::read_index(root, None)?;
         store.reclaim_orphans()?;
-        Self::read_index(store.root, true)
+        Ok(store)
     }
 
     fn reclaim_orphans(&mut self) -> anyhow::Result<()> {
@@ -52,7 +54,11 @@ impl Store {
             let directory = directory?;
             let name = directory.file_name();
             let Some(id) = name.to_str() else { continue };
-            if !valid_id(id) || self.entries.contains_key(id) || !directory.file_type()?.is_dir() {
+            if !valid_id(id)
+                || self.entries.contains_key(id)
+                || self.unavailable.contains_key(id)
+                || !directory.file_type()?.is_dir()
+            {
                 continue;
             }
             let path = directory.path();
@@ -67,29 +73,37 @@ impl Store {
         Ok(())
     }
 
-    fn read_index(root: PathBuf, verify_audio: bool) -> anyhow::Result<Self> {
+    fn read_index(root: PathBuf, previous: Option<&Self>) -> anyhow::Result<Self> {
         let path = root.join("index.json");
-        let mut entries: BTreeMap<String, Entry> = match std::fs::read(path) {
+        let entries: BTreeMap<String, Entry> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error.into()),
         };
-        entries.retain(|id, entry| {
-            valid_id(id)
-                && (!verify_audio
-                    || root
-                        .join(id)
-                        .join("audio")
-                        .metadata()
-                        .is_ok_and(|metadata| metadata.len() == entry.bytes && entry.bytes > 0))
-        });
         let mut store = Self {
             root,
             entries: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
             track_ids: HashMap::new(),
         };
         for (id, entry) in entries {
-            store.insert_entry(id, entry);
+            if !valid_id(&id) {
+                continue;
+            }
+            if previous
+                .and_then(|old| old.entries.get(&id))
+                .is_some_and(|old| old.bytes == entry.bytes)
+                || store
+                    .root
+                    .join(&id)
+                    .join("audio")
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == entry.bytes && entry.bytes > 0)
+            {
+                store.insert_entry(id, entry);
+            } else {
+                store.unavailable.insert(id, entry);
+            }
         }
         Ok(store)
     }
@@ -131,6 +145,7 @@ impl Store {
     }
 
     pub fn remove_entry(&mut self, id: &str) -> Option<Entry> {
+        self.unavailable.remove(id);
         let entry = self.entries.remove(id)?;
         let key = &entry.track.rating_key;
         if let Some(ids) = self.track_ids.get_mut(key) {
@@ -148,7 +163,18 @@ impl Store {
     fn save(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&mut file, &self.entries)?;
+        if self.unavailable.is_empty() {
+            serde_json::to_writer(&mut file, &self.entries)?;
+        } else {
+            serde_json::to_writer(
+                &mut file,
+                &self
+                    .entries
+                    .iter()
+                    .chain(&self.unavailable)
+                    .collect::<BTreeMap<_, _>>(),
+            )?;
+        }
         file.as_file().sync_all()?;
         file.persist(self.root.join("index.json"))?;
         Ok(())
@@ -166,13 +192,13 @@ impl Store {
 
     fn lock_current(&mut self) -> anyhow::Result<std::fs::File> {
         let lock = Self::lock(&self.root)?;
-        *self = Self::read_index(self.root.clone(), false)?;
+        *self = Self::read_index(self.root.clone(), Some(self))?;
         Ok(lock)
     }
 
     /// Delete audio before forgetting its index entry so interrupted removals can resume.
     fn delete_audio(&mut self, id: &str) -> anyhow::Result<()> {
-        if self.entries.contains_key(id) {
+        if self.entries.contains_key(id) || self.unavailable.contains_key(id) {
             match std::fs::remove_dir_all(self.root.join(id)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -197,7 +223,12 @@ impl Store {
     pub fn clear(&mut self) -> anyhow::Result<()> {
         let _lock = self.lock_current()?;
         self.reclaim_orphans()?;
-        let ids = self.entries.keys().cloned().collect::<Vec<_>>();
+        let ids = self
+            .entries
+            .keys()
+            .chain(self.unavailable.keys())
+            .cloned()
+            .collect::<Vec<_>>();
         self.delete_entries(&ids)
     }
 
@@ -461,6 +492,13 @@ mod tests {
             },
         );
         store.save().unwrap();
-        assert!(Store::load(root.path().into()).unwrap().entries.is_empty());
+        let mut reopened = Store::load(root.path().into()).unwrap();
+        assert!(reopened.entries.is_empty());
+        reopened.remove(&"f".repeat(32)).unwrap();
+        assert!(reopened.entries.is_empty());
+        assert_eq!(
+            Store::load(root.path().into()).unwrap().unavailable.len(),
+            1
+        );
     }
 }

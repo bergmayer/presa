@@ -1,10 +1,10 @@
-//! Queue dispatch handlers: PlayTrack, PlayTrackFromCategory, PlayAlbum, EnqueueAlbum,
+//! Queue dispatch handlers: PlayTrack, PlayAlbum, EnqueueAlbum,
 //! ClearQueue, RemoveFromQueue, JumpToQueueIndex,
 //! EnqueueSelection, PromptSavePlaylist, SaveQueueAsPlaylist.
 
 use crate::app::action::{DataAction, QueueAction, QueueLoadIntent};
 use crate::app::state::{
-    BrowseCategory, BrowseItem, PlayStatus, PlaybackMode, QueueSortMode, SimilarMode, View,
+    BrowseCategory, BrowseItem, PlayStatus, PlaybackMode, QueueShuffle, SimilarMode, View,
 };
 use crate::app::{Action, AppState, Event};
 use crate::audio::AudioPlayer;
@@ -15,63 +15,44 @@ use tokio::sync::mpsc;
 
 use super::helpers;
 
-/// Get tracks from a folder column in display order, starting from `start_index`.
-///
-/// Uses the preloaded `all_tracks` cache for instant lookup (no API call).
-/// Returns a background fetch plan if `all_tracks` is empty.
-enum FolderTrackPlan {
-    Ready(Vec<Track>),
-    MissingCatalogTracks,
-}
-
-fn get_folder_tracks_from_index(state: &AppState, start_index: usize) -> FolderTrackPlan {
-    let folder_state = match state.folder_state.as_ref() {
-        Some(fs) => fs,
-        None => return FolderTrackPlan::Ready(vec![]),
+/// Resolve the entire visible folder selection before changing the queue.
+fn folder_selection(state: &AppState) -> Option<Vec<Track>> {
+    let Some(col) = state.folder_state.as_ref().and_then(|fs| fs.focused()) else {
+        return Some(vec![]);
     };
-    let col = match folder_state.focused() {
-        Some(c) => c,
-        None => return FolderTrackPlan::Ready(vec![]),
-    };
-
-    let start_index = start_index.min(col.items.len());
-    if let Some(id) = state.sources.active.folder() {
-        return FolderTrackPlan::Ready(
-            col.items[start_index..]
-                .iter()
-                .filter(|i| i.is_track())
-                .map(|i| Track::from_folder(id, &i.key))
-                .collect(),
-        );
-    }
-    // Collect rating_keys from the column in display order, starting at start_index
-    let column_keys: Vec<String> = col.items[start_index..]
+    let rows = col
+        .items
         .iter()
-        .filter_map(|item| item.rating_key.clone())
-        .collect();
-    if column_keys.is_empty() {
-        return FolderTrackPlan::Ready(vec![]);
+        .skip(col.selected_index)
+        .filter(|item| item.is_track());
+    if let Some(id) = state.sources.active.folder() {
+        return Some(rows.map(|item| Track::from_folder(id, &item.key)).collect());
     }
-
-    // Fast path: look up from preloaded all_tracks cache (no network call)
-    if !state.library.all_tracks.is_empty() {
-        let track_map: std::collections::HashMap<&str, &Track> = state
-            .library
-            .all_tracks
-            .iter()
-            .map(|t| (t.rating_key.as_str(), t))
-            .collect();
-        let result: Vec<Track> = column_keys
-            .iter()
-            .filter_map(|key| track_map.get(key.as_str()).map(|t| (*t).clone()))
-            .collect();
-        if !result.is_empty() {
-            return FolderTrackPlan::Ready(result);
-        }
-    }
-
-    // Navidrome virtual folders are catalog-backed, never server folder URLs.
-    FolderTrackPlan::MissingCatalogTracks
+    let catalog = &state.library;
+    let fallback = std::cell::OnceCell::new();
+    rows.map(|item| {
+        let key = item.rating_key.as_ref()?;
+        catalog
+            .track_lookup
+            .by_key
+            .get(key)
+            .and_then(|&i| catalog.all_tracks.get(i))
+            .filter(|track| track.rating_key == *key)
+            .or_else(|| {
+                fallback
+                    .get_or_init(|| {
+                        catalog
+                            .all_tracks
+                            .iter()
+                            .map(|t| (t.rating_key.as_str(), t))
+                            .collect::<std::collections::HashMap<_, _>>()
+                    })
+                    .get(key.as_str())
+                    .copied()
+            })
+            .cloned()
+    })
+    .collect()
 }
 
 /// Dispatch queue actions. Returns follow-up actions.
@@ -106,27 +87,24 @@ pub fn dispatch(
                 helpers::queue_and_play(event_tx, state, audio, tracks, 0);
             }
         }
-        QueueAction::PlayTrackFromCategory(idx) => {
-            if idx < state.library.selected_album_tracks.len() {
-                crate::app::queue_edit::record(state, "Play tracks");
-                // Clear radio state if switching from radio mode
-                if state.playback_mode == PlaybackMode::Radio {
-                    state.radio.clear();
-                }
-
-                // Prepend new tracks at front of queue
-                let new_tracks: Vec<Track> = state.library.selected_album_tracks[idx..].to_vec();
-                state.queue.tracks.splice(0..0, new_tracks);
-                state.queue.index = Some(0);
-                state.queue.original.clear();
-                state.queue.sort_mode = QueueSortMode::QueueOrder;
-                state.set_playback_mode(PlaybackMode::Queue);
-                state.list_state.queue_index = 0;
-                state.show_library_playback(None);
-                helpers::play_current_track(event_tx, state, audio);
-            }
+        QueueAction::UseTrackSelection {
+            selection,
+            placement,
+        } => {
+            use crate::app::playback_controls::QueuePlacement;
+            let tracks = selection.materialize();
+            let action = match placement {
+                QueuePlacement::Now => QueueAction::PlayTracksNow(tracks),
+                QueuePlacement::Next => QueueAction::EnqueueTracksNext(tracks),
+                QueuePlacement::End => QueueAction::TracksLoaded {
+                    intent: QueueLoadIntent::Append {
+                        label: selection.append_label().into(),
+                    },
+                    result: Ok(tracks),
+                },
+            };
+            return dispatch(event_tx, action, state, audio);
         }
-
         QueueAction::EnqueueTrack(track) => {
             state.docked_queue = crate::app::state::DockedQueue::Next;
             crate::app::queue_edit::record(state, "Add track to queue");
@@ -135,16 +113,11 @@ pub fn dispatch(
             state.set_status(format!("Added \"{}\" to queue", title));
         }
 
-        QueueAction::EnqueueSearchResult => {
-            // Enqueue the selected search result (at end of queue)
-            let follow_up = enqueue_search_result(state);
-            follow_ups.extend(follow_up);
-            state.popups.set_search_active(false);
-        }
-        QueueAction::EnqueueSearchResultNext => {
-            // Ctrl+Shift+E: insert search result NEXT in queue (after current track)
-            let follow_up = enqueue_search_result_next(state);
-            follow_ups.extend(follow_up);
+        QueueAction::EnqueueSearchResult | QueueAction::EnqueueSearchResultNext => {
+            follow_ups.extend(enqueue_search_result(
+                state,
+                matches!(action, QueueAction::EnqueueSearchResultNext),
+            ));
             state.popups.set_search_active(false);
         }
 
@@ -207,8 +180,7 @@ pub fn dispatch(
                     crate::app::queue_edit::record(state, "Add tracks to queue");
                     let added = tracks.len();
                     state.playback_buffer_mut().0.extend(tracks);
-                    state.queue.original.clear();
-                    state.queue.sort_mode = QueueSortMode::QueueOrder;
+                    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
                     state.set_status(format!("Added {added} tracks {label} to queue"));
                 }
                 QueueLoadIntent::InsertNext { label } => {
@@ -277,10 +249,7 @@ pub fn dispatch(
             state.radio.clear();
             state.queue.tracks.clear();
             state.queue.index = None;
-            state.queue.original.clear();
-            state.queue.sort_mode = QueueSortMode::QueueOrder;
-            state.queue.shuffle_undo_queue = None;
-            state.queue.shuffle_undo_index = None;
+            state.queue.shuffle = crate::app::state::QueueShuffle::Original;
             state.queue_play_request_id = state.queue_play_request_id.wrapping_add(1);
             state.sources.media = crate::app::sources::MediaPreparation::Idle;
             state.playback.preparation_id = state.playback.preparation_id.wrapping_add(1);
@@ -291,34 +260,11 @@ pub fn dispatch(
             helpers::reset_current_track(state);
         }
         QueueAction::ToggleQueueShuffle => {
-            use crate::services::shuffle_queue;
-
-            if state.queue.sort_mode == QueueSortMode::Shuffle && state.queue.original.is_empty() {
-                state.queue.sort_mode = QueueSortMode::QueueOrder;
-            }
-
-            match state.queue.sort_mode {
-                QueueSortMode::QueueOrder => {
-                    let (buffer, index) = state.playback_buffer_mut();
-                    let original = std::mem::take(buffer);
-                    (*buffer, *index) = shuffle_queue(original.clone(), *index);
-                    state.queue.original = original;
-                    state.queue.sort_mode = QueueSortMode::Shuffle;
-                    state.list_state.queue_index = 0;
-                }
-                QueueSortMode::Shuffle => {
-                    let original = std::mem::take(&mut state.queue.original);
-                    let current_key = state.current_track().map(|track| track.rating_key.clone());
-                    let (buffer, index) = state.playback_buffer_mut();
-                    *buffer = original;
-                    if let Some(key) = current_key {
-                        *index = buffer.iter().position(|track| track.rating_key == key);
-                    }
-                    if let Some(index) = *index {
-                        state.list_state.queue_index = index;
-                    }
-                    state.queue.sort_mode = QueueSortMode::QueueOrder;
-                }
+            let shuffle = std::mem::take(&mut state.queue.shuffle);
+            if let QueueShuffle::Queue(order) = shuffle {
+                restore_shuffle(state, order);
+            } else {
+                apply_shuffle(state, QueueShuffle::Queue);
             }
         }
         QueueAction::RemoveFromQueue(idx) => {
@@ -345,311 +291,50 @@ pub fn dispatch(
                 helpers::play_current_track(event_tx, state, audio);
             }
         }
-        QueueAction::EnqueueSelection => {
-            // Ctrl+E: Add selected item + all following items to END of queue
-            // For tracks: enqueue selected track + all following tracks in the view
-            // For albums: enqueue the album
-
-            // Check for album selection first
-            let album_to_enqueue: Option<(String, String)> = match state.view {
-                View::Browse => {
-                    let nav = match state.browse_category {
-                        BrowseCategory::Library => Some(&state.artist_nav),
-                        cat if cat.is_tag_section() => Some(&state.tag_nav),
-                        BrowseCategory::Playlists => Some(&state.playlist_nav),
-                        _ => None,
-                    };
-                    nav.and_then(|n| n.selected_item()).and_then(|item| {
-                        if let BrowseItem::Album { key, title, .. } = item {
-                            Some((key.clone(), title.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                }
-                View::Similar => match state.similar.mode {
-                    SimilarMode::Albums => state
-                        .similar
-                        .albums
-                        .get(state.list_state.similar_index)
-                        .map(|a| (a.rating_key.clone(), a.title.clone())),
-                    _ => None,
-                },
-                View::Related => {
-                    let idx = state.list_state.related_index;
-                    let resolved = super::helpers::navigation::related_flat_resolve(
-                        &state.related.groups,
-                        idx,
-                    );
-                    resolved.and_then(|(gi, is_header, ai)| {
-                        if is_header {
-                            return None;
-                        }
-                        state
-                            .related
-                            .groups
-                            .get(gi)
-                            .and_then(|g| g.albums.get(ai))
-                            .map(|a| (a.rating_key.clone(), a.title.clone()))
-                    })
-                }
-                _ => None,
-            };
-
-            if let Some((rating_key, title)) = album_to_enqueue {
-                return Ok(vec![QueueAction::EnqueueAlbum { rating_key, title }.into()]);
-            }
-
-            // Folder tracks: fetch from API, ordered by column display order
+        QueueAction::EnqueueSelection | QueueAction::EnqueueSelectionNext => {
+            let next = matches!(action, QueueAction::EnqueueSelectionNext);
             if state.view == View::Browse && state.browse_category == BrowseCategory::Folders {
-                let start = state
-                    .folder_state
-                    .as_ref()
-                    .and_then(|fs| fs.focused())
-                    .map(|col| col.selected_index)
-                    .unwrap_or(0);
-                let intent = QueueLoadIntent::Append {
-                    label: "from folder".to_string(),
-                };
-                match get_folder_tracks_from_index(state, start) {
-                    FolderTrackPlan::Ready(tracks) if !tracks.is_empty() => {
-                        return Ok(vec![
+                match folder_selection(state) {
+                    Some(tracks) if !tracks.is_empty() => {
+                        let label = "from folder".into();
+                        let intent = if next {
+                            QueueLoadIntent::InsertNext { label }
+                        } else {
+                            QueueLoadIntent::Append { label }
+                        };
+                        follow_ups.push(
                             QueueAction::TracksLoaded {
                                 intent,
                                 result: Ok(tracks),
                             }
                             .into(),
-                        ]);
-                    }
-                    FolderTrackPlan::Ready(_) => {}
-                    FolderTrackPlan::MissingCatalogTracks => {
-                        state.set_error(
-                            "Folder tracks are no longer in the catalog; choose Refresh Library"
-                                .into(),
                         );
-                        return Ok(vec![]);
                     }
+                    Some(_) => {}
+                    None => state.set_error(
+                        "Folder tracks are no longer in the catalog; choose Refresh Library".into(),
+                    ),
                 }
-            }
-
-            // Get tracks from selected index to end
-            let tracks_to_add: Vec<Track> = match state.view {
-                View::Browse => {
-                    // Miller columns: get selected track + all following
-                    let nav = match state.browse_category {
-                        BrowseCategory::Library => Some(&state.artist_nav),
-                        cat if cat.is_tag_section() => Some(&state.tag_nav),
-                        BrowseCategory::Playlists => Some(&state.playlist_nav),
-                        _ => None,
-                    };
-                    if let Some(nav) = nav {
-                        if let Some(col) = nav.columns.get(nav.focused_column) {
-                            if let Some(BrowseItem::Track { .. }) =
-                                col.items.get(col.selected_index)
-                            {
-                                col.tracks[col.selected_index..].to_vec()
-                            } else {
-                                vec![]
-                            }
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                }
-                View::Similar => match state.similar.mode {
-                    SimilarMode::Tracks => {
-                        let idx = state.list_state.similar_index;
-                        state.similar.tracks[idx..].to_vec()
-                    }
+            } else if let Some((key, title)) = selected_album(state) {
+                follow_ups.push(queue_album(key, title, next).into());
+            } else {
+                let tracks = match state.view {
+                    View::Browse => state
+                        .browse_nav()
+                        .and_then(|nav| nav.focused())
+                        .filter(|col| matches!(col.selected_item(), Some(BrowseItem::Track { .. })))
+                        .map(|col| col.ready_tracks_from(col.selected_index))
+                        .unwrap_or_default(),
+                    View::Similar if state.similar.mode == SimilarMode::Tracks => state
+                        .similar
+                        .tracks
+                        .get(state.list_state.similar_index..)
+                        .unwrap_or_default()
+                        .to_vec(),
+                    View::Search => search_track_tail(state),
                     _ => vec![],
-                },
-                View::Search => {
-                    use crate::app::state::SearchTab;
-                    if let Some(ref results) = state.search.results {
-                        let idx = state.list_state.search_item_index;
-                        let (section, local_idx) = if state.search.tab == SearchTab::Global {
-                            super::dispatch_search::resolve_global_index(results, idx)
-                        } else {
-                            (state.search.tab, idx)
-                        };
-                        match section {
-                            SearchTab::Tracks => results.tracks[local_idx..].to_vec(),
-                            _ => vec![],
-                        }
-                    } else {
-                        vec![]
-                    }
-                }
-                _ => vec![],
-            };
-
-            if !tracks_to_add.is_empty() {
-                state.docked_queue = crate::app::state::DockedQueue::Next;
-                crate::app::queue_edit::record(state, "Add tracks to queue");
-
-                state.queue.original.clear();
-                state.queue.sort_mode = QueueSortMode::QueueOrder;
-
-                let added = tracks_to_add.len();
-                state.playback_buffer_mut().0.extend(tracks_to_add);
-                state.set_status(format!(
-                    "Added {} to queue ({} total)",
-                    added,
-                    state.playback_tracks().len()
-                ));
-            }
-        }
-        QueueAction::EnqueueSelectionNext => {
-            // Ctrl+Shift+E: Insert selected item + all following items NEXT in queue (after current track)
-            // For tracks: insert selected track + all following tracks
-            // For albums: insert the album's tracks
-
-            // Check for album selection first
-            let album_to_enqueue: Option<(String, String)> = match state.view {
-                View::Browse => {
-                    let nav = match state.browse_category {
-                        BrowseCategory::Library => Some(&state.artist_nav),
-                        cat if cat.is_tag_section() => Some(&state.tag_nav),
-                        BrowseCategory::Playlists => Some(&state.playlist_nav),
-                        _ => None,
-                    };
-                    nav.and_then(|n| n.selected_item()).and_then(|item| {
-                        if let BrowseItem::Album { key, title, .. } = item {
-                            Some((key.clone(), title.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                }
-                View::Similar => match state.similar.mode {
-                    SimilarMode::Albums => state
-                        .similar
-                        .albums
-                        .get(state.list_state.similar_index)
-                        .map(|a| (a.rating_key.clone(), a.title.clone())),
-                    _ => None,
-                },
-                View::Related => {
-                    let idx = state.list_state.related_index;
-                    let resolved = super::helpers::navigation::related_flat_resolve(
-                        &state.related.groups,
-                        idx,
-                    );
-                    resolved.and_then(|(gi, is_header, ai)| {
-                        if is_header {
-                            return None;
-                        }
-                        state
-                            .related
-                            .groups
-                            .get(gi)
-                            .and_then(|g| g.albums.get(ai))
-                            .map(|a| (a.rating_key.clone(), a.title.clone()))
-                    })
-                }
-                _ => None,
-            };
-
-            if let Some((rating_key, title)) = album_to_enqueue {
-                return Ok(vec![
-                    QueueAction::EnqueueAlbumNext { rating_key, title }.into(),
-                ]);
-            }
-
-            // Folder tracks: fetch from API, ordered by column display order
-            if state.view == View::Browse && state.browse_category == BrowseCategory::Folders {
-                let start = state
-                    .folder_state
-                    .as_ref()
-                    .and_then(|fs| fs.focused())
-                    .map(|col| col.selected_index)
-                    .unwrap_or(0);
-                let intent = QueueLoadIntent::InsertNext {
-                    label: "from folder".to_string(),
                 };
-                match get_folder_tracks_from_index(state, start) {
-                    FolderTrackPlan::Ready(tracks) if !tracks.is_empty() => {
-                        return Ok(vec![
-                            QueueAction::TracksLoaded {
-                                intent,
-                                result: Ok(tracks),
-                            }
-                            .into(),
-                        ]);
-                    }
-                    FolderTrackPlan::Ready(_) => {}
-                    FolderTrackPlan::MissingCatalogTracks => {
-                        state.set_error(
-                            "Folder tracks are no longer in the catalog; choose Refresh Library"
-                                .into(),
-                        );
-                        return Ok(vec![]);
-                    }
-                }
-            }
-
-            // Get tracks from selected index to end
-            let tracks_to_add: Vec<Track> = match state.view {
-                View::Browse => {
-                    // Miller columns: get selected track + all following
-                    let nav = match state.browse_category {
-                        BrowseCategory::Library => Some(&state.artist_nav),
-                        cat if cat.is_tag_section() => Some(&state.tag_nav),
-                        BrowseCategory::Playlists => Some(&state.playlist_nav),
-                        _ => None,
-                    };
-                    if let Some(nav) = nav {
-                        if let Some(col) = nav.columns.get(nav.focused_column) {
-                            if let Some(BrowseItem::Track { .. }) =
-                                col.items.get(col.selected_index)
-                            {
-                                // Get all tracks from selected index to end
-                                col.tracks[col.selected_index..].to_vec()
-                            } else {
-                                vec![]
-                            }
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                }
-                View::Similar => {
-                    match state.similar.mode {
-                        SimilarMode::Tracks => {
-                            // Get selected track + all following
-                            let idx = state.list_state.similar_index;
-                            state.similar.tracks[idx..].to_vec()
-                        }
-                        _ => vec![],
-                    }
-                }
-                View::Search => {
-                    // Search results: get selected track + all following in tracks tab
-                    use crate::app::state::SearchTab;
-                    if let Some(ref results) = state.search.results {
-                        let idx = state.list_state.search_item_index;
-                        let (section, local_idx) = if state.search.tab == SearchTab::Global {
-                            super::dispatch_search::resolve_global_index(results, idx)
-                        } else {
-                            (state.search.tab, idx)
-                        };
-                        match section {
-                            SearchTab::Tracks => results.tracks[local_idx..].to_vec(),
-                            _ => vec![],
-                        }
-                    } else {
-                        vec![]
-                    }
-                }
-                _ => vec![],
-            };
-
-            if !tracks_to_add.is_empty() {
-                return Ok(vec![QueueAction::EnqueueTracksNext(tracks_to_add).into()]);
+                follow_ups.extend(queue_tracks(state, tracks, next));
             }
         }
         QueueAction::PromptImportPlaylist => {
@@ -861,27 +546,14 @@ pub fn dispatch(
 
         QueueAction::RemixShuffle => {
             crate::app::queue_edit::record(state, "Remix: Shuffle");
-            let (buffer, playing) = state.playback_buffer_mut();
-            let original = std::mem::take(buffer);
-            let index = *playing;
-            (*buffer, *playing) = crate::services::shuffle_queue(original.clone(), index);
-            state.queue.shuffle_undo_queue = Some(original);
-            state.queue.shuffle_undo_index = index;
-            state.list_state.queue_index = 0;
+            apply_shuffle(state, QueueShuffle::Remix);
             state.set_status("Queue shuffled".to_string());
         }
         QueueAction::RemixUndoShuffle => {
-            if let Some(original) = state.queue.shuffle_undo_queue.take() {
-                let current_key = state.current_track().map(|t| t.rating_key.clone());
-                let original_index = state.queue.shuffle_undo_index;
-                let (buffer, playing) = state.playback_buffer_mut();
-                *buffer = original;
-                *playing = current_key
-                    .and_then(|key| buffer.iter().position(|track| track.rating_key == key))
-                    .or(original_index);
-                if let Some(idx) = *playing {
-                    state.list_state.queue_index = idx;
-                }
+            if matches!(state.queue.shuffle, QueueShuffle::Remix(_))
+                && let QueueShuffle::Remix(order) = std::mem::take(&mut state.queue.shuffle)
+            {
+                restore_shuffle(state, order);
                 state.set_status("Shuffle undone".to_string());
             } else {
                 state.set_error("No shuffle to undo".to_string());
@@ -910,21 +582,19 @@ pub fn dispatch(
                         }
                         state.radio = *radio_snap;
                         state.radio.refill = crate::app::state::RadioRefill::Idle;
-                        state.queue.original.clear();
+                        state.queue.shuffle = crate::app::state::QueueShuffle::Original;
                         state.set_status(format!("Undid {} — resumed radio", snapshot.description));
                     }
                     crate::app::state::QueueContents::Queue { tracks, index } => {
                         // Normal queue undo
                         state.queue.tracks = tracks;
                         state.queue.index = index;
-                        state.queue.original.clear();
-                        state.queue.sort_mode = QueueSortMode::QueueOrder;
+                        state.queue.shuffle = crate::app::state::QueueShuffle::Original;
                         state.set_playback_mode(PlaybackMode::Queue);
                         state.set_status(format!("Undid {}", snapshot.description));
                     }
                 }
-                state.queue.shuffle_undo_queue = None;
-                state.queue.shuffle_undo_index = None;
+                state.queue.shuffle = crate::app::state::QueueShuffle::Original;
                 state.queue.selected.clear();
                 state.queue.selection_anchor = None;
                 let restored_index = if state.playback_mode == PlaybackMode::Radio {
@@ -1029,19 +699,6 @@ pub fn dispatch(
                 &state.queue.selected.clone(),
             ));
         }
-        QueueAction::MoveQueueTrack { from, to } => {
-            let len = state.playback_tracks().len();
-            if from >= len || from == to.min(len - 1) {
-                return Ok(follow_ups);
-            }
-            crate::app::queue_edit::record(state, "Reorder track");
-            let (buffer, playing) = state.playback_buffer_mut();
-            if let Some(destination) =
-                crate::app::state::move_queue_occurrence(buffer, playing, from, to)
-            {
-                state.list_state.queue_index = destination;
-            }
-        }
         QueueAction::RemixBatchReady(mut outcome) | QueueAction::RemixEnemiesReady(mut outcome) => {
             let inserts = std::mem::take(&mut outcome.items);
             if inserts.is_empty() {
@@ -1063,14 +720,14 @@ pub fn dispatch(
                 return Ok(follow_ups);
             }
 
-            state.queue.undo_snapshot = Some(crate::app::queue_edit::snapshot(
+            crate::app::queue_edit::record(
                 state,
                 if enemies {
                     "Enemies"
                 } else {
                     "Insert related tracks"
                 },
-            ));
+            );
             let inserts_map: std::collections::HashMap<usize, Vec<Track>> =
                 inserts.into_iter().collect();
 
@@ -1127,8 +784,7 @@ pub fn dispatch(
                 return Ok(follow_ups);
             }
 
-            state.queue.undo_snapshot =
-                Some(crate::app::queue_edit::snapshot(state, replacement_name));
+            crate::app::queue_edit::record(state, replacement_name);
             let count = replacements.len();
             let (buffer, playing) = state.playback_buffer_mut();
             let replaced_current = replacements
@@ -1165,124 +821,160 @@ pub fn dispatch(
     Ok(follow_ups)
 }
 
-// ---------------------------------------------------------------------------
-// Remix batch processing
-// ---------------------------------------------------------------------------
-
-/// Enqueue the currently selected search result + following items to END of queue.
-fn enqueue_search_result(state: &mut AppState) -> Vec<Action> {
-    use crate::app::state::SearchTab;
-
-    let Some(ref results) = state.search.results else {
-        return vec![];
-    };
-    let idx = state.list_state.search_item_index;
-
-    let (section, local_idx) = if state.search.tab == SearchTab::Global {
-        super::dispatch_search::resolve_global_index(results, idx)
-    } else {
-        (state.search.tab, idx)
-    };
-
-    match section {
-        SearchTab::Artists => {
-            if let Some(artist) = results.artists.get(local_idx) {
-                return vec![
-                    QueueAction::EnqueueArtistTracks {
-                        artist_key: artist.rating_key.clone(),
-                        artist_name: artist.title.clone(),
-                    }
-                    .into(),
-                ];
-            }
-        }
-        SearchTab::Albums => {
-            if let Some(album) = results.albums.get(local_idx) {
-                return vec![
-                    QueueAction::EnqueueAlbum {
-                        rating_key: album.rating_key.clone(),
-                        title: album.title.clone(),
-                    }
-                    .into(),
-                ];
-            }
-        }
-        SearchTab::Tracks => {
-            // Get selected track + all following tracks, add directly to queue
-            let tracks: Vec<Track> = results.tracks[local_idx..].to_vec();
-            if !tracks.is_empty() {
-                state.docked_queue = crate::app::state::DockedQueue::Next;
-                crate::app::queue_edit::record(state, "Add tracks to queue");
-                state.queue.original.clear();
-                state.queue.sort_mode = QueueSortMode::QueueOrder;
-                let added = tracks.len();
-                state.playback_buffer_mut().0.extend(tracks);
-                state.set_status(format!(
-                    "Added {} to queue ({} total)",
-                    added,
-                    state.playback_tracks().len()
-                ));
-            }
-        }
-        SearchTab::Playlists | SearchTab::Genres | SearchTab::Global => {
-            // Playlists and genres can't be directly enqueued
-        }
+fn apply_shuffle(state: &mut AppState, kind: fn(Vec<usize>) -> QueueShuffle) {
+    let (buffer, playing) = state.playback_buffer_mut();
+    let order = crate::services::shuffle_occurrences(buffer, playing);
+    state.list_state.queue_index = 0;
+    if order.is_empty() {
+        return;
     }
+    state.queue.selected = order
+        .iter()
+        .enumerate()
+        .filter_map(|(shuffled, original)| {
+            state.queue.selected.contains(original).then_some(shuffled)
+        })
+        .collect();
+    state.queue.selection_anchor = state
+        .queue
+        .selection_anchor
+        .and_then(|anchor| order.iter().position(|index| *index == anchor));
+    state.queue.shuffle = kind(order);
+}
 
+fn restore_shuffle(state: &mut AppState, order: Vec<usize>) {
+    if state.playback_tracks().len() != order.len() {
+        return;
+    }
+    state.queue.selected = state
+        .queue
+        .selected
+        .iter()
+        .filter_map(|index| order.get(*index).copied())
+        .collect();
+    state.queue.selection_anchor = state
+        .queue
+        .selection_anchor
+        .and_then(|index| order.get(index).copied());
+    let (buffer, playing) = state.playback_buffer_mut();
+    crate::services::restore_occurrences(buffer, playing, order);
+    state.list_state.queue_index = playing.unwrap_or(0);
+}
+
+fn selected_album(state: &AppState) -> Option<(&str, &str)> {
+    let album = match state.view {
+        View::Browse => {
+            return match state.browse_nav()?.selected_item()? {
+                BrowseItem::Album { key, title, .. } => Some((key, title)),
+                _ => None,
+            };
+        }
+        View::Similar if state.similar.mode == SimilarMode::Albums => {
+            state.similar.albums.get(state.list_state.similar_index)?
+        }
+        View::Related => {
+            let (group, header, index) = helpers::navigation::related_flat_resolve(
+                &state.related.groups,
+                state.list_state.related_index,
+            )?;
+            if header {
+                return None;
+            }
+            state.related.groups.get(group)?.albums.get(index)?
+        }
+        _ => return None,
+    };
+    Some((&album.rating_key, &album.title))
+}
+
+fn queue_album(key: &str, title: &str, next: bool) -> QueueAction {
+    let rating_key = key.to_owned();
+    let title = title.to_owned();
+    if next {
+        QueueAction::EnqueueAlbumNext { rating_key, title }
+    } else {
+        QueueAction::EnqueueAlbum { rating_key, title }
+    }
+}
+
+fn queue_tracks(state: &mut AppState, tracks: Vec<Track>, next: bool) -> Vec<Action> {
+    if tracks.is_empty() {
+        return vec![];
+    }
+    if next {
+        return vec![QueueAction::EnqueueTracksNext(tracks).into()];
+    }
+    state.docked_queue = crate::app::state::DockedQueue::Next;
+    crate::app::queue_edit::record(state, "Add tracks to queue");
+    let added = tracks.len();
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
+    state.playback_buffer_mut().0.extend(tracks);
+    state.set_status(format!(
+        "Added {added} to queue ({} total)",
+        state.playback_tracks().len()
+    ));
     vec![]
 }
 
-/// Ctrl+Shift+E in search: insert search result + following NEXT in queue (after current track).
-fn enqueue_search_result_next(state: &AppState) -> Vec<Action> {
+fn search_track_tail(state: &AppState) -> Vec<Track> {
+    use super::dispatch_search::resolve_global_index;
     use crate::app::state::SearchTab;
-
-    let Some(ref results) = state.search.results else {
+    let Some(results) = &state.search.results else {
         return vec![];
     };
-    let idx = state.list_state.search_item_index;
-
-    let (section, local_idx) = if state.search.tab == SearchTab::Global {
-        super::dispatch_search::resolve_global_index(results, idx)
-    } else {
-        (state.search.tab, idx)
-    };
-
-    match section {
-        SearchTab::Artists => {
-            if let Some(artist) = results.artists.get(local_idx) {
-                return vec![
-                    QueueAction::EnqueueArtistTracksNext {
-                        artist_key: artist.rating_key.clone(),
-                        artist_name: artist.title.clone(),
-                    }
-                    .into(),
-                ];
-            }
-        }
-        SearchTab::Albums => {
-            if let Some(album) = results.albums.get(local_idx) {
-                return vec![
-                    QueueAction::EnqueueAlbumNext {
-                        rating_key: album.rating_key.clone(),
-                        title: album.title.clone(),
-                    }
-                    .into(),
-                ];
-            }
-        }
-        SearchTab::Tracks => {
-            // Get selected track + all following tracks
-            let tracks: Vec<Track> = results.tracks[local_idx..].to_vec();
-            if !tracks.is_empty() {
-                return vec![QueueAction::EnqueueTracksNext(tracks).into()];
-            }
-        }
-        SearchTab::Playlists | SearchTab::Genres | SearchTab::Global => {
-            // Playlists and genres can't be directly enqueued
-        }
+    let start = state.list_state.search_item_index;
+    if !matches!(
+        resolve_global_index(results, start),
+        Some((SearchTab::Tracks, _))
+    ) {
+        return vec![];
     }
+    (start..results.total_count())
+        .filter_map(|row| {
+            let (section, index) = resolve_global_index(results, row)?;
+            (section == SearchTab::Tracks)
+                .then(|| results.tracks.get(index))
+                .flatten()
+                .cloned()
+        })
+        .collect()
+}
 
-    vec![]
+fn enqueue_search_result(state: &mut AppState, next: bool) -> Vec<Action> {
+    use crate::app::state::SearchTab;
+    let Some(results) = &state.search.results else {
+        return vec![];
+    };
+    let row = state.list_state.search_item_index;
+    let Some((section, index)) = super::dispatch_search::resolve_global_index(results, row) else {
+        return vec![];
+    };
+    match section {
+        SearchTab::Artists => results.artists.get(index).map(|artist| {
+            let artist_key = artist.rating_key.clone();
+            let artist_name = artist.title.clone();
+            if next {
+                QueueAction::EnqueueArtistTracksNext {
+                    artist_key,
+                    artist_name,
+                }
+            } else {
+                QueueAction::EnqueueArtistTracks {
+                    artist_key,
+                    artist_name,
+                }
+            }
+        }),
+        SearchTab::Albums => results
+            .albums
+            .get(index)
+            .map(|a| queue_album(&a.rating_key, &a.title, next)),
+        SearchTab::Tracks => return queue_tracks(state, search_track_tail(state), next),
+        _ => None,
+    }
+    .map(Action::from)
+    .into_iter()
+    .collect()
 }
 
 #[cfg(test)]
@@ -1305,6 +997,57 @@ mod tests {
             make_track("t3", "Track 3"),
             make_track("t4", "Track 4"),
         ]
+    }
+
+    #[test]
+    fn folder_selection_resolves_every_row_even_before_catalog_indexing() {
+        use crate::library::folder::{FolderColumn, FolderItem, FolderNavigationState};
+        let mut state = AppState::new();
+        let items = ["t2", "t1"]
+            .map(|key| FolderItem::track(key.into(), key.into(), key.into(), None, None, None));
+        state.folder_state = Some(FolderNavigationState::with_root(
+            "library".into(),
+            FolderColumn::new(None, "folder".into(), items.into()),
+        ));
+        state.library.all_tracks = sample_queue().into();
+        assert!(
+            folder_selection(&state)
+                .unwrap()
+                .iter()
+                .map(|track| track.rating_key.as_str())
+                .eq(["t2", "t1"])
+        );
+        state.library.all_tracks = vec![make_track("t2", "Two")].into();
+        assert!(folder_selection(&state).is_none());
+    }
+
+    #[test]
+    fn enqueue_follows_displayed_search_order_and_ignores_stale_selection() {
+        let mut state = AppState::new();
+        state.search.results = Some(crate::library::models::SearchResults {
+            artists: vec![Default::default()],
+            tracks: sample_queue(),
+            global_order: vec![4, 2, 0, 3, 1],
+            ..Default::default()
+        });
+        state.list_state.search_item_index = 1;
+        let next = enqueue_search_result(&mut state, true);
+        assert!(
+            matches!(next.as_slice(), [Action::Queue(QueueAction::EnqueueTracksNext(tracks))]
+            if tracks.iter().map(|t| t.rating_key.as_str()).eq(["t2", "t3", "t1"]))
+        );
+        enqueue_search_result(&mut state, false);
+        assert!(
+            state
+                .queue
+                .tracks
+                .iter()
+                .map(|t| t.rating_key.as_str())
+                .eq(["t2", "t3", "t1"])
+        );
+        state.list_state.search_item_index = usize::MAX;
+        assert!(enqueue_search_result(&mut state, false).is_empty());
+        assert_eq!(state.queue.tracks.len(), 3);
     }
 
     #[test]
@@ -1376,171 +1119,86 @@ mod tests {
         }
     }
 
-    // --- RemoveFromQueue state logic tests ---
-
     #[test]
-    fn remove_before_current_adjusts_index() {
+    fn removal_and_drag_preserve_playing_occurrence() {
         let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.queue.index = Some(2); // playing Track 3
-
-        // Simulate RemoveFromQueue(0) state mutation
-        let idx = 0;
-        state.queue.tracks.remove(idx);
-        if let Some(current) = state.queue.index {
-            if idx < current {
-                state.queue.index = Some(current - 1);
-            }
-        }
-
-        assert_eq!(state.queue.index, Some(1));
-        assert_eq!(state.queue.tracks.len(), 3);
-        assert_eq!(state.queue.tracks[1].rating_key, "t3"); // Track 3 is still current
-    }
-
-    #[test]
-    fn remove_after_current_no_change() {
-        let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.queue.index = Some(1); // playing Track 2
-
-        let idx = 3;
-        state.queue.tracks.remove(idx);
-        if let Some(current) = state.queue.index {
-            if idx < current {
-                state.queue.index = Some(current - 1);
-            }
-        }
-
-        assert_eq!(state.queue.index, Some(1));
-        assert_eq!(state.queue.tracks.len(), 3);
-    }
-
-    #[test]
-    fn remove_current_at_end_wraps_back() {
-        let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.queue.index = Some(3); // playing last track
-
-        let idx = 3;
-        state.queue.tracks.remove(idx);
-        if let Some(current) = state.queue.index {
-            if idx == current && current >= state.queue.tracks.len() {
-                state.queue.index = if state.queue.tracks.is_empty() {
-                    None
-                } else {
-                    Some(state.queue.tracks.len() - 1)
-                };
-            }
-        }
-
-        assert_eq!(state.queue.index, Some(2)); // wraps to new last
-    }
-
-    #[test]
-    fn remove_last_element_gives_none() {
-        let mut state = AppState::new();
-        state.queue.tracks = vec![make_track("t1", "Track 1")];
-        state.queue.index = Some(0);
-
-        let idx = 0;
-        state.queue.tracks.remove(idx);
-        if let Some(current) = state.queue.index {
-            if idx == current && current >= state.queue.tracks.len() {
-                state.queue.index = if state.queue.tracks.is_empty() {
-                    None
-                } else {
-                    Some(state.queue.tracks.len() - 1)
-                };
-            }
-        }
-
-        assert_eq!(state.queue.index, None);
-        assert!(state.queue.tracks.is_empty());
-    }
-
-    // --- MoveQueueTrack state logic tests ---
-
-    #[test]
-    fn move_track_up_swaps_and_adjusts() {
-        let mut state = AppState::new();
+        let (tx, _) = mpsc::channel(8);
+        let mut audio = AudioPlayer::new_without_audio();
         state.queue.tracks = sample_queue();
         state.queue.index = Some(2);
-        state.list_state.queue_index = 2;
-
-        // Simulate MoveQueueTrackUp
-        let idx = state.list_state.queue_index;
-        state.queue.tracks.swap(idx, idx - 1);
-        state.list_state.queue_index -= 1;
-        if let Some(qi) = state.queue.index {
-            if qi == idx {
-                state.queue.index = Some(idx - 1);
-            } else if qi == idx - 1 {
-                state.queue.index = Some(idx);
-            }
-        }
-
-        assert_eq!(state.list_state.queue_index, 1);
-        assert_eq!(state.queue.index, Some(1)); // current track moved up
-        assert_eq!(state.queue.tracks[1].rating_key, "t3"); // t3 moved from 2 to 1
-        assert_eq!(state.queue.tracks[2].rating_key, "t2"); // t2 moved from 1 to 2
+        dispatch(&tx, QueueAction::RemoveFromQueue(0), &mut state, &mut audio).unwrap();
+        assert_eq!(state.queue.index, Some(1));
+        assert_eq!(state.current_track().unwrap().rating_key, "t3");
+        dispatch(
+            &tx,
+            QueueAction::ReorderSelection { from: 1, to: 3 },
+            &mut state,
+            &mut audio,
+        )
+        .unwrap();
+        assert_eq!(state.queue.index, Some(2));
+        assert_eq!(state.current_track().unwrap().rating_key, "t3");
+        assert_eq!(
+            state
+                .queue
+                .tracks
+                .iter()
+                .map(|t| t.rating_key.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t4", "t3"]
+        );
     }
 
     #[test]
-    fn move_track_up_at_zero_is_noop() {
-        let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.list_state.queue_index = 0;
-
-        // MoveQueueTrackUp should be no-op at idx 0
-        let idx = state.list_state.queue_index;
-        if idx > 0 {
-            state.queue.tracks.swap(idx, idx - 1);
+    fn shuffle_restore_preserves_duplicates_and_does_not_discard_edits() {
+        let (tx, _) = mpsc::channel(8);
+        let mut audio = AudioPlayer::new_without_audio();
+        for remix in [false, true] {
+            let mut state = AppState::new();
+            state.queue.tracks = vec![
+                make_track("a", "A"),
+                make_track("b", "B"),
+                make_track("a", "A"),
+            ];
+            state.queue.index = Some(2);
+            state.queue.selected.insert(2);
+            let shuffle = || {
+                if remix {
+                    QueueAction::RemixShuffle
+                } else {
+                    QueueAction::ToggleQueueShuffle
+                }
+            };
+            let restore = || {
+                if remix {
+                    QueueAction::RemixUndoShuffle
+                } else {
+                    QueueAction::ToggleQueueShuffle
+                }
+            };
+            dispatch(&tx, shuffle(), &mut state, &mut audio).unwrap();
+            dispatch(&tx, restore(), &mut state, &mut audio).unwrap();
+            assert_eq!(state.queue.index, Some(2));
+            assert_eq!(state.queue.selected, [2].into());
+            dispatch(&tx, shuffle(), &mut state, &mut audio).unwrap();
+            dispatch(
+                &tx,
+                QueueAction::EnqueueTrack(Box::new(make_track("c", "C"))),
+                &mut state,
+                &mut audio,
+            )
+            .unwrap();
+            dispatch(&tx, restore(), &mut state, &mut audio).unwrap();
+            assert_eq!(state.queue.tracks.len(), 4);
+            assert!(
+                state
+                    .queue
+                    .tracks
+                    .iter()
+                    .any(|track| track.rating_key == "c")
+            );
         }
-
-        assert_eq!(state.queue.tracks[0].rating_key, "t1"); // unchanged
     }
-
-    #[test]
-    fn move_track_down_swaps() {
-        let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.queue.index = Some(1);
-        state.list_state.queue_index = 1;
-
-        // Simulate MoveQueueTrackDown
-        let idx = state.list_state.queue_index;
-        state.queue.tracks.swap(idx, idx + 1);
-        state.list_state.queue_index += 1;
-        if let Some(qi) = state.queue.index {
-            if qi == idx {
-                state.queue.index = Some(idx + 1);
-            } else if qi == idx + 1 {
-                state.queue.index = Some(idx);
-            }
-        }
-
-        assert_eq!(state.list_state.queue_index, 2);
-        assert_eq!(state.queue.index, Some(2)); // current track moved down
-        assert_eq!(state.queue.tracks[1].rating_key, "t3");
-        assert_eq!(state.queue.tracks[2].rating_key, "t2");
-    }
-
-    #[test]
-    fn move_track_down_at_end_is_noop() {
-        let mut state = AppState::new();
-        state.queue.tracks = sample_queue();
-        state.list_state.queue_index = 3; // last index
-
-        let idx = state.list_state.queue_index;
-        if idx + 1 < state.queue.tracks.len() {
-            state.queue.tracks.swap(idx, idx + 1);
-        }
-
-        assert_eq!(state.queue.tracks[3].rating_key, "t4"); // unchanged
-    }
-
-    // --- pick_diverse_remix tests ---
 }
 
 fn remove_tracks(

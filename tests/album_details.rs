@@ -1,18 +1,18 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     Action, AppState,
     action::MillerAction,
     handlers::{key_input, mouse_input},
     state::{BrowseCategory, BrowseColumn, BrowseItem, ColumnHeaderSelection, PlayAllRow, View},
 };
-use textamp::{audio::AudioPlayer, config::Config, library::models::Track};
+use presa::{audio::AudioPlayer, config::Config, library::models::Track};
+use ratatui::{Terminal, backend::TestBackend};
 
 mod common;
 
 #[tokio::test]
 async fn album_details_requests_similar_music_once_for_its_own_seed() {
-    use textamp::app::{Event, action::DataAction};
+    use presa::app::{Event, action::DataAction};
 
     let mut state = common::navidrome_state();
     state.view = View::Browse;
@@ -30,12 +30,12 @@ async fn album_details_requests_similar_music_once_for_its_own_seed() {
     });
     state.artist_nav.columns = vec![tracks];
     state.artist_nav.focused_column = 0;
-    let details = textamp::app::details::project(&state).unwrap();
+    let details = presa::app::details::project(&state).unwrap();
     assert!(details.rows.contains(&("Tracks".into(), "1".into())));
     assert!(details.rows.contains(&("Duration".into(), "1:01".into())));
     let (tx, _) = tokio::sync::mpsc::channel(8);
     let tick = |state: &mut AppState| {
-        textamp::app::handlers::events::handle_app_event(Event::Tick, state, &tx)
+        presa::app::handlers::events::handle_app_event(Event::Tick, state, &tx)
     };
     assert!(matches!(tick(&mut state).as_slice(),
         [Action::Data(DataAction::LoadTrackPaneSimilar { rating_key })] if rating_key == "album-seed"));
@@ -47,7 +47,7 @@ async fn album_details_requests_similar_music_once_for_its_own_seed() {
         .insert("album-seed".into(), Ok(vec![]));
     assert!(tick(&mut state).is_empty());
     assert!(
-        textamp::app::details::project(&state)
+        presa::app::details::project(&state)
             .unwrap()
             .similar
             .is_none()
@@ -74,12 +74,12 @@ fn album_biography_skips_generic_credits_but_keeps_named_performers() {
             title: "Album".into(),
         });
         assert_eq!(
-            textamp::app::details::album_artist(&state, &column).is_some(),
+            presa::app::details::album_artist(&state, &column).is_some(),
             eligible,
             "{name}"
         );
         assert_eq!(
-            textamp::app::details::album_bio(&state, &column).is_some(),
+            presa::app::details::album_bio(&state, &column).is_some(),
             eligible,
             "{name}"
         );
@@ -240,7 +240,7 @@ fn dragging_the_album_scrollbar_reaches_the_last_recommendation_and_returns() {
 
 #[test]
 fn keyboard_moves_between_the_last_track_and_visible_recommended_albums() {
-    use textamp::app::{action::BrowseAction, library_details::Destination};
+    use presa::app::{action::BrowseAction, library_details::Destination};
 
     let mut state = album_with_recommendations();
     state.artist_nav.columns[0].selected_index = 47;
@@ -285,7 +285,7 @@ fn keyboard_moves_between_the_last_track_and_visible_recommended_albums() {
 
 #[test]
 fn artist_biography_completion_preserves_the_album_cursor() {
-    use textamp::app::{
+    use presa::app::{
         Event, dispatch::handle_core_event, event::UiEvent, state::ArtistInfoDetails,
     };
     let mut state = state(BrowseCategory::Library);
@@ -317,9 +317,9 @@ fn artist_biography_completion_preserves_the_album_cursor() {
             generation: state.library_generation,
             request_id: 7,
             artist_key: "artist".into(),
-            result: Ok(textamp::services::biography::Biography {
+            result: Ok(presa::services::biography::Biography {
                 text: "Inline biography".into(),
-                related_artists: vec![textamp::library::models::Artist {
+                related_artists: vec![presa::library::models::Artist {
                     rating_key: "neighbor".into(),
                     title: "Neighbor".into(),
                     ..Default::default()
@@ -334,7 +334,7 @@ fn artist_biography_completion_preserves_the_album_cursor() {
     let rendered = draw(&mut state);
     let bio = rendered.find("Inline biography").unwrap();
     let more = rendered.find("…more").unwrap();
-    let album = rendered.find("Second release").unwrap();
+    let album = rendered.find("Second").unwrap();
     let related = rendered.find("Similar Artists").unwrap();
     assert!(bio < more && more < album && album < related);
     assert_eq!(
@@ -354,10 +354,10 @@ fn artist_biography_completion_preserves_the_album_cursor() {
     press(&mut state, KeyCode::Up);
     assert_eq!(
         state.tui_column_header.unwrap().control,
-        textamp::app::column_controls::ColumnControl::ArtistBio
+        presa::app::column_controls::ColumnControl::ArtistBio
     );
     assert!(
-        matches!(press(&mut state, KeyCode::Enter).as_slice(), [Action::Search(textamp::app::action::SearchAction::ShowArtistBio { artist_key, .. })] if artist_key == "artist")
+        matches!(press(&mut state, KeyCode::Enter).as_slice(), [Action::Search(presa::app::action::SearchAction::ShowArtistBio { artist_key, .. })] if artist_key == "artist")
     );
     press(&mut state, KeyCode::Down);
     assert!(press(&mut state, KeyCode::Right).is_empty());
@@ -371,20 +371,20 @@ fn artist_biography_completion_preserves_the_album_cursor() {
     draw(&mut state);
     let actions = press(&mut state, KeyCode::Enter);
     assert!(
-        matches!(actions.as_slice(), [Action::Browse(textamp::app::action::BrowseAction::OpenDetailsInLibrary{track, destination:textamp::app::library_details::Destination::Artist})] if track.grandparent_rating_key.as_deref()==Some("neighbor"))
+        matches!(actions.as_slice(), [Action::Browse(presa::app::action::BrowseAction::OpenDetailsInLibrary{track, destination:presa::app::library_details::Destination::Artist})] if track.grandparent_rating_key.as_deref()==Some("neighbor"))
     );
     press(&mut state, KeyCode::Up);
     assert!(state.artist_nav.columns[0].recommendation_focus.is_none());
 }
 #[test]
 fn missing_biography_searches_for_the_displayed_artist_with_the_selected_provider() {
-    use textamp::app::{
+    use presa::app::{
         action::SystemAction,
         column_controls::{self, ColumnControl},
         playback_controls::QueuePlacement,
         state::ArtistInfoDetails,
     };
-    use textamp::services::web_search::Provider;
+    use presa::services::web_search::Provider;
     let mut state = state(BrowseCategory::Library);
     state.web_search_provider = Provider::DuckDuckGo;
     let mut info = ArtistInfoDetails {
@@ -410,7 +410,7 @@ fn missing_biography_searches_for_the_displayed_artist_with_the_selected_provide
 
 #[test]
 fn an_empty_biography_keeps_its_reader_and_the_album_search_button() {
-    use textamp::app::{
+    use presa::app::{
         details::album_bio, dispatch::handle_core_event, event::UiEvent, state::ArtistBioPopup,
     };
     let mut state = state(BrowseCategory::Library);
@@ -451,18 +451,18 @@ fn an_empty_biography_keeps_its_reader_and_the_album_search_button() {
     );
     state.popups.set_artist_bio(None);
     assert_eq!(label(&state), "Search Google");
-    state.web_search_provider = textamp::services::web_search::Provider::DuckDuckGo;
+    state.web_search_provider = presa::services::web_search::Provider::DuckDuckGo;
     assert_eq!(label(&state), "Search DuckDuckGo");
 }
 
 #[test]
 fn open_album_switches_from_search_to_the_completed_artist_biography() {
-    use textamp::app::{
+    use presa::app::{
         action::SearchAction, details::album_page, dispatch::handle_core_event, event::UiEvent,
         handlers::helpers::biography, state::ArtistInfoDetails,
     };
     let mut state = state(BrowseCategory::Library);
-    state.web_search_provider = textamp::services::web_search::Provider::DuckDuckGo;
+    state.web_search_provider = presa::services::web_search::Provider::DuckDuckGo;
     std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].grandparent_rating_key =
         Some("artist".into());
     let header = |id| ArtistInfoDetails {
@@ -492,7 +492,7 @@ fn open_album_switches_from_search_to_the_completed_artist_biography() {
             generation: state.library_generation,
             request_id: 7,
             artist_key: "artist".into(),
-            result: Ok(textamp::services::biography::Biography {
+            result: Ok(presa::services::biography::Biography {
                 text: "Biography from the server".into(),
                 ..Default::default()
             }),
@@ -522,18 +522,18 @@ fn open_album_switches_from_search_to_the_completed_artist_biography() {
 
 #[test]
 fn terminal_album_exposes_biography_play_and_album_info_together() {
-    use textamp::app::column_controls::ColumnControl;
+    use presa::app::column_controls::ColumnControl;
     let mut state = state(BrowseCategory::Library);
     std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].grandparent_rating_key =
         Some("artist".into());
     let mut artist = BrowseColumn::new("Artist", vec![]);
-    artist.artist_header = Some(textamp::app::state::ArtistInfoDetails {
+    artist.artist_header = Some(presa::app::state::ArtistInfoDetails {
         artist_key: "artist".into(),
         artist_name: "Artist".into(),
         request_id: 1,
         task: None,
         image_index: 0,
-        document: textamp::services::biography::Biography {
+        document: presa::services::biography::Biography {
             text: "Artist biography".into(),
             ..Default::default()
         },
@@ -572,7 +572,7 @@ fn terminal_album_exposes_biography_play_and_album_info_together() {
         &mut state,
     );
     assert!(
-        matches!(actions.as_slice(), [Action::Search(textamp::app::action::SearchAction::ShowArtistBio {artist_key,..})] if artist_key=="artist")
+        matches!(actions.as_slice(), [Action::Search(presa::app::action::SearchAction::ShowArtistBio {artist_key,..})] if artist_key=="artist")
     );
 }
 
@@ -585,7 +585,7 @@ fn track_detail_uses_only_distinct_art_and_includes_embedded_lyrics() {
     track.lyrics = Some("First line\nSecond line".into());
     state.track_pane_open = true;
     state.artist_nav.columns[0].header_selection = ColumnHeaderSelection::Items;
-    let page = textamp::app::details::project(&state).unwrap();
+    let page = presa::app::details::project(&state).unwrap();
     assert!(!page.track_artwork);
     assert_eq!(page.lyrics.as_deref(), Some("First line\nSecond line"));
     state.track_pane_focused = true;
@@ -602,29 +602,21 @@ fn track_detail_uses_only_distinct_art_and_includes_embedded_lyrics() {
     assert!(draw(&mut state).contains("Final lyric"));
     std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].thumb =
         Some("single-cover".into());
-    assert!(
-        textamp::app::details::project(&state)
-            .unwrap()
-            .track_artwork
-    );
+    assert!(presa::app::details::project(&state).unwrap().track_artwork);
     std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].parent_rating_key =
         Some("album".into());
     state.artwork.grid_cache.insert("one".into(), vec![1, 2]);
     state.artwork.grid_cache.insert("album".into(), vec![1, 2]);
-    assert!(
-        !textamp::app::details::project(&state)
-            .unwrap()
-            .track_artwork
-    );
+    assert!(!presa::app::details::project(&state).unwrap().track_artwork);
 }
 
 #[test]
 fn album_tracks_keep_the_release_order_and_have_no_sort_control() {
     let state = state(BrowseCategory::Library);
-    assert!(textamp::app::view_options::for_column(&state, 0).is_none());
+    assert!(presa::app::view_options::for_column(&state, 0).is_none());
     assert!(
-        !textamp::app::column_controls::controls(&state, 0)
-            .contains(&textamp::app::column_controls::ColumnControl::Options)
+        !presa::app::column_controls::controls(&state, 0)
+            .contains(&presa::app::column_controls::ColumnControl::Options)
     );
 }
 
@@ -644,7 +636,7 @@ fn draw_at_height(state: &mut AppState, height: u16) -> String {
     state.terminal_height = height;
     let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     terminal
         .backend()
@@ -665,7 +657,7 @@ async fn album_details_keyboard_opens_metadata_and_returns_without_playing() {
         key(&mut state, KeyCode::Up);
         assert_eq!(
             state.tui_column_header.unwrap().control,
-            textamp::app::column_controls::ColumnControl::Details
+            presa::app::column_controls::ColumnControl::Details
         );
         let depth = state.browse_nav().unwrap().columns.len();
         assert!(key(&mut state, KeyCode::Enter).is_empty());
@@ -693,7 +685,7 @@ async fn album_details_keyboard_opens_metadata_and_returns_without_playing() {
         let play = region
             .controls
             .iter()
-            .find(|(_, control)| *control == textamp::app::column_controls::ColumnControl::Play)
+            .find(|(_, control)| *control == presa::app::column_controls::ColumnControl::Play)
             .unwrap()
             .0;
         let click = MouseEvent {
@@ -703,7 +695,7 @@ async fn album_details_keyboard_opens_metadata_and_returns_without_playing() {
             modifiers: KeyModifiers::NONE,
         };
         assert!(
-            matches!(mouse_input::handle_mouse(click, &mut state).as_slice(), [Action::Queue(textamp::app::action::QueueAction::PlayAlbumNow { rating_key,.. })] if rating_key == "album")
+            matches!(mouse_input::handle_mouse(click, &mut state).as_slice(), [Action::Queue(presa::app::action::QueueAction::PlayAlbumNow { rating_key,.. })] if rating_key == "album")
         );
         key(&mut state, KeyCode::Enter);
         assert_eq!(state.browse_nav().unwrap().columns.len(), depth);
@@ -735,14 +727,14 @@ fn default_album_grid_draws_two_covers_on_one_row_in_a_narrow_column() {
         BrowseColumn::new(
             "Other",
             vec![BrowseItem::AllTracks {
-                scope: textamp::app::state::AllTracksScope::Library,
+                scope: presa::app::state::AllTracksScope::Library,
                 thumb: None,
             }],
         ),
     ];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let tiles = state
         .hit_regions
@@ -771,7 +763,7 @@ fn narrow_terminal_keeps_the_focused_album_wide_enough_to_browse() {
     state.terminal_height = 24;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let regions = state.hit_regions.miller_columns.as_ref().unwrap();
     let album = regions
@@ -823,7 +815,7 @@ fn mouse_album_details_and_first_track_have_distinct_hit_regions() {
     let details = region
         .controls
         .iter()
-        .find(|(_, control)| *control == textamp::app::column_controls::ColumnControl::Details)
+        .find(|(_, control)| *control == presa::app::column_controls::ColumnControl::Details)
         .unwrap()
         .0;
     let event = |x, y| MouseEvent {
@@ -856,16 +848,16 @@ fn mouse_album_details_and_first_track_have_distinct_hit_regions() {
 
 #[tokio::test]
 async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
-    use textamp::app::action::SystemAction;
+    use presa::app::action::SystemAction;
     let mut state = state(BrowseCategory::Library);
     std::sync::Arc::make_mut(&mut state.artist_nav.columns[0].tracks)[0].parent_thumb =
         Some("fixture-cover".into());
-    state.artwork.navigation = textamp::app::state::ArtworkNavigation::Moving {
+    state.artwork.navigation = presa::app::state::ArtworkNavigation::Moving {
         last_motion: std::time::Instant::now(),
     };
     let mut audio = AudioPlayer::new_without_audio();
     let (tx, _) = tokio::sync::mpsc::channel(8);
-    let actions = textamp::app::handlers::dispatch_miller::dispatch(
+    let actions = presa::app::handlers::dispatch_miller::dispatch(
         &tx,
         MillerAction::OpenAlbumDetails,
         &mut state,
@@ -877,7 +869,7 @@ async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
     );
     assert!(matches!(
         state.artwork.navigation,
-        textamp::app::state::ArtworkNavigation::Settled
+        presa::app::state::ArtworkNavigation::Settled
     ));
     assert!(state.artist_nav.focused().unwrap().has_album_details());
     let placeholder = draw(&mut state);
@@ -894,7 +886,7 @@ async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
         .artwork
         .insert_grid_art("album".into(), png.into_inner());
     let picker = ratatui_image::picker::Picker::halfblocks();
-    textamp::ui::artwork::init_grid_renderer(picker);
+    presa::ui::artwork::init_grid_renderer(picker);
     let screen = draw(&mut state);
     assert_ne!(
         screen, placeholder,
@@ -902,7 +894,7 @@ async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
     );
     assert!(screen.contains("Artist: Artist"));
     key(&mut state, KeyCode::Left);
-    let actions = textamp::app::handlers::dispatch_miller::dispatch(
+    let actions = presa::app::handlers::dispatch_miller::dispatch(
         &tx,
         MillerAction::OpenAlbumDetails,
         &mut state,
@@ -918,8 +910,8 @@ async fn album_details_fetches_missing_cover_and_renders_cached_artwork() {
 
 #[test]
 fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
-    use textamp::app::state::ArtistInfoDetails;
-    use textamp::library::models::Artist;
+    use presa::app::state::ArtistInfoDetails;
+    use presa::library::models::Artist;
 
     let mut state = state(BrowseCategory::Library);
     let items = (0..25)
@@ -940,7 +932,7 @@ fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
         request_id: 1,
         task: None,
         image_index: 0,
-        document: textamp::services::biography::Biography {
+        document: presa::services::biography::Biography {
             text: "Inline biography".into(),
             related_artists: (0..9)
                 .map(|i| Artist {
@@ -956,7 +948,8 @@ fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
     draw(&mut state);
     let viewport = state.hit_regions.album_grids[0].2;
     let mut saw_boundary = false;
-    for _ in 0..25 {
+    let end = state.hit_regions.grid_scroll[0].1.max_first;
+    for line in 0..=end {
         draw(&mut state);
         let rows = &state.hit_regions.miller_item_rows;
         if let Some((tile, _, _)) = state.hit_regions.album_related.first()
@@ -965,6 +958,10 @@ fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
             assert_eq!(*index, 24, "recommendations precede the last album");
             assert_eq!(tile.y, last.bottom() + 1, "sections must share a viewport");
             saw_boundary = true;
+        }
+        assert_eq!(state.hit_regions.grid_scroll[0].1.first, line);
+        if line == end {
+            break;
         }
         state.scroll.scroll_cooldown = None;
         mouse_input::handle_mouse(
@@ -985,12 +982,20 @@ fn artist_album_grid_scrolls_into_related_artists_after_the_last_album() {
             .iter()
             .any(|(_, track, _)| { track.grandparent_rating_key.as_deref() == Some("related-8") })
     );
-    let (_, columns, viewport) = state.hit_regions.album_grids[0];
-    state.scroll.browse = Some((0, 25_usize.div_ceil(columns) * columns));
-    // Two full bands, a heading, and a final band with portrait and one caption line.
     let compact_height = 40 - viewport.height + 20;
     draw_at_height(&mut state, compact_height);
+    let end = state.hit_regions.grid_scroll[0].1.max_first;
+    state.artist_nav.columns[0].grid_scroll_line = Some(end);
+    draw_at_height(&mut state, compact_height);
+    assert_eq!(state.hit_regions.grid_scroll[0].1.first, end);
     let tiles = &state.hit_regions.album_related;
-    assert_eq!(tiles.len(), columns * 3);
-    assert_eq!(tiles.last().unwrap().0.height, 5);
+    assert_eq!(
+        tiles.last().unwrap().1.grandparent_rating_key.as_deref(),
+        Some("related-8")
+    );
+    assert!(
+        tiles
+            .iter()
+            .all(|(tile, _, _)| tile.y >= viewport.y && tile.bottom() <= viewport.y + 20)
+    );
 }

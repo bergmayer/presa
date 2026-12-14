@@ -44,20 +44,7 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
         media_id: state.playback.preparation_id,
         similar_available: crate::app::sources::navidrome::recommendations::available(state)
             && !state.downloads.is_offline(),
-        favorite: state
-            .current_track()
-            .filter(|_| {
-                !state.downloads.is_offline()
-                    && !state.sources.nav_tasks.contains_key("metadata-write")
-            })
-            .and_then(|t| {
-                crate::app::sources::navidrome::commands::favorite_status(
-                    state,
-                    &crate::app::sources::navidrome::commands::FavoriteItem::Track(
-                        t.rating_key.clone(),
-                    ),
-                )
-            }),
+        favorite: crate::app::transport_controls::favorite(state),
         lyrics_available: crate::app::lyrics::available(state),
         fullscreen: viewer.is_open(),
         viewer,
@@ -77,7 +64,7 @@ pub fn project(state: &crate::app::AppState, projection: &mut Projection) -> Pla
             .unwrap_or_default(),
         ..Default::default()
     };
-    if !active && !state.desktop_player_visible && !state.desktop_visualizer_window {
+    if !active && !state.desktop_player_visible {
         return model;
     }
     model.meters = projection.meters.update(

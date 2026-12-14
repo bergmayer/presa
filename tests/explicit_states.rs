@@ -1,16 +1,16 @@
-use std::time::{Duration, Instant};
-use textamp::app::action::PlaybackAction;
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::event::ArtworkEvent;
-use textamp::app::handlers::{key_input, lazy_art};
-use textamp::app::sources::{FileAction, MediaPreparation, dialogs::Dialog};
-use textamp::app::state::{
+use presa::app::action::PlaybackAction;
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::event::ArtworkEvent;
+use presa::app::handlers::{key_input, lazy_art};
+use presa::app::sources::{FileAction, MediaPreparation, dialogs::Dialog};
+use presa::app::state::{
     ART_LOAD_PAUSE_MS, ArtworkFetch, ArtworkNavigation, ConfirmAction, ConfirmDialog, Modal,
     PlayStatus, PlaybackMode,
 };
-use textamp::app::{AppState, Event};
-use textamp::config::Config;
-use textamp::library::models::Track;
+use presa::app::{AppState, Event};
+use presa::config::Config;
+use presa::library::models::Track;
+use std::time::{Duration, Instant};
 
 #[test]
 fn modal_replacement_and_confirmation_dismissal_preserve_only_library_parent() {
@@ -93,9 +93,9 @@ async fn stop_cancels_preparation_and_rejects_its_late_completion() {
     state.set_playback_mode(PlaybackMode::Queue);
     state.playback.status = PlayStatus::Buffering;
     let task = tokio::spawn(std::future::pending::<()>());
-    state.sources.media = MediaPreparation::Preparing(textamp::app::tasks::TaskLease::new(&task));
+    state.sources.media = MediaPreparation::Preparing(presa::app::tasks::TaskLease::new(&task));
     let preparation = state.playback.preparation_id;
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let mut config = Config::default();
     let (tx, _) = tokio::sync::mpsc::channel(4);
     dispatch_action(

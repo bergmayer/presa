@@ -146,6 +146,15 @@ impl Placeholder {
 
 /// Render missing artwork through the selected image, half-block or braille encoder.
 pub fn render_placeholder(frame: &mut Frame, area: Rect, kind: Placeholder) -> bool {
+    render_placeholder_slice(frame, area, kind, 0, area.height)
+}
+pub fn render_placeholder_slice(
+    frame: &mut Frame,
+    area: Rect,
+    kind: Placeholder,
+    skip: u16,
+    full: u16,
+) -> bool {
     let colors = crate::ui::theme::theme().colors;
     let key = format!(
         "placeholder:{kind:?}:{:?}:{:?}",
@@ -167,8 +176,8 @@ pub fn render_placeholder(frame: &mut Frame, area: Rect, kind: Placeholder) -> b
         Some(data)
     });
     if data.is_some_and(|data| match kind {
-        Placeholder::Artist => render_grid_portrait(frame, area, &key, &data),
-        _ => render_grid_image(frame, area, &key, &data),
+        Placeholder::Artist => render_grid_portrait_slice(frame, area, &key, &data, skip, full),
+        _ => render_grid_image_slice(frame, area, &key, &data, skip, full),
     }) {
         return true;
     }
@@ -180,7 +189,11 @@ pub fn render_placeholder(frame: &mut Frame, area: Rect, kind: Placeholder) -> b
         Placeholder::Artist => "♙",
         Placeholder::Album => "◉",
     };
-    let line = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+    let center = full / 2;
+    if !(skip..skip.saturating_add(area.height)).contains(&center) {
+        return true;
+    }
+    let line = Rect::new(area.x, area.y + (center - skip), area.width, 1);
     frame.render_widget(
         ratatui::widgets::Paragraph::new(symbol)
             .centered()
@@ -380,7 +393,14 @@ impl ArtworkRenderer {
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
         if self.mode == ArtworkMode::Braille {
             if let Some(ref img) = self.braille_image {
-                render_braille_image(frame, img, area, self.current_image_id.unwrap_or(0));
+                render_braille_image(
+                    frame,
+                    img,
+                    area,
+                    self.current_image_id.unwrap_or(0),
+                    0,
+                    area.height,
+                );
             }
             return;
         }
@@ -444,18 +464,28 @@ fn artwork_id(key: &str, data: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn paint_braille_render(frame: &mut Frame, area: Rect, rendered: &BrailleRender) {
+fn paint_braille_render(
+    frame: &mut Frame,
+    area: Rect,
+    rendered: &BrailleRender,
+    skip: u16,
+    full: u16,
+) {
     let origin_x = area.x + area.width.saturating_sub(rendered.width) / 2;
-    let origin_y = area.y + area.height.saturating_sub(rendered.height) / 2;
+    let margin = full.saturating_sub(rendered.height) / 2;
     let buffer = frame.buffer_mut();
-    for row in 0..rendered.height {
+    for row in skip.saturating_sub(margin)
+        ..rendered
+            .height
+            .min(skip.saturating_add(area.height).saturating_sub(margin))
+    {
         for column in 0..rendered.width {
             let index = usize::from(row) * usize::from(rendered.width) + usize::from(column);
             let cell = rendered.cells[index];
             if cell.background.is_none() && cell.symbol == '⠀' {
                 continue;
             }
-            let target = &mut buffer[(origin_x + column, origin_y + row)];
+            let target = &mut buffer[(origin_x + column, area.y + (margin + row - skip))];
             let [r, g, b] = cell.foreground;
             target.set_char(cell.symbol).set_fg(Color::Rgb(r, g, b));
             if let Some([r, g, b]) = cell.background {
@@ -465,25 +495,32 @@ fn paint_braille_render(frame: &mut Frame, area: Rect, rendered: &BrailleRender)
     }
 }
 
-fn render_braille_image(frame: &mut Frame, img: &DynamicImage, area: Rect, image_id: u64) {
+fn render_braille_image(
+    frame: &mut Frame,
+    img: &DynamicImage,
+    area: Rect,
+    image_id: u64,
+    skip: u16,
+    full: u16,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let key = BrailleRenderKey {
         image_id,
         max_width: area.width,
-        max_height: area.height,
+        max_height: full,
     };
     BRAILLE_RENDERS.with(|renders| {
         let mut renders = renders.borrow_mut();
         if !renders.contains_key(&key) {
-            let Some(rendered) = build_braille_render(img, area.width, area.height) else {
+            let Some(rendered) = build_braille_render(img, area.width, full) else {
                 return;
             };
             renders.insert(key, rendered);
         }
         if let Some(rendered) = renders.get(&key) {
-            paint_braille_render(frame, area, rendered);
+            paint_braille_render(frame, area, rendered, skip, full);
         }
     });
 }
@@ -581,11 +618,33 @@ pub fn init_grid_renderer(picker: Picker) {
 /// Decoded pixels are shared; each on-screen placement owns its resize protocol.
 /// Returns true if an image was rendered.
 pub fn render_grid_image(frame: &mut Frame, area: Rect, key: &str, data: &[u8]) -> bool {
+    render_grid_image_slice(frame, area, key, data, 0, area.height)
+}
+pub fn render_grid_image_slice(
+    frame: &mut Frame,
+    area: Rect,
+    key: &str,
+    data: &[u8],
+    skip: u16,
+    full: u16,
+) -> bool {
     let id = artwork_id(key, data);
-    render_grid_pixels(frame, area, id, None, || decoded_image(id, data))
+    render_grid_pixels(frame, area, skip, full, id, None, || {
+        decoded_image(id, data)
+    })
 }
 
 pub fn render_grid_portrait(frame: &mut Frame, area: Rect, key: &str, data: &[u8]) -> bool {
+    render_grid_portrait_slice(frame, area, key, data, 0, area.height)
+}
+pub fn render_grid_portrait_slice(
+    frame: &mut Frame,
+    area: Rect,
+    key: &str,
+    data: &[u8],
+    skip: u16,
+    full: u16,
+) -> bool {
     let id = artwork_id(key, data) ^ 0xc4fe_99d7_450c_1e11;
     let background = GRID_PICKER.with(|picker| {
         (picker.borrow().as_ref()?.protocol_type()
@@ -606,7 +665,7 @@ pub fn render_grid_portrait(frame: &mut Frame, area: Rect, key: &str, data: &[u8
         },
         None => None,
     };
-    render_grid_pixels(frame, area, id, background, || {
+    render_grid_pixels(frame, area, skip, full, id, background, || {
         if let Some(img) = DECODED_IMAGES.with(|cache| cache.borrow_mut().get(&id).cloned()) {
             return Some(img);
         }
@@ -632,29 +691,52 @@ pub fn render_grid_portrait(frame: &mut Frame, area: Rect, key: &str, data: &[u8
 fn render_grid_pixels(
     frame: &mut Frame,
     area: Rect,
+    skip: u16,
+    full: u16,
     image_id: u64,
     background: Option<[u8; 3]>,
     pixels: impl FnOnce() -> Option<Arc<DynamicImage>>,
 ) -> bool {
+    if area.is_empty() {
+        return false;
+    }
     if GRID_ARTWORK_MODE.with(|m| *m.borrow()) == ArtworkMode::Braille {
-        let Some(image) = pixels() else {
-            return false;
-        };
-        render_braille_image(frame, &image, area, image_id);
+        let Some(image) = pixels() else { return false };
+        render_braille_image(frame, &image, area, image_id, skip, full);
         return true;
     }
+    let clipped = skip != 0 || full != area.height;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (image_id, skip, full, area.width, area.height).hash(&mut hash);
+    let image_id = if clipped { hash.finish() } else { image_id };
+    let pixels = || {
+        let image = pixels()?;
+        if !clipped {
+            return Some(image);
+        }
+        let (cw, ch) = GRID_PICKER
+            .with(|p| p.borrow().as_ref().map(|p| p.font_size()))
+            .unwrap_or((10, 20));
+        let width = u32::from(area.width) * u32::from(cw);
+        let height = u32::from(full) * u32::from(ch);
+        let scaled = image.resize(width, height, image::imageops::FilterType::Triangle);
+        let mut slice = image::RgbaImage::new(width, u32::from(area.height) * u32::from(ch));
+        image::imageops::overlay(&mut slice, &scaled, 0, -i64::from(skip) * i64::from(ch));
+        Some(Arc::new(DynamicImage::ImageRgba8(slice)))
+    };
     let placement = (image_id, area, background);
     let has_protocol = GRID_PROTOCOLS.with(|protos| protos.borrow().contains_key(&placement));
 
     if !has_protocol {
+        let Some(img) = pixels() else {
+            return false;
+        };
         let created = GRID_PICKER.with(|picker_cell| {
             let mut picker_ref = picker_cell.borrow_mut();
             let Some(picker) = picker_ref.as_mut() else {
                 return false;
             };
-            let Some(img) = pixels() else {
-                return false;
-            };
+
             let protocol = if let Some([r, g, b]) = background {
                 let mut picker = picker.clone();
                 picker.set_background_color([r, g, b, 255]);
@@ -699,13 +781,6 @@ fn decoded_image(image_id: u64, data: &[u8]) -> Option<Arc<DynamicImage>> {
 /// Recreate terminal placements while retaining decoded images and character artwork.
 pub fn reset_grid_placements() {
     GRID_PROTOCOLS.with(|protocols| protocols.borrow_mut().clear());
-}
-
-/// Clear every presentation and decoded grid image on a library change.
-pub fn clear_grid_cache() {
-    GRID_PROTOCOLS.with(|protos| protos.borrow_mut().clear());
-    DECODED_IMAGES.with(|images| images.borrow_mut().clear());
-    BRAILLE_RENDERS.with(|renders| renders.borrow_mut().clear());
 }
 
 /// Change the graphics encoder while retaining mode-independent decoded artwork.
@@ -853,7 +928,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn artwork_presentation_changes_reuse_decoded_pixels_and_character_renders() {
+    fn artwork_presentation_changes_reuse_decoded_pixels() {
         let image = DynamicImage::new_rgb8(128, 128);
         let mut bytes = std::io::Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
@@ -869,8 +944,6 @@ mod cache_tests {
             let cached = decoded_image(id, &bytes).unwrap();
             assert!(Arc::ptr_eq(&decoded, &cached));
         }
-        clear_grid_cache();
-        assert!(!Arc::ptr_eq(&decoded, &decoded_image(id, &bytes).unwrap()));
     }
 }
 

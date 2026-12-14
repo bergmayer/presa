@@ -1,7 +1,7 @@
 //! Server-capable state without credentials, network requests or audio hardware.
-pub fn navidrome_state() -> textamp::app::AppState {
-    use textamp::app::sources::{ActiveSource, navidrome::Session};
-    use textamp::navidrome::{Client, Source};
+pub fn navidrome_state() -> presa::app::AppState {
+    use presa::app::sources::{ActiveSource, navidrome::Session};
+    use presa::navidrome::{Client, Source};
     let source = Source {
         id: "fixture".into(),
         name: "Fixture".into(),
@@ -9,7 +9,7 @@ pub fn navidrome_state() -> textamp::app::AppState {
         username: "fixture".into(),
         libraries: vec![],
     };
-    let mut state = textamp::app::AppState::new();
+    let mut state = presa::app::AppState::new();
     state.sources.active = ActiveSource::Navidrome(Box::new(Session {
         client: Client::new(&source, "fixture".into(), None).unwrap(),
         source,

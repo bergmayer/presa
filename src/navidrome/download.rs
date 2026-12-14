@@ -35,32 +35,14 @@ impl Client {
             .map_err(|error| error.without_url())?
             .error_for_status()
             .map_err(|error| error.without_url())?;
+        crate::util::check_media_response(&response)?;
+        const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
+        let budget = fs4::available_space(destination.parent().unwrap_or(Path::new(".")))?
+            .saturating_sub(64 * 1024 * 1024)
+            .min(MAX_FILE);
         anyhow::ensure!(
-            response.status() == reqwest::StatusCode::OK,
-            "Audio transfer returned HTTP {}",
-            response.status()
-        );
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !matches!(
-                content_type.as_str(),
-                "application/json"
-                    | "text/json"
-                    | "application/xml"
-                    | "text/xml"
-                    | "text/html"
-                    | "application/xhtml+xml"
-            ),
-            "The server returned a document instead of audio"
+            response.content_length().is_none_or(|n| n <= budget),
+            "Insufficient space or file too large"
         );
         let total = response.content_length();
         let mut received = 0;
@@ -71,9 +53,17 @@ impl Client {
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), chunks.next()).await?
         {
             let chunk = chunk.map_err(|error| error.without_url())?;
+            anyhow::ensure!(
+                received > 0 || !crate::util::media_document(&chunk),
+                "Invalid download response"
+            );
             if let Some(hash) = digest.as_mut() {
                 hash.consume(&chunk);
             }
+            anyhow::ensure!(
+                chunk.len() as u64 <= budget - received,
+                "Audio exceeds download budget"
+            );
             output.write_all(&chunk).await?;
             received += chunk.len() as u64;
             if reported.elapsed() >= Duration::from_millis(250) {

@@ -1,0 +1,137 @@
+{
+  "system": {
+    "theme": "system",
+    "background": "#f2f2f7",
+    "symbol": "#007aff",
+    "dots": "#1c1c1e",
+    "apple": "AppIcon",
+    "android": "@mipmap/presa",
+    "macOS": "system.icns"
+  },
+  "system-dark": {
+    "theme": "system",
+    "background": "#1c1c1e",
+    "symbol": "#0a84ff",
+    "dots": "#f2f2f7",
+    "apple": "AppIcon",
+    "android": "@mipmap/presa",
+    "macOS": "system-dark.icns"
+  },
+  "solarized-dark": {
+    "theme": "solarized-dark",
+    "background": "#002b36",
+    "symbol": "#51a2db",
+    "dots": "#db815c",
+    "apple": "AppIcon-solarized-dark",
+    "android": "@mipmap/presa_solarized_dark",
+    "macOS": "solarized-dark.icns"
+  },
+  "solarized-light": {
+    "theme": "solarized-light",
+    "background": "#fdf6e3",
+    "symbol": "#b32e6f",
+    "dots": "#47565c",
+    "apple": "AppIcon-solarized-light",
+    "android": "@mipmap/presa_solarized_light",
+    "macOS": "solarized-light.icns"
+  },
+  "dark": {
+    "theme": "dark",
+    "background": "#181818",
+    "symbol": "#e5a03c",
+    "dots": "#dcdcdc",
+    "apple": "AppIcon-dark",
+    "android": "@mipmap/presa_dark",
+    "macOS": "dark.icns"
+  },
+  "dracula": {
+    "theme": "dracula",
+    "background": "#282a36",
+    "symbol": "#ff79c6",
+    "dots": "#8be9fd",
+    "apple": "AppIcon-dracula",
+    "android": "@mipmap/presa_dracula",
+    "macOS": "dracula.icns"
+  },
+  "nord": {
+    "theme": "nord",
+    "background": "#2e3440",
+    "symbol": "#88c0d0",
+    "dots": "#d0a7b5",
+    "apple": "AppIcon-nord",
+    "android": "@mipmap/presa_nord",
+    "macOS": "nord.icns"
+  },
+  "hot-dog-stand": {
+    "theme": "hot-dog-stand",
+    "background": "#ff3c08",
+    "symbol": "#ffff00",
+    "dots": "#000000",
+    "apple": "AppIcon-hot-dog-stand",
+    "android": "@mipmap/presa_hot_dog_stand",
+    "macOS": "hot-dog-stand.icns"
+  },
+  "norton": {
+    "theme": "norton",
+    "background": "#0000aa",
+    "symbol": "#ffff55",
+    "dots": "#55ffff",
+    "apple": "AppIcon-norton",
+    "android": "@mipmap/presa_norton",
+    "macOS": "norton.icns"
+  },
+  "platinum": {
+    "theme": "platinum",
+    "background": "#dddddd",
+    "symbol": "#003aa8",
+    "dots": "#000000",
+    "apple": "AppIcon-platinum",
+    "android": "@mipmap/presa_platinum",
+    "macOS": "platinum.icns"
+  },
+  "brushed-aluminum": {
+    "theme": "brushed-aluminum",
+    "background": "#ffffff",
+    "symbol": "#124281",
+    "dots": "#141b23",
+    "apple": "AppIcon-brushed-aluminum",
+    "android": "@mipmap/presa_brushed_aluminum",
+    "macOS": "brushed-aluminum.icns"
+  },
+  "black-and-white": {
+    "theme": "black-and-white",
+    "background": "#ffffff",
+    "symbol": "#000000",
+    "dots": "#000000",
+    "apple": "AppIcon-black-and-white",
+    "android": "@mipmap/presa_black_and_white",
+    "macOS": "black-and-white.icns"
+  },
+  "white-on-black": {
+    "theme": "white-on-black",
+    "background": "#000000",
+    "symbol": "#808080",
+    "dots": "#808080",
+    "apple": "AppIcon-white-on-black",
+    "android": "@mipmap/presa_white_on_black",
+    "macOS": "white-on-black.icns"
+  },
+  "amber": {
+    "theme": "amber",
+    "background": "#0f0800",
+    "symbol": "#ffb000",
+    "dots": "#ffb000",
+    "apple": "AppIcon-amber",
+    "android": "@mipmap/presa_amber",
+    "macOS": "amber.icns"
+  },
+  "phosphor-green": {
+    "theme": "phosphor-green",
+    "background": "#000c00",
+    "symbol": "#50ff64",
+    "dots": "#50ff64",
+    "apple": "AppIcon-phosphor-green",
+    "android": "@mipmap/presa_phosphor_green",
+    "macOS": "phosphor-green.icns"
+  }
+}

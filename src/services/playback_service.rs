@@ -1,21 +1,56 @@
 //! Queue shuffling. The live queue and history belong to AppState.
 
+#[cfg(test)]
 use crate::library::models::Track;
 use rand::seq::SliceRandom;
 
-/// Keep the playing occurrence (or the first pending entry) at the head.
-pub fn shuffle_queue(
-    mut queue: Vec<Track>,
-    queue_index: Option<usize>,
-) -> (Vec<Track>, Option<usize>) {
-    let current = queue_index.filter(|&index| index < queue.len());
+/// Shuffle upcoming entries, returning the original position of each occurrence.
+pub(crate) fn shuffle_occurrences<T>(queue: &mut [T], playing: &mut Option<usize>) -> Vec<usize> {
+    let current = playing.filter(|&index| index < queue.len());
+    let mut order: Vec<_> = (0..queue.len()).collect();
     if let Some(index) = current {
-        queue.swap(0, index);
+        order.swap(0, index);
     }
-    if let Some((_, upcoming)) = queue.split_first_mut() {
+    if let Some((_, upcoming)) = order.split_first_mut() {
         upcoming.shuffle(&mut rand::rng());
     }
-    (queue, current.map(|_| 0))
+    // Swap the owned entries into their new positions without cloning tracks.
+    let mut source = order.clone();
+    let mut position: Vec<_> = (0..queue.len()).collect();
+    for (dest, &original) in order.iter().enumerate() {
+        let from = position[original];
+        let displaced = source[dest];
+        queue.swap(dest, from);
+        source.swap(dest, from);
+        position[displaced] = from;
+        position[original] = dest;
+    }
+    *playing = current.map(|_| 0);
+    order
+}
+
+pub(crate) fn restore_occurrences<T>(
+    queue: &mut [T],
+    playing: &mut Option<usize>,
+    mut order: Vec<usize>,
+) {
+    if queue.len() != order.len() {
+        return;
+    }
+    *playing = playing.and_then(|index| order.get(index).copied());
+    for source in 0..order.len() {
+        while order[source] != source {
+            let dest = order[source];
+            order.swap(source, dest);
+            queue.swap(source, dest);
+        }
+    }
+}
+
+#[cfg(test)]
+fn shuffle_queue(mut queue: Vec<Track>, mut index: Option<usize>) -> (Vec<Track>, Option<usize>) {
+    shuffle_occurrences(&mut queue, &mut index);
+    (queue, index)
 }
 
 #[cfg(test)]

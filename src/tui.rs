@@ -62,7 +62,7 @@ impl InputReader {
     fn spawn(event_tx: mpsc::Sender<Event>, shutdown: Arc<AtomicBool>) -> std::io::Result<Self> {
         let thread_shutdown = shutdown.clone();
         let handle = std::thread::Builder::new()
-            .name("textamp-terminal-input".to_string())
+            .name("presa-terminal-input".to_string())
             .spawn(move || {
                 while !thread_shutdown.load(Ordering::Acquire) {
                     let raw_event = match event::poll(Duration::from_millis(50)) {
@@ -148,19 +148,7 @@ fn tick_requires_render(state: &AppState) -> bool {
     let library_loading = [
         state.library_loading,
         library.artists_loading,
-        library.albums_loading,
         library.playlists_loading,
-        library.artist_genres_loading,
-        library.album_genres_loading,
-        library.moods_loading,
-        library.styles_loading,
-        library.decades_loading,
-        library.years_loading,
-        library.collections_loading,
-        library.countries_loading,
-        library.labels_loading,
-        library.formats_loading,
-        library.studios_loading,
         state.station_nav.loading,
     ]
     .contains(&true);
@@ -335,6 +323,9 @@ impl EventLoop {
             // writes at ~30 FPS. The app tick marks animated state dirty at
             // 10 FPS; idle screens perform no redraws at all.
             if dirty && last_render.elapsed() >= render_rate {
+                crate::app::sources::navidrome::commands::reconcile_visible_favorites(
+                    state, event_tx, true,
+                );
                 let mut feedback = None;
                 std::io::stdout().sync_update(|_| {
                     terminal
@@ -375,25 +366,23 @@ impl EventLoop {
             // directly after select. Sending them back into the bounded inbox
             // could deadlock when that inbox is full and this task is its sole
             // receiver.
-            let mut direct_events = Vec::with_capacity(2);
+            let mut direct_events = Vec::new();
             let mut signal_quit = false;
 
             tokio::select! {
                 Some(event) = event_rx.recv() => {
                     direct_events.push(event);
                 }
-                _ = tokio::time::sleep(timeout) => {
-                    if last_tick.elapsed() >= tick_rate {
-                        direct_events.extend(playback_clock.poll(state, audio));
-
-                        last_tick = Instant::now();
-                    }
-                }
+                _ = tokio::time::sleep(timeout) => {}
                 _ = self.signals.recv() => {
                     signal_quit = true;
                 }
             }
 
+            if last_tick.elapsed() >= tick_rate {
+                direct_events.extend(playback_clock.poll(state, audio));
+                last_tick = Instant::now();
+            }
             if signal_quit {
                 crate::app::dispatch::dispatch_action(
                     crate::app::action::SystemAction::Quit.into(),

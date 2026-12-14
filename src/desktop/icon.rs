@@ -50,10 +50,10 @@ pub(super) fn apply(theme: ThemeName, cx: &mut gpui_kit::App) {
                 return;
             }
             unsafe extern "C" {
-                fn textamp_set_theme_icon(bytes: *const u8, length: usize) -> u32;
+                fn presa_set_theme_icon(bytes: *const u8, length: usize) -> u32;
             }
             // The byte slice remains valid for the native call, which copies its data.
-            let applied = unsafe { textamp_set_theme_icon(bytes.as_ptr(), bytes.len()) };
+            let applied = unsafe { presa_set_theme_icon(bytes.as_ptr(), bytes.len()) };
             if applied & 1 == 0 {
                 tracing::warn!("Unable to update Dock icon");
             }

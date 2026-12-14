@@ -786,6 +786,8 @@ pub fn status(state: &AppState) -> Option<String> {
             match focus.control {
                 ArtistBio => "Artist Biography",
                 Details => "Album Info",
+                FavoriteAlbum => "Toggle Album Favorite",
+                RemoveAlbumDownload => "Remove Download",
                 DownloadAlbum => "Download Album",
                 PlaylistEdit => "Edit Playlist / Done",
                 SavePlaylist => "Save as playlist",

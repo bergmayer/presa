@@ -1,6 +1,6 @@
 //! Ratatui styles projected from shared semantic palettes.
 pub use crate::app::theme::ThemeName;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 
 /// Terminal projection of the application palette.
 pub type ThemeColors = crate::app::theme_palette::Palette<Color>;
@@ -146,83 +146,6 @@ impl Theme {
         self.name
     }
 
-    // ==================== Instance Style Methods ====================
-    // These are called on a Theme instance (used by static methods via theme()).
-
-    fn _title(&self) -> Style {
-        Style::default()
-            .fg(self.colors.fg_primary)
-            .add_modifier(Modifier::BOLD)
-    }
-
-    fn _subtitle(&self) -> Style {
-        Style::default().fg(self.colors.fg_secondary)
-    }
-
-    fn _accent(&self) -> Style {
-        Style::default().fg(self.colors.fg_accent)
-    }
-
-    fn _muted(&self) -> Style {
-        Style::default().fg(self.colors.fg_muted)
-    }
-
-    fn _selected(&self) -> Style {
-        Style::default()
-            .fg(self.colors.fg_accent)
-            .add_modifier(Modifier::BOLD)
-    }
-
-    fn _highlight(&self) -> Style {
-        self.colors.inactive_row()
-    }
-
-    fn _border(&self) -> Style {
-        Style::default().fg(self.colors.border)
-    }
-
-    fn _border_focused(&self) -> Style {
-        Style::default().fg(self.colors.border_focused)
-    }
-
-    fn _error(&self) -> Style {
-        Style::default().fg(self.colors.error)
-    }
-
-    fn _success(&self) -> Style {
-        Style::default().fg(self.colors.success)
-    }
-
-    fn _warning(&self) -> Style {
-        Style::default().fg(self.colors.warning)
-    }
-
-    fn _status_bar(&self) -> Style {
-        Style::default()
-            .bg(self.colors.bg_secondary)
-            .fg(self.colors.fg_primary)
-    }
-
-    fn _transport_bar(&self) -> Style {
-        Style::default()
-            .bg(self.colors.transport_bg)
-            .fg(self.colors.fg_primary)
-    }
-
-    fn _shortcut_key(&self) -> Style {
-        Style::default()
-            .fg(self.colors.shortcut_key)
-            .add_modifier(Modifier::BOLD)
-    }
-
-    fn _shortcut_text(&self) -> Style {
-        Style::default().fg(self.colors.shortcut_text)
-    }
-
-    fn _text(&self) -> Style {
-        Style::default().fg(self.colors.fg_primary)
-    }
-
     /// Primary background color.
     pub fn bg(&self) -> Color {
         self.colors.bg_primary
@@ -278,84 +201,4 @@ pub fn set_theme(name: ThemeName) {
 /// Get the active theme.
 pub fn theme() -> Theme {
     ACTIVE_THEME.with(|t| *t.borrow())
-}
-
-// ==================== Static Style Methods ====================
-// These use the global theme state.
-
-impl Theme {
-    /// Title style using global theme.
-    pub fn title() -> Style {
-        theme()._title()
-    }
-
-    /// Subtitle style using global theme.
-    pub fn subtitle() -> Style {
-        theme()._subtitle()
-    }
-
-    /// Accent style using global theme.
-    pub fn accent() -> Style {
-        theme()._accent()
-    }
-
-    /// Muted style using global theme.
-    pub fn muted() -> Style {
-        theme()._muted()
-    }
-
-    /// Selected item style using global theme.
-    pub fn selected() -> Style {
-        theme()._selected()
-    }
-
-    /// Highlight style using global theme.
-    pub fn highlight() -> Style {
-        theme()._highlight()
-    }
-
-    /// Border style using global theme.
-    pub fn border() -> Style {
-        theme()._border()
-    }
-
-    /// Border focused style using global theme.
-    pub fn border_focused() -> Style {
-        theme()._border_focused()
-    }
-
-    /// Error style using global theme.
-    pub fn error() -> Style {
-        theme()._error()
-    }
-
-    /// Success style using global theme.
-    pub fn success() -> Style {
-        theme()._success()
-    }
-
-    /// Warning style using global theme.
-    pub fn warning() -> Style {
-        theme()._warning()
-    }
-
-    /// Status bar style using global theme.
-    pub fn status_bar() -> Style {
-        theme()._status_bar()
-    }
-
-    /// Shortcut key style using global theme.
-    pub fn shortcut_key() -> Style {
-        theme()._shortcut_key()
-    }
-
-    /// Shortcut text style using global theme.
-    pub fn shortcut_text() -> Style {
-        theme()._shortcut_text()
-    }
-
-    /// Text style using global theme.
-    pub fn text() -> Style {
-        theme()._text()
-    }
 }

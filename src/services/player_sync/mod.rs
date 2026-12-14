@@ -17,6 +17,26 @@ pub mod volumes;
 mod webdav;
 pub use volumes::Volume;
 pub use webdav::{WebdavSelection, review_webdav, sync_webdav, sync_webdav_device};
+// On-device metadata names are part of the persistent player format.
+fn player_source(name: &str) -> Option<&str> {
+    name.strip_prefix("Presa ")
+        .or_else(|| name.strip_prefix("Textamp "))
+}
+
+fn player_folder(root: &Path, source: &str) -> Result<PathBuf> {
+    let id = plain_name(source);
+    let current = root.join(format!("Presa {id}"));
+    let previous = root.join(format!("Textamp {id}"));
+    if previous.try_exists()? {
+        ensure!(
+            !current.try_exists()?,
+            "Two player folders exist for the same library"
+        );
+        return Ok(previous);
+    }
+    Ok(current)
+}
+
 const INDEX: &str = ".textamp-sync.json";
 const MARKER: &str = ".textamp-volume";
 struct DownloadCopies<'a> {
@@ -158,7 +178,7 @@ impl Summary {
 }
 
 fn log_transfer(path: &str, reason: &str, source: &str, bytes: u64, outcome: &str) {
-    tracing::info!(target: "textamp::activity", "Player sync · {} · {reason} · {source} ({bytes} bytes) · {outcome}", path.escape_debug());
+    tracing::info!(target: "presa::activity", "Player sync · {} · {reason} · {source} ({bytes} bytes) · {outcome}", path.escape_debug());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,7 +321,7 @@ pub fn synced_folders(
     selected: &BTreeSet<String>,
     remember_roots: bool,
 ) -> Result<BTreeSet<String>> {
-    let directory = volume.mount.join(format!("Textamp {}", plain_name(source)));
+    let directory = player_folder(&volume.mount, source)?;
     let path = directory.join(INDEX);
     for candidate in [&directory, &path] {
         match std::fs::symlink_metadata(candidate) {
@@ -502,9 +522,7 @@ async fn open_index(
         volume.is_mtp() || target.path == tokio::fs::canonicalize(&volume.mount).await?,
         "The selected player changed"
     );
-    let root = target
-        .path
-        .join(format!("Textamp {}", plain_name(source_id)));
+    let root = player_folder(&target.path, source_id)?;
     let empty = || Manifest {
         version: 2,
         volume_uuid: uuid.into(),
@@ -514,7 +532,7 @@ async fn open_index(
     match tokio::fs::symlink_metadata(&root).await {
         Ok(meta) => ensure!(
             meta.is_dir() && !meta.file_type().is_symlink(),
-            "Textamp on the player is not a regular folder"
+            "Presa on the player is not a regular folder"
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !initialize {
@@ -533,7 +551,7 @@ async fn open_index(
                 manifest.version == 2
                     && manifest.volume_uuid == uuid
                     && manifest.source_id == source_id,
-                "This Textamp folder belongs to another player or library"
+                "This Presa folder belongs to another player or library"
             );
             manifest
         }
@@ -548,7 +566,7 @@ async fn open_index(
                     .next_entry()
                     .await?
                     .is_none(),
-                "The player already has an unmanaged Textamp folder"
+                "The player already has an unmanaged Presa folder"
             );
             let manifest = empty();
             if initialize {
@@ -644,7 +662,7 @@ pub async fn inventory(volume: &Volume, names: &BTreeMap<String, String>) -> Res
     let mut result = Report::new();
     while let Some(dir) = dirs.next_entry().await? {
         let name = dir.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_prefix("Textamp ") else {
+        let Some(id) = player_source(&name) else {
             continue;
         };
         if !dir.file_type().await?.is_dir() {
@@ -1426,7 +1444,7 @@ pub async fn review_playlists<F: Future<Output = Result<()>>>(
         check_volume(target, &root, &player.volume_uuid).await?;
         let path = safe_path(&root, &manifest.files[&id].path).await?;
         target.remove(&path).await?;
-        tracing::info!(target: "textamp::activity", "Player sync · Removed {}", manifest.files[&id].path.escape_debug());
+        tracing::info!(target: "presa::activity", "Player sync · Removed {}", manifest.files[&id].path.escape_debug());
         manifest.files.remove(&id);
         summary.removed += 1;
     }

@@ -151,7 +151,12 @@ struct CoreShortcut {
 #[action(no_json)]
 struct TrackContextCommand {
     target: browser::Target,
-    label: String,
+    action: TrackMenuAction,
+}
+#[derive(Clone, PartialEq, Debug)]
+enum TrackMenuAction {
+    Track(crate::app::track_context::ContextKind),
+    RemoveSide { above: bool },
 }
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(no_json)]
@@ -200,7 +205,7 @@ impl PlaylistDrag {
 
 impl Render for PlaylistDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui::AnimationExt;
+        use ::gpui::AnimationExt;
         let preview = div()
             .flex()
             .items_center()
@@ -238,6 +243,7 @@ use crate::app::windowed_presentation::Workspace as PlayerPage;
 type SettingsEditor = Entity<settings::ConnectionSettings>;
 #[derive(Clone, Default)]
 struct MainWindow {
+    opening: std::rc::Rc<std::cell::Cell<bool>>,
     settings_editor: std::rc::Rc<std::cell::RefCell<Option<SettingsEditor>>>,
     main: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>>,
 }
@@ -272,7 +278,7 @@ fn open_desktop_window(
     engine: std::sync::Arc<Engine>,
     windows: MainWindow,
     cx: &mut App,
-) -> anyhow::Result<(AnyWindowHandle, Entity<Desktop>)> {
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Desktop>)>> {
     let existing = *windows.main.borrow();
     if let Some(handle) = existing {
         if let Ok(entity) = handle.update(cx, |root, window, cx| {
@@ -285,14 +291,15 @@ fn open_desktop_window(
                 .downcast::<Desktop>()
                 .expect("desktop window root")
         }) {
-            return Ok((handle, entity));
+            return Task::ready(Ok((handle, entity)));
         }
     }
     let registry = windows.clone();
-    let (handle, entity) = open_window(
+    windows.opening.set(true);
+    let pending = open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("Textamp".into()),
+                title: Some("Presa".into()),
                 ..gpui_kit::component::TitleBar::title_bar_options()
             }),
             window_min_size: Some(size(px(260.), px(140.))),
@@ -304,16 +311,21 @@ fn open_desktop_window(
             ..gpui_kit::component::TitleBar::window_options()
         },
         cx,
-        |window, cx| {
+        move |window, cx| {
             window.on_window_should_close(cx, |_, cx| {
                 cx.quit();
                 false
             });
             cx.new(|cx| Desktop::new(engine, PlayerPage::Library, registry, window, cx))
         },
-    )?;
-    *windows.main.borrow_mut() = Some(handle);
-    Ok((handle, entity))
+    );
+    cx.spawn(async move |_| {
+        let result = pending.await;
+        windows.opening.set(false);
+        let (handle, entity) = result?;
+        *windows.main.borrow_mut() = Some(handle);
+        Ok((handle, entity))
+    })
 }
 /// Ownership of a Kit dialog and its acknowledgement by application state.
 #[derive(Default)]
@@ -406,8 +418,8 @@ struct Desktop {
     visualizer_bounds: Option<Bounds<Pixels>>,
     mini_return_size: Option<Size<Pixels>>,
     mini_return_focus: FocusHandle,
-    tool_windows: std::collections::HashMap<&'static str, AnyWindowHandle>,
-    detached_lyrics: bool,
+    /// Player tools shown as dialogs inside the main window, by title.
+    tool_views: std::collections::HashMap<&'static str, WeakEntity<player::PlayerTool>>,
     sheet_size: Size<Pixels>,
     queue_width: Pixels,
     sheet_header_height: Pixels,
@@ -695,8 +707,7 @@ impl Desktop {
             visualizer_bounds: None,
             mini_return_size: None,
             mini_return_focus: cx.focus_handle().tab_stop(true),
-            tool_windows: Default::default(),
-            detached_lyrics: false,
+            tool_views: Default::default(),
             sheet_size: size(
                 window.viewport_size().width,
                 (window.viewport_size().height
@@ -825,7 +836,8 @@ impl Desktop {
                                                 .get(&model.identity)
                                                 .map_or(0., |handle| -f32::from(handle.offset().y));
                                             let position = offset / model.row_height();
-                                            let band = position.floor().max(0.) as usize;
+                                            let band = position.floor().max(0.) as usize
+                                                + filter::compact_rows(&snapshot, column);
                                             let display = self.grid(&snapshot, column).start(band);
                                             let original = filter::row(&snapshot, column, display)?;
                                             Some(crate::app::view_continuity::ColumnAnchor {
@@ -1036,18 +1048,7 @@ impl Desktop {
                 snapshot.has_inspector(),
             )
         };
-        let columns_changed = snapshot
-            .columns
-            .iter()
-            .filter(|column| !column.hidden && !column.metadata)
-            .map(|column| &column.identity)
-            .ne(self
-                .snapshot
-                .columns
-                .iter()
-                .filter(|column| !column.hidden && !column.metadata)
-                .map(|column| &column.identity));
-        if columns_changed || shape(&snapshot) != shape(&self.snapshot) {
+        if shape(&snapshot) != shape(&self.snapshot) {
             let (columns, inspector) = shape(&snapshot);
             self.column_reveal = (columns + usize::from(inspector)).checked_sub(1);
             self.column_motion_until = Some(
@@ -1322,14 +1323,16 @@ impl Desktop {
                 if column.artist_header.is_some() || column.album_page.is_some() {
                     self.pending_centered_rows
                         .insert(column.identity.clone(), row);
-                } else if snapshot.navigation_origin == browser::Origin::AlphabetJump {
-                    let row = self.grid(&snapshot, target_column).band(row);
-                    handle.scroll_to_item_strict(row, ScrollStrategy::Center);
                 } else {
-                    handle.scroll_to_item(
-                        self.grid(&snapshot, target_column).band(row),
-                        ScrollStrategy::Nearest,
-                    );
+                    let band = self
+                        .grid(&snapshot, target_column)
+                        .band(row)
+                        .saturating_sub(filter::compact_rows(&snapshot, target_column));
+                    if snapshot.navigation_origin == browser::Origin::AlphabetJump {
+                        handle.scroll_to_item_strict(band, ScrollStrategy::Center);
+                    } else {
+                        handle.scroll_to_item(band, ScrollStrategy::Nearest);
+                    }
                 }
             }
         }
@@ -1355,19 +1358,26 @@ impl Desktop {
                     .unwrap_or(original)
                     + filter::header_count(&snapshot, anchor.column);
                 let grid = self.grid(&snapshot, anchor.column);
+                let compact = filter::compact_rows(&snapshot, anchor.column);
                 let handle = self
                     .scroll_handles
                     .entry(column.identity.clone())
                     .or_default();
                 handle.set_offset(point(
                     px(0.),
-                    -px((grid.band(display) as f32 + anchor.fraction) * column.row_height()),
+                    -px(
+                        (grid.band(display).saturating_sub(compact) as f32 + anchor.fraction)
+                            * column.row_height(),
+                    ),
                 ));
                 let selected = filter::indices(&snapshot, anchor.column)
                     .and_then(|indices| indices.iter().position(|&index| index == column.selected))
                     .unwrap_or(column.selected)
                     + filter::header_count(&snapshot, anchor.column);
-                handle.scroll_to_item(grid.band(selected), ScrollStrategy::Nearest);
+                handle.scroll_to_item(
+                    grid.band(selected).saturating_sub(compact),
+                    ScrollStrategy::Nearest,
+                );
                 if anchor.pointer_pinned {
                     self.scroll_pin = Some(column.identity.clone());
                 }
@@ -1375,48 +1385,13 @@ impl Desktop {
         }
         use gpui_kit::component::scroll::ScrollbarHandle;
         {
-            if self.detached_lyrics
-                && let Some(model) = snapshot.surface.as_ref().filter(|s| s.lyrics.is_some())
-            {
-                if !self.tool_windows.contains_key("Lyrics") {
-                    let model = model.clone();
-                    let commands = self.engine.commands.clone();
-                    let updates = self.engine.snapshot.clone();
-                    match open_window(player::tool_options("Lyrics", cx), cx, |window, cx| {
-                        let id = model.id.clone();
-                        let port = commands.clone();
-                        cx.new(|cx| {
-                            cx.on_release(move |_, _| {
-                                let _ = port.try_send(Command::CloseSurface(id));
-                            })
-                            .detach();
-                            surface_view::SurfaceView::new(
-                                model, false, commands, updates, window, cx,
-                            )
-                        })
-                    }) {
-                        Ok((handle, _)) => {
-                            self.tool_windows.insert("Lyrics", handle);
-                        }
-                        Err(err) => {
-                            tracing::warn!("Opening Lyrics window failed: {err}");
-                            self.detached_lyrics = false;
-                        }
-                    }
-                }
-            } else if let Some(handle) = self.tool_windows.remove("Lyrics") {
-                self.detached_lyrics = false;
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            }
             let dock_reader = (snapshot.player.active || snapshot.sheet_browser)
                 && self.mini_return_size.is_none();
             let surface_id = snapshot
                 .surface
                 .as_ref()
                 .filter(|model| {
-                    model.playlist_file.is_none()
-                        && !(dock_reader && model.player_reader)
-                        && !(self.detached_lyrics && model.lyrics.is_some())
+                    model.playlist_file.is_none() && !(dock_reader && model.player_reader)
                 })
                 .map(|model| model.id.clone());
             let reopen_requested =
@@ -1430,9 +1405,7 @@ impl Desktop {
                     }
                 }
                 if let Some(model) = snapshot.surface.clone().filter(|model| {
-                    model.playlist_file.is_none()
-                        && !(dock_reader && model.player_reader)
-                        && !(self.detached_lyrics && model.lyrics.is_some())
+                    model.playlist_file.is_none() && !(dock_reader && model.player_reader)
                 }) {
                     let commands = self.engine.commands.clone();
                     let updates = self.engine.snapshot.clone();
@@ -1486,6 +1459,7 @@ impl Desktop {
         let column = self.snapshot.focused_column;
         if let Some(c) = self.snapshot.columns.get(column) {
             let _ = self.engine.commands.try_send(Command::JumpLetter {
+                keyboard: true,
                 generation: self.snapshot.generation,
                 column,
                 identity: c.identity.clone(),
@@ -1711,7 +1685,7 @@ impl Render for Desktop {
             .on_action(cx.listener(|this, command: &TrackContextCommand, _, _| {
                 let _ = this.engine.commands.try_send(Command::TrackContext {
                     target: command.target.clone(),
-                    label: command.label.clone(),
+                    action: command.action.clone(),
                 });
             }))
             .on_action(cx.listener(|this, _: &Activate, window, cx| {
@@ -2000,7 +1974,7 @@ impl Render for Desktop {
                 cx.notify();
             }))
             .track_focus(&self.focus)
-            .key_context("Textamp")
+            .key_context("Presa")
             .on_action(cx.listener(|this, _: &keyboard::NextFocus, window, cx| {
                 if window.has_active_dialog(cx) || this.mini_return_size.is_some() {
                     window.focus_next(cx);
@@ -2139,6 +2113,75 @@ pub fn run() -> anyhow::Result<()> {
     )?)
 }
 
+fn bind_letter_jumps(cx: &mut App) {
+    let context = Some("Presa && !PresaSlider && !PresaSurface && !Input");
+    for (binding, letter, second) in [
+        ("a", "a", false),
+        ("shift-a", "a", true),
+        ("b", "b", false),
+        ("shift-b", "b", true),
+        ("c", "c", false),
+        ("shift-c", "c", true),
+        ("d", "d", false),
+        ("shift-d", "d", true),
+        ("e", "e", false),
+        ("shift-e", "e", true),
+        ("f", "f", false),
+        ("shift-f", "f", true),
+        ("g", "g", false),
+        ("shift-g", "g", true),
+        ("h", "h", false),
+        ("shift-h", "h", true),
+        ("i", "i", false),
+        ("shift-i", "i", true),
+        ("j", "j", false),
+        ("shift-j", "j", true),
+        ("k", "k", false),
+        ("shift-k", "k", true),
+        ("l", "l", false),
+        ("shift-l", "l", true),
+        ("m", "m", false),
+        ("shift-m", "m", true),
+        ("n", "n", false),
+        ("shift-n", "n", true),
+        ("o", "o", false),
+        ("shift-o", "o", true),
+        ("p", "p", false),
+        ("shift-p", "p", true),
+        ("q", "q", false),
+        ("shift-q", "q", true),
+        ("r", "r", false),
+        ("shift-r", "r", true),
+        ("s", "s", false),
+        ("shift-s", "s", true),
+        ("t", "t", false),
+        ("shift-t", "t", true),
+        ("u", "u", false),
+        ("shift-u", "u", true),
+        ("v", "v", false),
+        ("shift-v", "v", true),
+        ("w", "w", false),
+        ("shift-w", "w", true),
+        ("x", "x", false),
+        ("shift-x", "x", true),
+        ("y", "y", false),
+        ("shift-y", "y", true),
+        ("z", "z", false),
+        ("shift-z", "z", true),
+        ("#", "#", false),
+        ("%", "%", false),
+    ] {
+        cx.bind_keys([KeyBinding::new(
+            binding,
+            LetterJump {
+                letter: letter.into(),
+                second,
+            },
+            context,
+        )]);
+    }
+}
+
 /// Run one native application session with an explicit or remembered presentation.
 /// # Errors
 /// Propagates profile-lock, backend and native-window initialization failures.
@@ -2155,7 +2198,10 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
     let reopen_engine = engine.clone();
     let reopen_windows = windows.clone();
     application.on_reopen(move |cx| {
-        let _ = open_desktop_window(reopen_engine.clone(), reopen_windows.clone(), cx);
+        if !reopen_windows.opening.get() {
+            open_desktop_window(reopen_engine.clone(), reopen_windows.clone(), cx)
+                .detach_and_log_err(cx);
+        }
     });
     application.run(move |cx| {
         tracing::info!("Initializing GPUI");
@@ -2166,150 +2212,62 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
         );
         theme::apply(engine.snapshot.borrow().theme, None, cx);
         cx.bind_keys([
-            KeyBinding::new(
-                "cmd-c",
-                gpui_kit::component::input::Copy,
-                Some("TextampText"),
-            ),
-            KeyBinding::new(
-                "cmd-x",
-                gpui_kit::component::input::Cut,
-                Some("TextampText"),
-            ),
+            KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("PresaText")),
+            KeyBinding::new("cmd-x", gpui_kit::component::input::Cut, Some("PresaText")),
             KeyBinding::new(
                 "cmd-v",
                 gpui_kit::component::input::Paste,
-                Some("TextampText"),
+                Some("PresaText"),
             ),
             KeyBinding::new(
                 "cmd-a",
                 gpui_kit::component::input::SelectAll,
-                Some("TextampText"),
+                Some("PresaText"),
             ),
             KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("ctrl-q", Quit, Some("Textamp && !Input")),
+            KeyBinding::new("ctrl-q", Quit, Some("Presa && !Input")),
             KeyBinding::new(
                 "cmd-z",
                 gpui_kit::component::input::Undo,
-                Some("Textamp && !Input"),
+                Some("Presa && !Input"),
             ),
             KeyBinding::new(
                 "escape",
                 gpui_kit::base::actions::Cancel,
-                Some("TextampSurface"),
+                Some("PresaSurface"),
             ),
             KeyBinding::new(
                 "escape",
                 surface_view::DismissPalette,
-                Some("TextampPalette > Input"),
+                Some("PresaPalette > Input"),
             ),
             KeyBinding::new(
                 "escape",
                 surface_view::DismissPalette,
-                Some("TextampPalette > Command"),
+                Some("PresaPalette > Command"),
             ),
-            KeyBinding::new("cmd-w", settings::CloseSettings, Some("TextampSettings")),
-            KeyBinding::new(
-                "cmd-s",
-                settings::SaveConnectionForm,
-                Some("TextampSettings"),
-            ),
+            KeyBinding::new("cmd-w", settings::CloseSettings, Some("PresaSettings")),
+            KeyBinding::new("cmd-s", settings::SaveConnectionForm, Some("PresaSettings")),
             KeyBinding::new(
                 "cmd-enter",
                 ActivateFollowing,
-                Some("Textamp && !TextampSlider && !Input"),
+                Some("Presa && !PresaSlider && !Input"),
             ),
-            KeyBinding::new("up", MoveUp, Some("Textamp && !TextampSlider && !Input")),
-            KeyBinding::new(
-                "down",
-                MoveDown,
-                Some("Textamp && !TextampSlider && !Input"),
-            ),
-            KeyBinding::new(
-                "left",
-                MoveLeft,
-                Some("Textamp && !TextampSlider && !Input"),
-            ),
-            KeyBinding::new(
-                "right",
-                MoveRight,
-                Some("Textamp && !TextampSlider && !Input"),
-            ),
+            KeyBinding::new("up", MoveUp, Some("Presa && !PresaSlider && !Input")),
+            KeyBinding::new("down", MoveDown, Some("Presa && !PresaSlider && !Input")),
+            KeyBinding::new("left", MoveLeft, Some("Presa && !PresaSlider && !Input")),
+            KeyBinding::new("right", MoveRight, Some("Presa && !PresaSlider && !Input")),
             KeyBinding::new(
                 "cmd-[",
                 NativeCommand(NativeCommandKind::CloseColumn),
-                Some("Textamp && !TextampSurface && !Input"),
+                Some("Presa && !PresaSurface && !Input"),
             ),
-            KeyBinding::new(":", Palette, Some("Textamp && !Input")),
-            KeyBinding::new("space", PlayPause, Some("Textamp && !Input")),
+            KeyBinding::new(":", Palette, Some("Presa && !Input")),
+            KeyBinding::new("space", PlayPause, Some("Presa && !Input")),
         ]);
         keyboard::init(cx);
-        let context = Some("Textamp && !TextampSlider && !TextampSurface && !Input");
-        for (binding, letter, second) in [
-            ("a", "a", false),
-            ("shift-a", "a", true),
-            ("b", "b", false),
-            ("shift-b", "b", true),
-            ("c", "c", false),
-            ("shift-c", "c", true),
-            ("d", "d", false),
-            ("shift-d", "d", true),
-            ("e", "e", false),
-            ("shift-e", "e", true),
-            ("f", "f", false),
-            ("shift-f", "f", true),
-            ("g", "g", false),
-            ("shift-g", "g", true),
-            ("h", "h", false),
-            ("shift-h", "h", true),
-            ("i", "i", false),
-            ("shift-i", "i", true),
-            ("j", "j", false),
-            ("shift-j", "j", true),
-            ("k", "k", false),
-            ("shift-k", "k", true),
-            ("l", "l", false),
-            ("shift-l", "l", true),
-            ("m", "m", false),
-            ("shift-m", "m", true),
-            ("n", "n", false),
-            ("shift-n", "n", true),
-            ("o", "o", false),
-            ("shift-o", "o", true),
-            ("p", "p", false),
-            ("shift-p", "p", true),
-            ("q", "q", false),
-            ("shift-q", "q", true),
-            ("r", "r", false),
-            ("shift-r", "r", true),
-            ("s", "s", false),
-            ("shift-s", "s", true),
-            ("t", "t", false),
-            ("shift-t", "t", true),
-            ("u", "u", false),
-            ("shift-u", "u", true),
-            ("v", "v", false),
-            ("shift-v", "v", true),
-            ("w", "w", false),
-            ("shift-w", "w", true),
-            ("x", "x", false),
-            ("shift-x", "x", true),
-            ("y", "y", false),
-            ("shift-y", "y", true),
-            ("z", "z", false),
-            ("shift-z", "z", true),
-            ("#", "#", false),
-            ("%", "%", false),
-        ] {
-            cx.bind_keys([KeyBinding::new(
-                binding,
-                LetterJump {
-                    letter: letter.into(),
-                    second,
-                },
-                context,
-            )]);
-        }
+        let context = Some("Presa && !PresaSlider && !PresaSurface && !Input");
+        bind_letter_jumps(cx);
         for (binding, key, shift, control) in [
             ("ctrl-l", "l", false, true),
             ("ctrl-g", "g", false, true),
@@ -2409,160 +2367,172 @@ pub fn run_requested(arguments: crate::app::launch::Arguments) -> anyhow::Result
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(native_menus_for_snapshot(&engine.snapshot.borrow()));
         let settings_only = std::env::args().any(|arg| arg == "--settings");
-        let (_, desktop) =
-            open_desktop_window(engine.clone(), windows.clone(), cx).expect("open Textamp");
-        monitor_playlist_file_requests(engine.clone(), cx);
-
-        if settings_only {
-            desktop.update(cx, |desktop, cx| desktop.open_settings(cx));
-        }
-        let radio_commands = desktop.clone();
-        cx.on_action(move |action: &RadioCommand, cx| {
-            radio_commands.update(cx, |desktop, _| {
-                let _ = desktop
-                    .engine
-                    .commands
-                    .try_send(Command::RadioByName(action.name.clone()));
-            });
-        });
-        let cycle_commands = engine.commands.clone();
-        cx.on_action(move |_: &CycleApplicationMode, _| {
-            let _ =
-                cycle_commands.try_send(Command::Palette(PaletteCommandKind::CycleApplicationMode));
-        });
-        let players_engine = engine.clone();
-        cx.on_action(move |_: &player_devices::Players, _| {
-            let generation = players_engine.snapshot.borrow().generation;
-            let _ = players_engine.commands.try_send(Command::OpenLibraryRoot {
-                generation,
-                root: crate::app::state::LibraryRoot::Mp3Players,
-            });
-        });
-        let catalog_engine = engine.clone();
-        cx.on_action(move |action: &menu_catalog::Invoke, _cx| {
-            let _ = catalog_engine
-                .commands
-                .try_send(Command::Catalog(action.key.clone()));
-        });
-        let native_engine = engine.clone();
-        cx.on_action(move |native: &menu_catalog::Native, cx| {
-            let snapshot = native_engine.snapshot.borrow().clone();
-            let raw = if snapshot.menu_commands.is_empty() {
-                native_menus(&snapshot.radio_commands)
-            } else {
-                menu_catalog::menus(&snapshot.menu_commands)
-            };
-            if !native.available(cx.try_global::<menu_catalog::Origin>()) {
-                return;
-            }
-            let Some(action) = menu_catalog::native_action(&raw, native) else {
-                return;
-            };
-            let _ = native_engine
-                .commands
-                .try_send(Command::RememberPalette(native.key()));
-            let palette = snapshot.surface.as_ref().filter(|surface| surface.palette);
-            let origin = if palette.is_some() {
-                cx.try_global::<menu_catalog::Origin>().cloned()
-            } else {
-                None
-            };
-            if let Some(palette) = palette {
-                let _ = native_engine
-                    .commands
-                    .try_send(Command::CloseSurface(palette.id.clone()));
-            }
-            cx.defer(move |cx| {
-                if let Some(origin) = origin {
-                    let _ = origin.window.update(cx, |_, window, cx| {
-                        if window.has_active_dialog(cx) {
-                            window.close_dialog(cx);
-                        }
-                        window.activate_window();
-                        if let Some(focus) = origin.focus {
-                            focus.focus(window, cx);
-                        }
-                        window.dispatch_action(action, cx);
-                    });
-                } else {
-                    cx.dispatch_action(action.as_ref());
-                }
-            });
-        });
-        let desktop_commands = desktop.clone();
-        cx.on_action(move |action: &NativeCommand, cx| {
-            desktop_commands.update(cx, |desktop, _| {
-                desktop.command(action.command());
-            });
-        });
-        let navigation = desktop.clone();
-        cx.on_action(move |_: &Library, cx| {
-            navigation.update(cx, |desktop, _| {
-                desktop.command(PaletteCommandKind::GotoLibrary)
-            });
-        });
-        let navigation = desktop.clone();
-        cx.on_action(move |_: &NowPlaying, cx| {
-            navigation.update(cx, |desktop, _| {
-                desktop.command(PaletteCommandKind::GotoNowPlaying)
-            });
-        });
-        let desktop_settings = desktop.clone();
-        cx.on_action(move |_: &Settings, cx| {
-            let desktop = desktop_settings.clone();
-            cx.defer(move |cx| {
-                desktop.update(cx, |desktop, cx| {
-                    if desktop.snapshot.presentation.active()
-                        == Some(crate::app::launch::WindowedMode::Text)
-                    {
-                        desktop.command(PaletteCommandKind::OpenSettings);
-                    } else {
-                        desktop.open_settings(cx);
-                    }
-                });
-            });
-        });
-        let desktop_for_palette = desktop.clone();
-        cx.on_action(move |_: &Palette, cx| {
-            let desktop = desktop_for_palette.clone();
-            let window = cx.active_window();
-            cx.defer(move |cx| {
-                if let Some(window) = window {
-                    let _ = window.update(cx, |_, window, cx| {
-                        let view = gpui_kit::base::Root::read(window, cx)
-                            .view()
-                            .clone()
-                            .downcast::<Desktop>();
-                        if let Ok(view) = view.clone() {
-                            view.update(cx, |desktop, cx| desktop.open_palette(window, cx));
-                        } else {
-                            desktop.update(cx, |desktop, cx| desktop.open_palette(window, cx));
-                        }
-                    });
-                } else {
-                    desktop.update(cx, |desktop, _| {
-                        let _ = desktop.engine.commands.try_send(Command::OpenPalette {
-                            query: String::new(),
-                            player: false,
-                        });
-                    });
-                }
-            });
-        });
-        tracing::info!("Desktop window created");
-        cx.activate(true);
+        let pending = open_desktop_window(engine.clone(), windows, cx);
+        cx.spawn(async move |cx| {
+            let (_, desktop) = pending.await?;
+            cx.update(|cx| initialize_window_commands(engine, desktop, settings_only, cx));
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     });
     Ok(())
 }
 
+fn initialize_window_commands(
+    engine: std::sync::Arc<Engine>,
+    desktop: Entity<Desktop>,
+    settings_only: bool,
+    cx: &mut App,
+) {
+    monitor_playlist_file_requests(engine.clone(), cx);
+
+    if settings_only {
+        desktop.update(cx, |desktop, cx| desktop.open_settings(cx));
+    }
+    let radio_commands = desktop.clone();
+    cx.on_action(move |action: &RadioCommand, cx| {
+        radio_commands.update(cx, |desktop, _| {
+            let _ = desktop
+                .engine
+                .commands
+                .try_send(Command::RadioByName(action.name.clone()));
+        });
+    });
+    let cycle_commands = engine.commands.clone();
+    cx.on_action(move |_: &CycleApplicationMode, _| {
+        let _ = cycle_commands.try_send(Command::Palette(PaletteCommandKind::CycleApplicationMode));
+    });
+    let players_engine = engine.clone();
+    cx.on_action(move |_: &player_devices::Players, _| {
+        let generation = players_engine.snapshot.borrow().generation;
+        let _ = players_engine.commands.try_send(Command::OpenLibraryRoot {
+            generation,
+            root: crate::app::state::LibraryRoot::Mp3Players,
+        });
+    });
+    let catalog_engine = engine.clone();
+    cx.on_action(move |action: &menu_catalog::Invoke, _cx| {
+        let _ = catalog_engine
+            .commands
+            .try_send(Command::Catalog(action.key.clone()));
+    });
+    let native_engine = engine.clone();
+    cx.on_action(move |native: &menu_catalog::Native, cx| {
+        let snapshot = native_engine.snapshot.borrow().clone();
+        let raw = if snapshot.menu_commands.is_empty() {
+            native_menus(&snapshot.radio_commands)
+        } else {
+            menu_catalog::menus(&snapshot.menu_commands)
+        };
+        if !native.available(cx.try_global::<menu_catalog::Origin>()) {
+            return;
+        }
+        let Some(action) = menu_catalog::native_action(&raw, native) else {
+            return;
+        };
+        let _ = native_engine
+            .commands
+            .try_send(Command::RememberPalette(native.key()));
+        let palette = snapshot.surface.as_ref().filter(|surface| surface.palette);
+        let origin = if palette.is_some() {
+            cx.try_global::<menu_catalog::Origin>().cloned()
+        } else {
+            None
+        };
+        if let Some(palette) = palette {
+            let _ = native_engine
+                .commands
+                .try_send(Command::CloseSurface(palette.id.clone()));
+        }
+        cx.defer(move |cx| {
+            if let Some(origin) = origin {
+                let _ = origin.window.update(cx, |_, window, cx| {
+                    if window.has_active_dialog(cx) {
+                        window.close_dialog(cx);
+                    }
+                    window.activate_window();
+                    if let Some(focus) = origin.focus {
+                        focus.focus(window, cx);
+                    }
+                    window.dispatch_action(action, cx);
+                });
+            } else {
+                cx.dispatch_action(action.as_ref());
+            }
+        });
+    });
+    let desktop_commands = desktop.clone();
+    cx.on_action(move |action: &NativeCommand, cx| {
+        desktop_commands.update(cx, |desktop, _| {
+            desktop.command(action.command());
+        });
+    });
+    let navigation = desktop.clone();
+    cx.on_action(move |_: &Library, cx| {
+        navigation.update(cx, |desktop, _| {
+            desktop.command(PaletteCommandKind::GotoLibrary)
+        });
+    });
+    let navigation = desktop.clone();
+    cx.on_action(move |_: &NowPlaying, cx| {
+        navigation.update(cx, |desktop, _| {
+            desktop.command(PaletteCommandKind::GotoNowPlaying)
+        });
+    });
+    let desktop_settings = desktop.clone();
+    cx.on_action(move |_: &Settings, cx| {
+        let desktop = desktop_settings.clone();
+        cx.defer(move |cx| {
+            desktop.update(cx, |desktop, cx| {
+                if desktop.snapshot.presentation.active()
+                    == Some(crate::app::launch::WindowedMode::Text)
+                {
+                    desktop.command(PaletteCommandKind::OpenSettings);
+                } else {
+                    desktop.open_settings(cx);
+                }
+            });
+        });
+    });
+    let desktop_for_palette = desktop.clone();
+    cx.on_action(move |_: &Palette, cx| {
+        let desktop = desktop_for_palette.clone();
+        let window = cx.active_window();
+        cx.defer(move |cx| {
+            if let Some(window) = window {
+                let _ = window.update(cx, |_, window, cx| {
+                    let view = gpui_kit::base::Root::read(window, cx)
+                        .view()
+                        .clone()
+                        .downcast::<Desktop>();
+                    if let Ok(view) = view.clone() {
+                        view.update(cx, |desktop, cx| desktop.open_palette(window, cx));
+                    } else {
+                        desktop.update(cx, |desktop, cx| desktop.open_palette(window, cx));
+                    }
+                });
+            } else {
+                desktop.update(cx, |desktop, _| {
+                    let _ = desktop.engine.commands.try_send(Command::OpenPalette {
+                        query: String::new(),
+                        player: false,
+                    });
+                });
+            }
+        });
+    });
+    tracing::info!("Desktop window created");
+    cx.activate(true);
+}
+
 fn provider_logo(provider: crate::services::web_search::Provider) -> impl gpui::IntoElement {
-    use gpui::Styled;
+    use ::gpui::Styled;
     let bytes: &[u8] = match provider {
         crate::services::web_search::Provider::Google => {
-            include_bytes!("../../ios/Textamp/Assets.xcassets/Google.imageset/icon.png")
+            include_bytes!("../../ios/Presa/Assets.xcassets/Google.imageset/icon.png")
         }
         crate::services::web_search::Provider::DuckDuckGo => {
-            include_bytes!("../../ios/Textamp/Assets.xcassets/DuckDuckGo.imageset/icon.png")
+            include_bytes!("../../ios/Presa/Assets.xcassets/DuckDuckGo.imageset/icon.png")
         }
     };
     let image = player::image_from_bytes(bytes, crate::app::state::ArtworkMode::Auto)

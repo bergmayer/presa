@@ -6,16 +6,13 @@ pub(in crate::app::handlers) mod navigation;
 mod playback;
 mod refresh;
 
-pub use navigation::{adjust_list_index, calc_scroll_offset, set_list_index, sorted_merge};
+pub use navigation::{adjust_list_index, calc_scroll_offset, set_list_index};
 pub use playback::{
     advance_radio, get_upcoming_tracks, insert_tracks_next, play_current_track, play_track,
     queue_and_play,
 };
 pub(crate) use playback::{audio_event_adapter, reset_current_track};
 pub use refresh::{current_view_category, refresh_current_view, refresh_due_caches};
-
-/// Page size for paginated API requests.
-pub const PAGE_SIZE: u32 = 100;
 
 /// Build a drill-down column from a grouped-by-album column's selected album group.
 ///
@@ -258,55 +255,27 @@ fn biography_subject(state: &crate::app::state::AppState) -> Option<(String, Str
                 use crate::app::state::SearchTab;
                 let idx = state.list_state.search_item_index;
 
-                match state.search.tab {
-                    SearchTab::Tracks => {
-                        if let Some(track) = results.tracks.get(idx)
-                            && let Some(result) = artist_from_track(track)
-                        {
-                            return Some(result);
+                let (section, local_idx) =
+                    crate::app::handlers::dispatch_search::resolve_global_index(results, idx)?;
+                match section {
+                    SearchTab::Artists => {
+                        if let Some(artist) = results.artists.get(local_idx) {
+                            return Some((artist.rating_key.clone(), artist.title.clone()));
                         }
                     }
                     SearchTab::Albums => {
-                        if let Some(album) = results.albums.get(idx)
+                        if let Some(album) = results.albums.get(local_idx)
                             && let (Some(key), Some(name)) =
                                 (&album.parent_rating_key, &album.parent_title)
                         {
                             return Some((key.clone(), name.clone()));
                         }
                     }
-                    SearchTab::Artists => {
-                        if let Some(artist) = results.artists.get(idx) {
-                            return Some((artist.rating_key.clone(), artist.title.clone()));
-                        }
-                    }
-                    SearchTab::Global => {
-                        // All tab: figure out which section the index is in
-                        let (section, local_idx) =
-                            crate::app::handlers::dispatch_search::resolve_global_index(
-                                results, idx,
-                            );
-                        match section {
-                            SearchTab::Artists => {
-                                if let Some(artist) = results.artists.get(local_idx) {
-                                    return Some((artist.rating_key.clone(), artist.title.clone()));
-                                }
-                            }
-                            SearchTab::Albums => {
-                                if let Some(album) = results.albums.get(local_idx)
-                                    && let (Some(key), Some(name)) =
-                                        (&album.parent_rating_key, &album.parent_title)
-                                {
-                                    return Some((key.clone(), name.clone()));
-                                }
-                            }
-                            SearchTab::Tracks => {
-                                if let Some(track) = results.tracks.get(local_idx)
-                                    && let Some(result) = artist_from_track(track)
-                                {
-                                    return Some(result);
-                                }
-                            }
-                            _ => {}
+                    SearchTab::Tracks => {
+                        if let Some(track) = results.tracks.get(local_idx)
+                            && let Some(result) = artist_from_track(track)
+                        {
+                            return Some(result);
                         }
                     }
                     _ => {}
@@ -391,15 +360,6 @@ mod tests {
     #[test]
     fn test_sort_key_no_last_name_parsing() {
         assert_eq!(sort_key("John Smith"), "john smith");
-    }
-
-    #[test]
-    fn test_calc_scroll_offset() {
-        assert_eq!(calc_scroll_offset(0, 10, 100), 0);
-        assert_eq!(calc_scroll_offset(50, 10, 100), 45);
-        assert_eq!(calc_scroll_offset(95, 10, 100), 90);
-        assert_eq!(calc_scroll_offset(0, 0, 100), 0);
-        assert_eq!(calc_scroll_offset(0, 10, 0), 0);
     }
 }
 pub mod biography;

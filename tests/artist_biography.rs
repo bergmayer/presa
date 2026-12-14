@@ -1,13 +1,13 @@
 mod common;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use textamp::app::action::SearchAction;
-use textamp::app::event::UiEvent;
-use textamp::app::handlers::{helpers, key_input};
-use textamp::app::state::{ArtistBioPopup, View};
-use textamp::app::{Action, AppState};
-use textamp::config::Config;
-use textamp::library::track::Track;
-use textamp::services::biography::{BioImage, Biography};
+use presa::app::action::SearchAction;
+use presa::app::event::UiEvent;
+use presa::app::handlers::{helpers, key_input};
+use presa::app::state::{ArtistBioPopup, View};
+use presa::app::{Action, AppState};
+use presa::config::Config;
+use presa::library::track::Track;
+use presa::services::biography::{BioImage, Biography};
 
 fn popup() -> ArtistBioPopup {
     ArtistBioPopup {
@@ -28,7 +28,7 @@ fn popup() -> ArtistBioPopup {
 fn folder_biographies_require_embedded_artist_metadata_not_folder_names() {
     let mut state = AppState::new();
     state.view = View::NowPlaying;
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("local".into());
+    state.sources.active = presa::app::sources::ActiveSource::Folder("local".into());
     state.queue.tracks = vec![Track::from_folder("local", "Tool/Album/01.flac")];
     state.queue.index = Some(0);
     assert!(helpers::get_artist_for_bio(&state).is_none());
@@ -87,7 +87,7 @@ fn biography_renders_readable_text_photos_and_shortcuts_at_small_sizes() {
         .unwrap();
     for (width, height) in [(120, 40), (60, 20), (12, 5)] {
         let mut state = AppState::new();
-        state.artwork.mode = textamp::app::state::ArtworkMode::Braille;
+        state.artwork.mode = presa::app::state::ArtworkMode::Braille;
         let mut bio = popup();
         bio.document.source_url = Some("https://en.wikipedia.org/wiki/Tool_(band)".into());
         bio.document.images.push(BioImage {
@@ -99,7 +99,7 @@ fn biography_renders_readable_text_photos_and_shortcuts_at_small_sizes() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -116,7 +116,7 @@ fn biography_renders_readable_text_photos_and_shortcuts_at_small_sizes() {
 async fn closing_bio_cancels_its_task_and_library_change_closes_popup() {
     let task = tokio::spawn(std::future::pending::<()>());
     let mut bio = popup();
-    bio.task = Some(textamp::app::tasks::TaskLease::new(&task));
+    bio.task = Some(presa::app::tasks::TaskLease::new(&task));
     let mut state = AppState::new();
     state.popups.set_artist_bio(Some(bio));
     state.advance_library_generation();
@@ -126,7 +126,7 @@ async fn closing_bio_cancels_its_task_and_library_change_closes_popup() {
 
 #[test]
 fn stale_biography_responses_cannot_replace_current_artist() {
-    use textamp::app::dispatch::handle_core_event;
+    use presa::app::dispatch::handle_core_event;
     let mut state = AppState::new();
     state.library_generation = 3;
     state.artist_bio_request_id = 4;
@@ -154,14 +154,14 @@ fn stale_biography_responses_cannot_replace_current_artist() {
 #[tokio::test]
 async fn compact_browser_button_and_keyboard_share_an_action_without_closing_biography() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use presa::app::handlers::mouse_input;
     use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::handlers::mouse_input;
     for loading in [false, true] {
         for (width, height) in [(120, 40), (60, 20), (12, 5)] {
             let mut state = AppState::new();
             let mut bio = popup();
             let task = tokio::spawn(std::future::pending::<()>());
-            bio.task = loading.then(|| textamp::app::tasks::TaskLease::new(&task));
+            bio.task = loading.then(|| presa::app::tasks::TaskLease::new(&task));
             if !loading {
                 task.abort();
             }
@@ -170,7 +170,7 @@ async fn compact_browser_button_and_keyboard_share_an_action_without_closing_bio
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
-                    state.apply_render_feedback(textamp::ui::render(frame, &state));
+                    state.apply_render_feedback(presa::ui::render(frame, &state));
                 })
                 .unwrap();
             if width > 12 {
@@ -233,7 +233,7 @@ async fn compact_browser_button_and_keyboard_share_an_action_without_closing_bio
             );
             terminal
                 .draw(|frame| {
-                    state.apply_render_feedback(textamp::ui::render(frame, &state));
+                    state.apply_render_feedback(presa::ui::render(frame, &state));
                 })
                 .unwrap();
             assert!(state.hit_regions.biography_google.is_none());
@@ -245,8 +245,8 @@ async fn compact_browser_button_and_keyboard_share_an_action_without_closing_bio
 #[test]
 fn biography_arrows_focus_a_visibly_selected_button_and_return_to_text() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use presa::app::handlers::mouse_input;
     use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::handlers::mouse_input;
     for long in [false, true] {
         let mut state = AppState::new();
         let mut bio = popup();
@@ -256,7 +256,7 @@ fn biography_arrows_focus_a_visibly_selected_button_and_return_to_text() {
         state.popups.set_artist_bio(Some(bio));
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+            .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
             .unwrap();
         let button = state.hit_regions.biography_google.unwrap();
         let unfocused = terminal.backend().buffer()[(button.x, button.y)].style();
@@ -285,7 +285,7 @@ fn biography_arrows_focus_a_visibly_selected_button_and_return_to_text() {
         );
         assert!(state.popups.artist_bio().unwrap().google_focused);
         terminal
-            .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+            .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
             .unwrap();
         assert_ne!(
             terminal.backend().buffer()[(button.x, button.y)].style(),
@@ -340,20 +340,6 @@ fn biography_arrows_focus_a_visibly_selected_button_and_return_to_text() {
     }
 }
 
-#[test]
-fn google_search_encodes_the_artist_as_one_query_parameter() {
-    let artist = "AC/DC & Björk #1";
-    let url =
-        reqwest::Url::parse(&textamp::services::biography::google_search_url(artist)).unwrap();
-    assert_eq!(url.host_str(), Some("www.google.com"));
-    assert_eq!(url.path(), "/search");
-    let params: Vec<_> = url.query_pairs().collect();
-    assert_eq!(params.len(), 1);
-    assert_eq!(params[0].0, "q");
-    assert_eq!(params[0].1, format!("{artist} music artist biography"));
-    assert!(url.fragment().is_none());
-}
-
 #[tokio::test]
 async fn biography_search_reaches_the_host_with_the_artist_query() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -361,7 +347,7 @@ async fn biography_search_reaches_the_host_with_the_artist_query() {
     let bio = popup();
     let expected = state.web_search_provider.artist_url(&bio.artist_name);
     state.popups.set_artist_bio(Some(bio));
-    let actions = textamp::app::handlers::dispatch_search::dispatch(
+    let actions = presa::app::handlers::dispatch_search::dispatch(
         &tx,
         SearchAction::SearchBiographyOnWeb,
         &mut state,
@@ -371,15 +357,15 @@ async fn biography_search_reaches_the_host_with_the_artist_query() {
     let effect = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
         .expect("browser handoff");
-    assert!(matches!(effect, Some(textamp::app::Event::Effect(
-        Action::System(textamp::app::action::SystemAction::OpenBrowser(url)))) if url == expected));
+    assert!(matches!(effect, Some(presa::app::Event::Effect(
+        Action::System(presa::app::action::SystemAction::OpenBrowser(url)))) if url == expected));
 }
 
 #[tokio::test]
 async fn closed_biography_cannot_launch_a_browser() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let mut state = AppState::new();
-    textamp::app::handlers::dispatch_search::dispatch(
+    presa::app::handlers::dispatch_search::dispatch(
         &tx,
         SearchAction::SearchBiographyOnWeb,
         &mut state,
@@ -407,7 +393,7 @@ fn enter_opens_the_displayed_biography_source() {
 
 #[tokio::test]
 async fn artist_info_column_owns_cancellation_and_rejects_stale_results() {
-    use textamp::app::{
+    use presa::app::{
         dispatch::handle_core_event,
         state::{ArtistInfoDetails, BrowseColumn, BrowseDetails, BrowseItem},
     };
@@ -424,7 +410,7 @@ async fn artist_info_column_owns_cancellation_and_rejects_stale_results() {
             ..Default::default()
         },
         image_index: 0,
-        task: Some(textamp::app::tasks::TaskLease::new(&task)),
+        task: Some(presa::app::tasks::TaskLease::new(&task)),
     }));
     state.artist_nav.columns = vec![
         BrowseColumn::new(

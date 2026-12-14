@@ -160,6 +160,7 @@ impl Track {
             revisions.push(metadata);
         }
         let mut artwork = None;
+        let mut performers = Vec::new();
         let mut tagged_album = false;
         let mut tagged_artist = false;
         for revision in revisions {
@@ -182,7 +183,20 @@ impl Track {
                         tagged_album = true;
                         self.parent_title = Some(value);
                     }
-                    Some(StandardTagKey::Artist) => self.original_title = Some(value),
+                    Some(StandardTagKey::Artist) => {
+                        for name in value
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            if !performers
+                                .iter()
+                                .any(|p: &String| p.eq_ignore_ascii_case(name))
+                            {
+                                performers.push(name.to_owned());
+                            }
+                        }
+                    }
                     Some(StandardTagKey::AlbumArtist) => {
                         tagged_artist = true;
                         self.grandparent_title = Some(value);
@@ -194,8 +208,8 @@ impl Track {
                 }
             }
         }
-        if playback && self.grandparent_title.is_none() {
-            self.grandparent_title = self.original_title.clone();
+        if !performers.is_empty() {
+            self.original_title = Some(performers.join("; "));
         }
         Ok((artwork, tagged_artist && tagged_album))
     }
@@ -225,12 +239,15 @@ impl Track {
         }
     }
 
-    /// Get artist name (handles None and empty string).
+    /// Display an artist even when the provider supplied only a recording credit.
+    /// The original fields remain separate for catalog membership and Track Details.
     pub fn artist_name(&self) -> &str {
-        match self.grandparent_title.as_deref() {
-            Some(s) if !s.is_empty() => s,
-            _ => "Unknown Artist",
-        }
+        self.grandparent_title
+            .as_deref()
+            .into_iter()
+            .chain(self.original_title.as_deref())
+            .find(|name| !name.trim().is_empty())
+            .unwrap_or("Unknown Artist")
     }
 
     /// Get filename from the first media part's file path (with extension).

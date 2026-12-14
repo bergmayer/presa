@@ -23,7 +23,9 @@ PROVIDERS = ("navidrome", "folder", "audiomuse")
 
 def mac_dir(role):
     base = os.environ.get(f"XDG_{role}_HOME") or Path.home() / "Library/Application Support"
-    return Path(base) / "textamp"
+    current = Path(base) / "presa"
+    previous = Path(base) / "textamp"
+    return previous if previous.is_dir() and not current.exists() else current
 
 
 def load(path):
@@ -84,7 +86,9 @@ def main():
     def run(*args, **kwargs):
         return subprocess.run(adb + list(args), check=True, stdout=subprocess.PIPE, **kwargs).stdout
 
-    apk = ROOT / "target/android-phone/textamp-internal.apk"
+    apk = ROOT / "android/app/build/outputs/apk/internal/app-internal.apk"
+    if not apk.is_file():
+        apk = ROOT / "target/android-phone/presa-internal.apk"
     helper_apk = ROOT / "android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
     if not args.update_only:
         versions = [p for p in (sdk / "build-tools").iterdir() if re.fullmatch(r"\d+(?:\.\d+)*", p.name)]
@@ -98,7 +102,7 @@ def main():
             return matches[0]
 
         if certificate(apk) != certificate(helper_apk):
-            raise SystemExit("Textamp and the setup helper must have the same signing certificate.")
+            raise SystemExit("Presa and the setup helper must have the same signing certificate.")
     run("get-state")
     files = None if args.update_only else portable_setup(args.config_dir, args.data_dir)
     run("install", "--no-incremental", "-r", str(apk))
@@ -106,7 +110,7 @@ def main():
         return
     installed = ("package:" + HELPER).encode() in run("shell", "pm", "list", "packages", HELPER).splitlines()
     run("install", "--no-incremental", "-r", str(helper_apk))
-    stage = "/data/local/tmp/textamp-" + secrets.token_hex(16)
+    stage = "/data/local/tmp/presa-" + secrets.token_hex(16)
     try:
         run("shell", f"umask 077 && mkdir {stage}")
         try:
@@ -116,18 +120,18 @@ def main():
                 if content is not None:
                     run("shell", "-T", f"umask 077 && cat > {stage}/{name}", input=content)
             result = run("shell", "am", "instrument", "-w", "-e", "class",
-                         PACKAGE + ".InstallSetupTest", "-e", "setupStage", stage,
+                         "org.presa.mobile.InstallSetupTest", "-e", "setupStage", stage,
                          HELPER + "/androidx.test.runner.AndroidJUnitRunner")
             if b"Existing phone setup differs. Import stopped." in result:
-                raise SystemExit("The phone already has different Textamp settings. Its setup was preserved.")
+                raise SystemExit("The phone already has different Presa settings. Its setup was preserved.")
             if b"OK (1 test)" not in result:
-                raise SystemExit("Textamp was installed, but the setup helper could not verify the import.")
+                raise SystemExit("Presa was installed, but the setup helper could not verify the import.")
         finally:
             run("shell", "rm", "-rf", stage)
     finally:
         if not installed:
             run("uninstall", HELPER)
-    print("Installed Textamp and verified the imported library setup.")
+    print("Installed Presa and verified the imported library setup.")
 
 
 if __name__ == "__main__":

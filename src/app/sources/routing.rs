@@ -14,9 +14,6 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             | DataAction::LoadArtists
             | DataAction::LoadPlaylists
             | DataAction::LoadArtistAlbums
-            | DataAction::LoadArtistAllTracks
-            | DataAction::LoadSelectedAlbumTracks
-            | DataAction::LoadAlbumTracks { .. }
             | DataAction::LoadCategoryTracks
             | DataAction::LoadSimilarAlbums { .. }
             | DataAction::LoadSimilarTracks { .. }
@@ -24,7 +21,6 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             | DataAction::LoadSimilarArtists { .. }
             | DataAction::LoadRelated { .. } => true,
             DataAction::PlaylistsLoaded(_)
-            | DataAction::GoBackInRightPanel
             | DataAction::ListUp
             | DataAction::ListDown
             | DataAction::ListPageUp
@@ -54,6 +50,7 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             | MillerAction::PlayPlaylistTrackFromMiller { .. }
             // Compilation columns are built entirely from the shared catalog.
             | MillerAction::LoadCompilationsForMiller { .. }
+            | MillerAction::LoadAppearancesForMiller { .. }
             | MillerAction::LoadCompilationAlbumsForMiller { .. }
             | MillerAction::LoadCompilationAllTracksForMiller { .. }
             | MillerAction::LoadAllCompilationTracksForMiller { .. } => false,
@@ -71,7 +68,6 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             | BrowseAction::OpenDetailsInLibrary { .. }
             | BrowseAction::OpenTrackDetails
             | BrowseAction::OpenSimilarTrack { .. }
-            | BrowseAction::CloseTrackDetails
             | BrowseAction::OpenInLibrary { .. } => false,
         },
         Action::Radio(_) => false, // Owned by sources::radio, never by a fallback.
@@ -88,7 +84,6 @@ pub(super) fn requires_provider(action: &Action) -> bool {
             QueueAction::PlayAlbum { .. }
                 | QueueAction::PlayAlbumNow { .. }
                 | QueueAction::PlayAlbumShuffled { .. }
-                | QueueAction::PlayArtistTracks { .. }
                 | QueueAction::PlayPlaylistNow { .. }
                 | QueueAction::EnqueueAlbum { .. }
                 | QueueAction::EnqueueAlbumNext { .. }

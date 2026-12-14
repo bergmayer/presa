@@ -9,6 +9,7 @@ pub struct ViewOptions {
     pub album_grid: Option<bool>,
     pub compilation_artists: bool,
     pub all_artists: bool,
+    pub can_refresh_artist: bool,
     pub grouped: bool,
     pub reverse: bool,
     pub sort: Option<crate::app::state::ColumnSortMode>,
@@ -27,6 +28,8 @@ pub fn view_options(state: &crate::app::AppState) -> ViewOptions {
         covers: available(SortPopupOption::Artwork).then(|| checked(SortPopupOption::Artwork)),
         album_grid: available(SortPopupOption::AlbumGrid)
             .then(|| checked(SortPopupOption::AlbumGrid)),
+        can_refresh_artist: index
+            .is_some_and(|i| crate::app::view_options::artist_refresh(state, i).is_some()),
         all_artists: checked(SortPopupOption::ShowAllArtists),
         compilation_artists: checked(SortPopupOption::CompilationOnlyArtists),
         grouped: if popup.as_ref().is_some_and(|popup| popup.is_downloads) {
@@ -85,6 +88,8 @@ pub fn check_view_options(menus: &mut [Menu], options: &ViewOptions) {
                             *disabled |= options.covers.is_none();
                         } else if matches!(command, SetAlbumLayout(_)) {
                             *disabled |= options.album_grid.is_none();
+                        } else if matches!(command, RefreshArtist) {
+                            *disabled |= !options.can_refresh_artist;
                         } else if matches!(command, CycleApplicationMode) {
                             *disabled = options.application_mode.is_none();
                         } else if matches!(command, SetApplicationMode(_)) {

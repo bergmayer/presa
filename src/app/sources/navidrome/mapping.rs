@@ -4,7 +4,7 @@ use crate::library::track::TrackOrigin;
 use crate::library::track::{Media, MediaPart, Track};
 use crate::navidrome::models as n;
 
-fn clean(s: String) -> String {
+pub(super) fn clean(s: String) -> String {
     match crate::util::sanitize_display_text(&s) {
         std::borrow::Cow::Borrowed(_) => s,
         std::borrow::Cow::Owned(cleaned) => cleaned,
@@ -84,8 +84,25 @@ impl Session {
             .map(|a| clean(a.name))
             .filter(|name| !name.trim().is_empty())
             .collect();
+        let artist = t
+            .artist
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!performers.is_empty()).then(|| performers.join("; ")));
+        let album_artist = t
+            .album_artist
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| t.display_album_artist.filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                let names: Vec<_> = t
+                    .album_artists
+                    .iter()
+                    .map(|artist| artist.name.trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                (!names.is_empty()).then(|| names.join("; "))
+            });
         let joint_artists = if performers.len() > 1
-            && t.artist.as_deref().is_some_and(|display| {
+            && artist.as_deref().is_some_and(|display| {
                 !display.trim().is_empty()
                     && performers
                         .iter()
@@ -107,11 +124,7 @@ impl Session {
             genres,
             parent_title: t.album.map(clean),
             parent_rating_key: t.album_id.map(|s| self.key(&s)),
-            grandparent_title: t
-                .album_artist
-                .or(t.display_album_artist)
-                .or_else(|| t.artist.clone())
-                .map(clean),
+            grandparent_title: album_artist.map(clean),
             grandparent_rating_key: t.artist_id.map(|s| self.key(&s)),
             joint_artists,
             credited_artists: performers
@@ -125,10 +138,10 @@ impl Session {
                         })
                         .map(|c| c.artist.name),
                 )
-                .filter(|name| Some(name) != t.artist.as_ref())
+                .filter(|name| Some(name) != artist.as_ref())
                 .map(clean)
                 .collect(),
-            original_title: t.artist.map(clean),
+            original_title: artist.map(clean),
             thumb: t.cover_art.map(|s| self.key(&s)),
             index: t.track,
             year: t.year,

@@ -1,13 +1,13 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
-use textamp::{
+use presa::{
     navidrome::{Client, Source},
     services::{
         downloads,
         player_sync::{self, Player, Song, Volume, volumes::Target},
     },
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -178,7 +178,7 @@ async fn interrupted_playlist_publication_can_resume_without_losing_ownership() 
         serde_json::json!([first.playlist.file_name().unwrap().to_str().unwrap()]);
     std::fs::remove_file(&first.playlist).unwrap();
     std::fs::write(
-        folder.path().join("Textamp fixture/.textamp-sync.json"),
+        folder.path().join("Presa fixture/.textamp-sync.json"),
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
@@ -203,7 +203,7 @@ async fn interrupted_track_publication_reopens_by_song_id_without_a_duplicate() 
     player_sync::sync(&client, &target, &volume, &player(), &songs(), |_| {})
         .await
         .unwrap();
-    let root = folder.path().join("Textamp fixture");
+    let root = folder.path().join("Presa fixture");
     let mut interrupted = index(folder.path());
     let published = interrupted["files"]
         .as_object_mut()
@@ -257,7 +257,7 @@ async fn login_documents_and_empty_audio_do_not_replace_a_working_playlist() {
         assert!(error.to_string().contains(message), "{error}");
         assert_eq!(index(folder.path())["files"].as_object().unwrap().len(), 1);
         assert_eq!(
-            std::fs::read_dir(folder.path().join("Textamp fixture/Artist/Unknown Album"))
+            std::fs::read_dir(folder.path().join("Presa fixture/Artist/Unknown Album"))
                 .unwrap()
                 .count(),
             1
@@ -308,7 +308,7 @@ fn songs() -> Vec<Song> {
     vec![song("a"), song("b"), song("a")]
 }
 fn index(root: &std::path::Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(root.join("Textamp fixture/.textamp-sync.json")).unwrap())
+    serde_json::from_slice(&std::fs::read(root.join("Presa fixture/.textamp-sync.json")).unwrap())
         .unwrap()
 }
 #[tokio::test]
@@ -332,7 +332,7 @@ async fn copies_directly_preserves_order_reuses_audio_and_removes_only_owned_fil
     let a = manifest["files"]["a"]["path"].as_str().unwrap();
     let b = manifest["files"]["b"]["path"].as_str().unwrap();
     assert_eq!(
-        std::fs::read(folder.path().join("Textamp fixture").join(a)).unwrap(),
+        std::fs::read(folder.path().join("Presa fixture").join(a)).unwrap(),
         audio("a")
     );
     let text = std::fs::read_to_string(&summary.playlist).unwrap();
@@ -350,7 +350,7 @@ async fn copies_directly_preserves_order_reuses_audio_and_removes_only_owned_fil
     assert_eq!(summary.network_bytes, 0);
     assert_eq!(server.calls.lock().unwrap().as_slice(), ["a", "b"]);
     std::fs::write(
-        folder.path().join("Textamp fixture/unmanaged.mp3"),
+        folder.path().join("Presa fixture/unmanaged.mp3"),
         b"unmanaged",
     )
     .unwrap();
@@ -359,10 +359,10 @@ async fn copies_directly_preserves_order_reuses_audio_and_removes_only_owned_fil
         .unwrap();
     assert_eq!(summary.removed, 1);
     assert!(folder.path().join("unrelated.mp3").exists());
-    assert!(folder.path().join("Textamp fixture/unmanaged.mp3").exists());
-    assert!(!folder.path().join("Textamp fixture").join(a).exists());
+    assert!(folder.path().join("Presa fixture/unmanaged.mp3").exists());
+    assert!(!folder.path().join("Presa fixture").join(a).exists());
     assert!(
-        !textamp::config::XdgPaths::new("textamp")
+        !presa::config::XdgPaths::new("presa")
             .data_dir
             .join("downloads")
             .exists()
@@ -375,7 +375,7 @@ async fn two_same_size_catalog_edits_replace_only_those_tracks_and_then_transfer
     let folder = tempfile::tempdir().unwrap();
     let volume = mounted_volume(folder.path());
     let target = Target::open(folder.path()).await.unwrap();
-    let root = folder.path().join("Textamp fixture");
+    let root = folder.path().join("Presa fixture");
     let mut tracks: Vec<_> = ["a", "b", "c", "d"].map(song).into();
     player_sync::sync(&client, &target, &volume, &player(), &tracks, |_| {})
         .await
@@ -467,7 +467,7 @@ async fn multiple_playlists_share_files_and_remove_only_tracks_no_longer_selecte
     .await
     .unwrap();
     assert_eq!(server.calls.lock().unwrap().as_slice(), ["a", "b"]);
-    let root = folder.path().join("Textamp fixture");
+    let root = folder.path().join("Presa fixture");
     let manifest = index(folder.path());
     let path = manifest["files"]["a"]["path"].as_str().unwrap();
     let collision = manifest["files"]["b"]["path"].as_str().unwrap();
@@ -567,13 +567,7 @@ async fn failed_sync_preserves_previous_playlist_and_successful_copies_resume() 
         .is_err()
     );
     assert_eq!(std::fs::read(&first.playlist).unwrap(), previous);
-    assert!(
-        folder
-            .path()
-            .join("Textamp fixture")
-            .join(old_audio)
-            .exists()
-    );
+    assert!(folder.path().join("Presa fixture").join(old_audio).exists());
     *server.fail.lock().unwrap() = None;
     let result = player_sync::sync(
         &client,
@@ -611,7 +605,7 @@ async fn cancellation_cleans_the_incomplete_usb_file() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(
-        std::fs::read_dir(folder.path().join("Textamp fixture/Artist/Unknown Album"))
+        std::fs::read_dir(folder.path().join("Presa fixture/Artist/Unknown Album"))
             .unwrap()
             .count(),
         0
@@ -636,7 +630,7 @@ async fn corrupt_paths_and_symbolic_links_do_not_write_outside_the_sync_folder()
     let mut manifest = index(folder.path());
     manifest["files"]["a"]["path"] = serde_json::json!("../unrelated.mp3");
     std::fs::write(
-        folder.path().join("Textamp fixture/.textamp-sync.json"),
+        folder.path().join("Presa fixture/.textamp-sync.json"),
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
@@ -654,7 +648,7 @@ async fn corrupt_paths_and_symbolic_links_do_not_write_outside_the_sync_folder()
     {
         let other = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(other.path(), root.path().join("Textamp fixture")).unwrap();
+        std::os::unix::fs::symlink(other.path(), root.path().join("Presa fixture")).unwrap();
         let volume = mounted_volume(root.path());
         let target = Target::open(root.path()).await.unwrap();
         assert!(
@@ -684,13 +678,13 @@ async fn replacing_the_mount_contents_does_not_copy_to_the_replacement_player() 
             if progress.completed == 1 && !replaced {
                 replaced = true;
                 std::fs::rename(
-                    folder.path().join("Textamp fixture"),
+                    folder.path().join("Presa fixture"),
                     folder.path().join("removed-player"),
                 )
                 .unwrap();
-                std::fs::create_dir(folder.path().join("Textamp fixture")).unwrap();
+                std::fs::create_dir(folder.path().join("Presa fixture")).unwrap();
                 std::fs::write(
-                    folder.path().join("Textamp fixture/.textamp-volume"),
+                    folder.path().join("Presa fixture/.textamp-volume"),
                     b"another-volume",
                 )
                 .unwrap();
@@ -700,7 +694,7 @@ async fn replacing_the_mount_contents_does_not_copy_to_the_replacement_player() 
     .await;
     assert!(result.is_err());
     assert_eq!(server.calls.lock().unwrap().as_slice(), ["a"]);
-    assert!(!folder.path().join("Textamp fixture/Artist").exists());
+    assert!(!folder.path().join("Presa fixture/Artist").exists());
 }
 #[tokio::test]
 async fn unsupported_audio_is_reported_before_any_audio_transfer() {
@@ -726,7 +720,7 @@ async fn unsupported_audio_is_reported_before_any_audio_transfer() {
     assert!(server.calls.lock().unwrap().is_empty());
 }
 
-fn add_download(store: &mut downloads::Store, track: textamp::library::track::Track, bytes: &[u8]) {
+fn add_download(store: &mut downloads::Store, track: presa::library::track::Track, bytes: &[u8]) {
     let id = downloads::Store::id("fixture", &track);
     let audio = store.root.join(&id).join("audio");
     std::fs::create_dir_all(audio.parent().unwrap()).unwrap();
@@ -745,14 +739,22 @@ fn add_download(store: &mut downloads::Store, track: textamp::library::track::Tr
 
 #[tokio::test]
 async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
-    use textamp::library::track::TrackOrigin;
+    use presa::library::track::TrackOrigin;
     let log = tempfile::NamedTempFile::new().unwrap();
+    // This test uses Tokio's current-thread runtime. Install a process-wide
+    // subscriber so concurrently registered activity callsites stay enabled.
+    // Only capture events emitted on this fixture's test thread.
+    let owner = std::thread::current().id();
+    let writer = std::sync::Mutex::new(log.reopen().unwrap());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_writer(log.reopen().unwrap())
-        .with_env_filter("textamp::activity=info")
+        .with_writer(tracing_subscriber::fmt::writer::MakeWriterExt::with_filter(
+            writer,
+            move |_| std::thread::current().id() == owner,
+        ))
+        .with_env_filter("presa::activity=info")
         .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
+    tracing::subscriber::set_global_default(subscriber).unwrap();
     let server = server(false).await;
     let client = client(&server);
     let folder = tempfile::tempdir().unwrap();
@@ -789,7 +791,7 @@ async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
         std::fs::read(
             folder
                 .path()
-                .join("Textamp fixture")
+                .join("Presa fixture")
                 .join(manifest["files"][id]["path"].as_str().unwrap()),
         )
         .unwrap()
@@ -817,7 +819,7 @@ async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
     let new_index = index(folder.path());
     let latest = new_index["files"]["a"]["path"].as_str().unwrap();
     assert_eq!(latest, manifest["files"]["a"]["path"].as_str().unwrap());
-    let path = folder.path().join("Textamp fixture").join(latest);
+    let path = folder.path().join("Presa fixture").join(latest);
     assert_eq!(std::fs::read(&path).unwrap(), audio("a"));
     let modified = path.metadata().unwrap().modified().unwrap();
     let mut same_audio = song("a");
@@ -860,7 +862,7 @@ async fn player_sync_prefers_a_matching_download_and_fetches_other_audio() {
 #[tokio::test]
 async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     use player_sync::{WebdavSelection, sync_webdav};
-    use textamp::library::{FolderLocation, FolderSource};
+    use presa::library::{FolderLocation, FolderSource};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = FolderSource {
         id: "beatles".into(),
@@ -960,13 +962,13 @@ async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     let folder = tempfile::tempdir().unwrap();
     let volume = mounted_volume(folder.path());
     let target = Target::open(folder.path()).await.unwrap();
-    let separate = folder.path().join("Textamp fixture");
+    let separate = folder.path().join("Presa fixture");
     std::fs::create_dir(&separate).unwrap();
     let books = folder.path().join("Audiobooks");
     std::fs::create_dir(&books).unwrap();
     let mut selection = WebdavSelection::default();
     selection.folders.insert("Concerts".into());
-    let root = folder.path().join("Textamp beatles");
+    let root = folder.path().join("Presa beatles");
     let rel = "Concerts/Paris/Original name.FLAC";
     let cancelled = player_sync::review_webdav(
         &source,
@@ -996,7 +998,7 @@ async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     .await
     .unwrap();
     assert_eq!(first.copied, 1);
-    let root = folder.path().join("Textamp beatles");
+    let root = folder.path().join("Presa beatles");
     let track = root.join("Concerts/Paris/Original name.FLAC");
     assert_eq!(std::fs::read(&track).unwrap(), b"fixture audio");
     assert_eq!(std::fs::metadata(root.join(".nomedia")).unwrap().len(), 0);
@@ -1071,7 +1073,7 @@ async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     let mut store = downloads::Store::load(local.path().into()).unwrap();
     add_download(
         &mut store,
-        textamp::library::track::Track::from_folder("beatles", "Concerts/Paris/Original name.FLAC"),
+        presa::library::track::Track::from_folder("beatles", "Concerts/Paris/Original name.FLAC"),
         b"offline audio",
     );
     let before = get_count.load(std::sync::atomic::Ordering::Relaxed);
@@ -1109,7 +1111,7 @@ async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     assert!(!root.join(".nomedia").exists());
     assert!(!root.join("Concerts/Paris/.nomedia").exists());
     assert!(!root.join("Concerts/.nomedia").exists());
-    // A manually placed marker is never claimed or removed by Textamp.
+    // A manually placed marker is never claimed or removed by Presa.
     std::fs::write(root.join("Concerts/.nomedia"), b"").unwrap();
     selection.nomedia = true;
     sync_webdav(&source, &target, &volume, &selection, &store, |_| {})
@@ -1129,9 +1131,9 @@ async fn webdav_folders_keep_original_names_and_own_only_their_media_marker() {
     let catalog = player_sync::inventory(&volume, &Default::default())
         .await
         .unwrap();
-    assert_eq!(catalog["Textamp beatles"], [rel]);
+    assert_eq!(catalog["Presa beatles"], [rel]);
     assert!(
-        catalog["Textamp fixture"]
+        catalog["Presa fixture"]
             .iter()
             .any(|row| row.contains("NeoPod Synchronizer"))
     );
@@ -1245,7 +1247,7 @@ async fn imports_only_indexed_completed_listens_at_the_logged_time_once() {
         .await
         .unwrap();
     #[cfg(unix)]
-    let index = dir.path().join("Textamp fixture/.textamp-sync.json");
+    let index = dir.path().join("Presa fixture/.textamp-sync.json");
     #[cfg(unix)]
     let original = std::fs::File::open(&index).unwrap();
     std::fs::write(dir.path().join(".scrobbler.log"),"#AUDIOSCROBBLER/1.1\n#TZ/UTC\nArtist\t\tSong a\t1\t60\tL\t1710000000\t\nArtist\t\tSong b\t2\t60\tS\t1710000001\t\nOther\tBook\tChapter 1\t1\t100\tL\t1710000002\t\n").unwrap();
@@ -1366,5 +1368,36 @@ async fn imports_distinct_catalog_editions_with_the_same_artist_and_title() {
             "listen/catalog-only-id/1710000000000",
             "listen/other-edition-id/1710000200000"
         ]
+    );
+}
+
+#[tokio::test]
+async fn renamed_app_reuses_existing_player_library_without_duplicate_copies() {
+    let server = server(false).await;
+    let client = client(&server);
+    let folder = tempfile::tempdir().unwrap();
+    let volume = mounted_volume(folder.path());
+    let target = Target::open(folder.path()).await.unwrap();
+    let current = folder.path().join("Presa fixture");
+    let previous = folder.path().join("Textamp fixture");
+    player_sync::sync(&client, &target, &volume, &player(), &[song("a")], |_| {})
+        .await
+        .unwrap();
+    std::fs::rename(&current, &previous).unwrap();
+    let result = player_sync::sync(&client, &target, &volume, &player(), &[song("a")], |_| {})
+        .await
+        .unwrap();
+    assert_eq!((result.copied, result.reused), (0, 1));
+    assert!(
+        result
+            .playlist
+            .starts_with(previous.canonicalize().unwrap())
+    );
+    assert!(!current.exists());
+    std::fs::create_dir(&current).unwrap();
+    assert!(
+        player_sync::sync(&client, &target, &volume, &player(), &[song("a")], |_| {})
+            .await
+            .is_err()
     );
 }

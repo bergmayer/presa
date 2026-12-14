@@ -1,3 +1,4 @@
+use gpui_base::LogicalStyledExt as _;
 use std::rc::Rc;
 
 use gpui::{
@@ -247,14 +248,16 @@ impl RenderOnce for Field {
         } else {
             self.props.label_width
         };
-        let has_label = self.label_indent;
+        // `label_indent` only reserves the label column for a field without a
+        // label; a field that has one always shows it.
+        let has_label = self.label.is_some() || self.label_indent;
 
         #[inline]
-        fn wrap_div(layout: Axis) -> Div {
+        fn wrap_div(layout: Axis, cx: &App) -> Div {
             if layout.is_vertical() {
                 v_flex()
             } else {
-                h_flex()
+                h_flex().flex_row_dir(cx)
             }
         }
 
@@ -284,7 +287,7 @@ impl RenderOnce for Field {
             .when(!self.visible, |this| this.hidden())
             .child(
                 // This warp for aligning the Label + Input
-                wrap_div(layout)
+                wrap_div(layout, cx)
                     .id(self.id)
                     .gap(inner_gap)
                     .when_some(self.align_items, |this, align| {
@@ -310,6 +313,7 @@ impl RenderOnce for Field {
                                 .when_some(self.label, |this, builder| {
                                     this.child(
                                         h_flex()
+                                            .flex_row_dir(cx)
                                             .gap_1()
                                             .child(
                                                 div()
@@ -325,11 +329,11 @@ impl RenderOnce for Field {
                                 }),
                         )
                     })
-                    .child(div().w_full().flex_1().children(self.children)),
+                    .child(div().w_full().flex_1().min_w_0().children(self.children)),
             )
             .child(
                 // Other
-                wrap_div(layout)
+                wrap_div(layout, cx)
                     .gap(inner_gap)
                     .when(has_label && layout.is_horizontal(), |this| {
                         this.child(
@@ -340,6 +344,7 @@ impl RenderOnce for Field {
                     .when_some(self.description, |this, builder| {
                         this.child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(builder.render(window, cx)),

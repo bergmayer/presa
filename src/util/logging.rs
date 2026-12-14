@@ -5,18 +5,18 @@ use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 
-const ACTIVITY: &str = "textamp::activity";
+const ACTIVITY: &str = "presa::activity";
 const ACTIVITY_PREFIX: &str = "activity.log";
 const RETENTION: time::Duration = time::Duration::days(6);
 
 /// User-visible events have a separate filter from technical diagnostics.
 pub fn activity_error(message: &str) {
-    tracing::info!(target: "textamp::activity", "Error · {}", message.escape_debug());
+    tracing::info!(target: "presa::activity", "Error · {}", message.escape_debug());
 }
 
 pub fn activity_history_text() -> String {
     match read_activity(
-        &XdgPaths::new("textamp").log_dir().join("activity"),
+        &XdgPaths::new("presa").log_dir().join("activity"),
         time::OffsetDateTime::now_utc(),
     ) {
         Ok(text) if text.is_empty() => "No recent activity".into(),
@@ -82,7 +82,7 @@ const MAX_LOG_FILES: usize = 10;
 /// When `verbose` is true, logs at info level and skips pruning.
 /// The `RUST_LOG` environment variable overrides the log level in either mode.
 pub fn setup_logging(verbose: bool) -> Option<(WorkerGuard, WorkerGuard)> {
-    let paths = XdgPaths::new("textamp");
+    let paths = XdgPaths::new("presa");
     let _ = paths.ensure_dirs();
 
     let log_dir = paths.log_dir();
@@ -93,9 +93,9 @@ pub fn setup_logging(verbose: bool) -> Option<(WorkerGuard, WorkerGuard)> {
     }
 
     let prefix = if verbose {
-        "textamp-verbose.log"
+        "presa-verbose.log"
     } else {
-        "textamp.log"
+        "presa.log"
     };
     let file_appender = tracing_appender::rolling::daily(&log_dir, prefix);
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -103,7 +103,7 @@ pub fn setup_logging(verbose: bool) -> Option<(WorkerGuard, WorkerGuard)> {
     let level = if verbose {
         "info"
     } else {
-        "error,textamp::audio=warn,textamp::navidrome=warn,textamp::app::handlers::events=warn,textamp::app::handlers::dispatch_playback=warn"
+        "error,presa::audio=warn,presa::navidrome=warn,presa::app::handlers::events=warn,presa::app::handlers::dispatch_playback=warn"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
 
@@ -146,7 +146,7 @@ pub fn setup_logging(verbose: bool) -> Option<(WorkerGuard, WorkerGuard)> {
 
 /// Prune old log files by count.
 ///
-/// Gathers all log files (normal, verbose, and legacy `textamp.log`),
+/// Gathers all log files (normal, verbose, and legacy `presa.log`),
 /// then deletes the oldest if total count exceeds MAX_LOG_FILES.
 fn prune_logs(log_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
@@ -164,9 +164,9 @@ fn prune_logs(log_dir: &Path) {
             continue;
         };
 
-        let is_log = name == "textamp.log"
-            || name.starts_with("textamp.log.")
-            || name.starts_with("textamp-verbose.log.");
+        let is_log = name == "presa.log"
+            || name.starts_with("presa.log.")
+            || name.starts_with("presa-verbose.log.");
 
         if is_log {
             let modified = path

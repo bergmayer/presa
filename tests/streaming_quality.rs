@@ -1,38 +1,38 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use textamp::app::{
+use presa::app::{
     AppState,
     dispatch::dispatch_action,
     handlers::key_input,
-    state::{SettingsFocus, SettingsPage, SettingsSection, TextampSetting, View},
+    state::{PresaSetting, SettingsFocus, SettingsPage, SettingsSection, View},
 };
-use textamp::{audio::AudioPlayer, config::Config};
+use presa::{audio::AudioPlayer, config::Config};
 
 #[tokio::test]
 async fn audio_setting_persists_and_controls_the_next_stream_url() {
-    let source = textamp::navidrome::Source {
+    let source = presa::navidrome::Source {
         id: "stream-fixture".into(),
         name: "Fixture".into(),
         url: "http://127.0.0.1:9".into(),
         username: "fixture".into(),
         libraries: vec![],
     };
-    let client = textamp::navidrome::Client::new(&source, "fixture".into(), None).unwrap();
+    let client = presa::navidrome::Client::new(&source, "fixture".into(), None).unwrap();
     let mut state = AppState::new();
-    state.sources.active = textamp::app::sources::ActiveSource::Navidrome(Box::new(
-        textamp::app::sources::navidrome::Session {
+    state.sources.active = presa::app::sources::ActiveSource::Navidrome(Box::new(
+        presa::app::sources::navidrome::Session {
             source,
             client: client.clone(),
             extensions: Default::default(),
         },
     ));
     state.view = View::Settings;
-    state.settings_state.section = SettingsSection::Textamp;
+    state.settings_state.section = SettingsSection::Presa;
     state.settings_state.page = SettingsPage::Behavior;
     state.settings_state.focus = SettingsFocus::Content;
     state.settings_state.item_index = state
-        .textamp_settings()
+        .presa_settings()
         .iter()
-        .position(|s| *s == TextampSetting::Transcode)
+        .position(|s| *s == PresaSetting::Transcode)
         .unwrap();
     let mut config = Config::default();
     let mut audio = AudioPlayer::new_without_audio();
@@ -69,7 +69,7 @@ async fn audio_setting_persists_and_controls_the_next_stream_url() {
         // Wait for the real asynchronous save, then reload through startup's path.
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if textamp::config::load_config()
+                if presa::config::load_config()
                     .unwrap()
                     .playback
                     .transcode_kbps

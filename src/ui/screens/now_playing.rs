@@ -143,7 +143,7 @@ pub fn render_current_track(frame: &mut Frame, state: &AppState, area: Rect) {
             crate::app::library_details::Destination::Track,
         );
         let mut y = inner.y.saturating_add(title_height).saturating_add(1);
-        let label_width = 9.min(inner.width / 3);
+        let label_width = 13.min(inner.width / 3);
         for (label, value) in crate::app::details::now_playing_rows(
             track,
             &state.library.compilations.artist_label(track),
@@ -176,12 +176,12 @@ pub fn render_current_track(frame: &mut Frame, state: &AppState, area: Rect) {
                     crate::app::library_details::Destination::Album,
                 );
             }
-            if label == "Artist" {
+            if matches!(label.as_str(), "Artist" | "Album Artist") {
                 crate::ui::artist_links::visible(
                     frame,
                     state,
                     value_area,
-                    track.track_artist(),
+                    &value,
                     track.grandparent_rating_key.as_deref(),
                 );
             }
@@ -780,16 +780,7 @@ fn draw_waveform_seekbar(
         return;
     }
 
-    // Calculate playback progress
-    let progress = if state.playback.duration_ms > 0 {
-        state.playback.position_ms as f32 / state.playback.duration_ms as f32
-    } else {
-        0.0
-    };
-    let position_col = (progress * width as f32).round() as usize;
-    let position_col = position_col.min(width.saturating_sub(1));
-
-    let generating = state.waveform.generating();
+    let position_col = playback_column(state, width);
 
     if let Some(data) = state.waveform.data() {
         // Braille rendering: each terminal cell hosts a 2 × 4 dot
@@ -881,79 +872,67 @@ fn draw_waveform_seekbar(
                 .collect::<Vec<_>>();
             lines.push(Line::from(spans));
         }
-    } else if generating {
-        // Show loading state
-        let padding = height.saturating_sub(3) / 2;
-        for _ in 0..padding {
-            lines.push(Line::from(""));
-        }
-        lines.push(Line::from(Span::styled(
-            state
-                .waveform
+    } else {
+        draw_analysis_status(
+            lines,
+            &state.waveform,
+            "Waveform",
+            "Preparing waveform…",
+            height,
+            width,
+            position_col,
+        );
+    }
+}
+
+fn playback_column(state: &AppState, width: usize) -> usize {
+    if state.playback.duration_ms == 0 {
+        return 0;
+    }
+    let progress = state.playback.position_ms as f64 / state.playback.duration_ms as f64;
+    ((progress * width as f64).round() as usize).min(width.saturating_sub(1))
+}
+
+fn seek_line(width: usize, position: usize) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    Line::from(vec![
+        Span::styled(
+            format!("{}●", "━".repeat(position)),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            "─".repeat(width - position - 1),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])
+}
+
+fn draw_analysis_status<T>(
+    lines: &mut Vec<Line<'static>>,
+    analysis: &crate::app::state::TrackAnalysis<T>,
+    name: &str,
+    loading: &str,
+    height: usize,
+    width: usize,
+    position: usize,
+) {
+    let (message, color) = if let Some(error) = analysis.error() {
+        (format!("{name} error: {error}"), Color::Red)
+    } else {
+        (
+            analysis
                 .progress()
                 .map(|p| p.message())
-                .unwrap_or_else(|| "Preparing waveform…".into()),
-            Style::default().fg(Color::Yellow),
-        )));
-        lines.push(Line::from(""));
-
-        // Show simple progress bar while loading
-        let mut bar_spans: Vec<Span> = Vec::new();
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
-    } else {
-        // No waveform, show error or loading message
-        let padding = height.saturating_sub(3) / 2;
-        for _ in 0..padding {
-            lines.push(Line::from(""));
-        }
-
-        if let Some(error) = state.waveform.error() {
-            lines.push(Line::from(Span::styled(
-                format!("Waveform error: {}", error),
-                Style::default().fg(Color::Red),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "",
-                Style::default().fg(Color::Gray),
-            )));
-        }
-        lines.push(Line::from(""));
-
-        // Show simple progress bar
-        let mut bar_spans: Vec<Span> = Vec::new();
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
-    }
+                .unwrap_or_else(|| loading.into()),
+            Color::Yellow,
+        )
+    };
+    lines.extend((0..height.saturating_sub(3) / 2).map(|_| Line::default()));
+    lines.push(Line::styled(message, Style::default().fg(color)));
+    lines.push(Line::default());
+    lines.push(seek_line(width, position));
 }
 
 /// Draw spectrum analyzer visualization — vertical bars colored by frequency band.
@@ -979,20 +958,9 @@ fn draw_spectrum_analyzer(
         return;
     }
 
-    // Calculate playback progress
-    let progress = if state.playback.duration_ms > 0 {
-        state.playback.position_ms as f32 / state.playback.duration_ms as f32
-    } else {
-        0.0
-    };
-    let position_col = (progress * width as f32).round() as usize;
-    let position_col = position_col.min(width.saturating_sub(1));
+    let position_col = playback_column(state, width);
 
-    let spectrogram_available = state.spectrogram.data().is_some();
-    let generating = state.spectrogram.generating();
-
-    if spectrogram_available {
-        let data = state.spectrogram.data().unwrap();
+    if let Some(data) = state.spectrogram.data() {
         let frame_idx = data.frame_at_position(state.playback.position_ms);
 
         // Discrete bars with gaps: 1 char bar + 1 char gap = 2 chars per bar slot
@@ -1069,66 +1037,17 @@ fn draw_spectrum_analyzer(
             lines.push(Line::from(spans));
         }
 
-        // Seek position indicator
-        let mut bar_spans: Vec<Span> = Vec::with_capacity(width);
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
+        lines.push(seek_line(width, position_col));
     } else {
-        // No spectrogram data yet
-        let padding = height.saturating_sub(3) / 2;
-        for _ in 0..padding {
-            lines.push(Line::from(""));
-        }
-
-        if generating {
-            lines.push(Line::from(Span::styled(
-                state
-                    .spectrogram
-                    .progress()
-                    .map(|p| p.message())
-                    .unwrap_or_else(|| "Preparing spectral data…".into()),
-                Style::default().fg(Color::Yellow),
-            )));
-        } else if let Some(error) = state.spectrogram.error() {
-            lines.push(Line::from(Span::styled(
-                format!("Spectrogram error: {error}"),
-                Style::default().fg(Color::Red),
-            )));
-        }
-        lines.push(Line::from(""));
-
-        // Simple progress bar even without spectrum data
-        let mut bar_spans: Vec<Span> = Vec::with_capacity(width);
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
+        draw_analysis_status(
+            lines,
+            &state.spectrogram,
+            "Spectrogram",
+            "Preparing spectral data…",
+            height,
+            width,
+            position_col,
+        );
     }
 }
 
@@ -1260,20 +1179,9 @@ fn draw_spectrogram(lines: &mut Vec<Line<'static>>, state: &AppState, height: us
         return;
     }
 
-    // Calculate playback progress
-    let progress = if state.playback.duration_ms > 0 {
-        state.playback.position_ms as f32 / state.playback.duration_ms as f32
-    } else {
-        0.0
-    };
-    let position_col = (progress * width as f32).round() as usize;
-    let position_col = position_col.min(width.saturating_sub(1));
+    let position_col = playback_column(state, width);
 
-    let spectrogram_available = state.spectrogram.data().is_some();
-    let generating = state.spectrogram.generating();
-
-    if spectrogram_available {
-        let data = state.spectrogram.data().unwrap();
+    if let Some(data) = state.spectrogram.data() {
         let current_frame = data.frame_at_position(state.playback.position_ms);
 
         // Each terminal row uses half-block chars (▀) for 2x vertical resolution
@@ -1325,71 +1233,17 @@ fn draw_spectrogram(lines: &mut Vec<Line<'static>>, state: &AppState, height: us
             lines.push(Line::from(spans));
         }
 
-        // Seek position indicator
-        let mut bar_spans: Vec<Span> = Vec::with_capacity(width);
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
+        lines.push(seek_line(width, position_col));
     } else {
-        // No spectrogram data yet
-        let padding = height.saturating_sub(3) / 2;
-        for _ in 0..padding {
-            lines.push(Line::from(""));
-        }
-
-        if generating {
-            lines.push(Line::from(Span::styled(
-                state
-                    .spectrogram
-                    .progress()
-                    .map(|p| p.message())
-                    .unwrap_or_else(|| "Preparing spectral data…".into()),
-                Style::default().fg(Color::Yellow),
-            )));
-        } else if let Some(error) = state.spectrogram.error() {
-            lines.push(Line::from(Span::styled(
-                format!("Spectrogram error: {}", error),
-                Style::default().fg(Color::Red),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "",
-                Style::default().fg(Color::Gray),
-            )));
-        }
-        lines.push(Line::from(""));
-
-        // Simple progress bar
-        let mut bar_spans: Vec<Span> = Vec::with_capacity(width);
-        for i in 0..width {
-            let ch = if i < position_col {
-                '━'
-            } else if i == position_col {
-                '●'
-            } else {
-                '─'
-            };
-            let style = if i <= position_col {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            bar_spans.push(Span::styled(ch.to_string(), style));
-        }
-        lines.push(Line::from(bar_spans));
+        draw_analysis_status(
+            lines,
+            &state.spectrogram,
+            "Spectrogram",
+            "Preparing spectral data…",
+            height,
+            width,
+            position_col,
+        );
     }
 }
 
@@ -1443,7 +1297,7 @@ pub(crate) fn queue_rail(frame: &mut Frame, state: &AppState, area: Rect) {
         };
         frame.render_widget(Paragraph::new(label).centered().style(style), rect);
     };
-    for (offset, history, label) in [(0, false, "♫"), (1, true, "◷")] {
+    for (offset, history) in [(0, false), (1, true)] {
         if offset >= area.height {
             break;
         }
@@ -1451,18 +1305,19 @@ pub(crate) fn queue_rail(frame: &mut Frame, state: &AppState, area: Rect) {
         paint(
             frame,
             rect,
-            label,
-            focus.map_or(
+            crate::ui::pane_icons::PaneIcon::queue(
+                history,
                 state.docked_queue.visible() && state.docked_queue.history() == history,
-                |control| {
-                    control
-                        == if history {
-                            RailControl::History
-                        } else {
-                            RailControl::Next
-                        }
-                },
-            ),
+            )
+            .symbol(),
+            focus.is_some_and(|control| {
+                control
+                    == if history {
+                        RailControl::History
+                    } else {
+                        RailControl::Next
+                    }
+            }),
             true,
         );
         state

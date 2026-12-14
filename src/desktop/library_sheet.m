@@ -2,14 +2,14 @@
 
 typedef void (*Selection)(void *, NSInteger);
 
-@interface TextampLibrarySheet : NSObject
+@interface PresaLibrarySheet : NSObject
 @property (strong) NSPanel *panel;
 @property (strong) NSStackView *stack;
 @property (assign) void *context;
 @property (assign) Selection selected;
 @end
 
-@implementation TextampLibrarySheet
+@implementation PresaLibrarySheet
 - (void)choose:(NSControl *)sender {
     NSInteger index = [sender isKindOfClass:NSSegmentedControl.class]
         ? ((NSSegmentedControl *)sender).selectedSegment : sender.tag;
@@ -17,9 +17,9 @@ typedef void (*Selection)(void *, NSInteger);
 }
 @end
 
-void *textamp_library_sheet_open(NSView *parent, void *context, Selection selected) {
+void *presa_library_sheet_open(NSView *parent, void *context, Selection selected) {
     if (!parent.window) return NULL;
-    TextampLibrarySheet *sheet = [TextampLibrarySheet new];
+    PresaLibrarySheet *sheet = [PresaLibrarySheet new];
     sheet.context = context;
     sheet.selected = selected;
     sheet.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,440,240)
@@ -40,8 +40,8 @@ void *textamp_library_sheet_open(NSView *parent, void *context, Selection select
     return (__bridge_retained void *)sheet;
 }
 
-void textamp_library_sheet_update(void *handle, const char *json) {
-    TextampLibrarySheet *sheet = (__bridge TextampLibrarySheet *)handle;
+void presa_library_sheet_update(void *handle, const char *json) {
+    PresaLibrarySheet *sheet = (__bridge PresaLibrarySheet *)handle;
     NSDictionary *model = [NSJSONSerialization JSONObjectWithData:
         [[NSString stringWithUTF8String:json] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     sheet.panel.title = model[@"title"];
@@ -72,8 +72,8 @@ void textamp_library_sheet_update(void *handle, const char *json) {
     [sheet.panel setContentSize:NSMakeSize(MAX(380,sheet.stack.fittingSize.width+40),sheet.stack.fittingSize.height+36)];
 }
 
-void textamp_library_sheet_close(void *handle) {
-    TextampLibrarySheet *sheet = (__bridge_transfer TextampLibrarySheet *)handle;
+void presa_library_sheet_close(void *handle) {
+    PresaLibrarySheet *sheet = (__bridge_transfer PresaLibrarySheet *)handle;
     [sheet.panel.sheetParent endSheet:sheet.panel];
     [sheet.panel orderOut:nil];
 }

@@ -447,7 +447,7 @@ pub async fn dispatch(
             choice @ (LibraryChoice::Navidrome { .. } | LibraryChoice::AddNavidrome),
         ) => {
             cache::resume(&choice, state);
-            return navidrome::choose(choice, state, audio, config, tx).await;
+            return navidrome::choose(choice, state, audio, tx).await;
         }
         SourceAction::Files(action) => return files::dispatch(action, state, audio),
         SourceAction::Choose(LibraryChoice::Folder(source)) => {
@@ -740,7 +740,7 @@ pub fn reject_unsupported_action(action: &Action, state: &mut AppState) -> bool 
         }
         Action::Data(super::action::DataAction::LoadTrackPaneSimilar { .. }) => return true,
         Action::Data(_) | Action::Miller(_) => true,
-        Action::Browse(BrowseAction::OpenTrackDetails | BrowseAction::CloseTrackDetails) => false,
+        Action::Browse(BrowseAction::OpenTrackDetails) => false,
         Action::Browse(BrowseAction::OpenDetailsInLibrary { track, destination }) => {
             *destination != super::library_details::Destination::Track
                 || !matches!(&track.origin, crate::library::track::TrackOrigin::Folder { source_id, .. } if Some(source_id) == state.sources.active.folder())

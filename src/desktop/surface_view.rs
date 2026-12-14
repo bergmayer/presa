@@ -183,11 +183,7 @@ impl SurfaceView {
                                 snapshot.surface
                             };
                             match model {
-                                Some(mut model) if model.id == this.model.id => {
-                                    if this.model.fixed_size && model.fixed_size {
-                                        model.toggles =
-                                            stable_choices(&this.model.toggles, &model.toggles);
-                                    }
+                                Some(model) if model.id == this.model.id => {
                                     if model.fields.len() != this.fields.len() {
                                         return;
                                     }
@@ -578,7 +574,7 @@ impl Render for SurfaceView {
                         .bg(cx.theme().background)
                         .child(TitleBar::new())
                 })
-                .key_context("TextampPalette")
+                .key_context("PresaPalette")
                 .on_action(super::keyboard::next_focus)
                 .on_action(super::keyboard::previous_focus)
                 .on_action(cx.listener(|this, _: &super::CloseWindow, window, cx| {
@@ -799,6 +795,10 @@ impl Render for SurfaceView {
                     )
                     .label(item.label.clone())
                     .when(
+                        self.model.destructive_button.as_deref() == Some(item.key.as_str()),
+                        |b| b.text_color(cx.theme().danger),
+                    )
+                    .when(
                         self.model.primary.as_deref() == Some(item.key.as_str()),
                         |button| button.primary(),
                     )
@@ -1003,45 +1003,16 @@ impl Render for SurfaceView {
             .as_ref()
             .and_then(|bytes| super::player::image_from_bytes(bytes, self.artwork_mode));
         let search_panel = self.model.title == "Search";
-        let mut tabs =
-            TabBar::new("surface-tabs").when(search_panel, |tabs| tabs.segmented().small());
+        let mut tabs = TabBar::new("surface-tabs");
         for item in &self.model.tabs {
             let op = item.operation.clone();
             tabs = tabs.child(
                 Tab::new()
-                    .label(if search_panel {
-                        match item.label.as_str() {
-                            "all" => "All",
-                            "artists" => "Artists",
-                            "albums" => "Albums",
-                            "playlists" => "Playlists",
-                            "tracks" => "Tracks",
-                            "genres" => "Genres",
-                            other => other,
-                        }
-                        .to_owned()
-                    } else {
-                        item.label.clone()
-                    })
+                    .label(item.label.clone())
                     .selected(item.selected)
                     .on_click(cx.listener(move |this, _, _, _| this.send(op.clone()))),
             );
         }
-        let (top_tabs, bottom_tabs) = if self.model.title == "Search" {
-            (
-                None,
-                Some(
-                    div()
-                        .debug_selector(|| "search-scope-bar".into())
-                        .flex()
-                        .justify_center()
-                        .child(tabs)
-                        .into_any_element(),
-                ),
-            )
-        } else {
-            (Some(tabs.into_any_element()), None)
-        };
         let mut help_tabs = TabBar::new("help-topics").small();
         for (index, section) in self.model.help.iter().enumerate() {
             help_tabs = help_tabs.child(
@@ -1083,7 +1054,7 @@ impl Render for SurfaceView {
             .p_5()
             .overflow_y_scrollbar()
             .track_focus(&self.focus)
-            .key_context("TextampSurface")
+            .key_context("PresaSurface")
             .on_action(super::keyboard::next_focus)
             .on_action(super::keyboard::previous_focus)
             .flex()
@@ -1166,6 +1137,16 @@ impl Render for SurfaceView {
                 }
                 use crossterm::event::KeyCode;
                 let code = match event.keystroke.key.as_str() {
+                    "delete" | "backspace"
+                        if this.model.title == "Search"
+                            && this
+                                .model
+                                .fields
+                                .first()
+                                .is_some_and(|f| f.value.is_empty()) =>
+                    {
+                        KeyCode::Delete
+                    }
                     "up" => KeyCode::Up,
                     "down" => KeyCode::Down,
                     "enter" => KeyCode::Enter,
@@ -1188,13 +1169,13 @@ impl Render for SurfaceView {
                         .flex_none()
                         .text_size(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Textamp Help"),
+                        .child("Presa Help"),
                 )
                 .child(
                     div()
                         .flex_none()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Keyboard shortcuts and controls for Textamp on Mac."),
+                        .child("Keyboard shortcuts and controls for Presa on Mac."),
                 )
                 .child(div().flex_none().child(help_tabs))
                 .child(
@@ -1234,7 +1215,7 @@ impl Render for SurfaceView {
                 },
             )
             .when_some(
-                top_tabs.filter(|_| !self.model.tabs.is_empty()),
+                (!self.model.tabs.is_empty()).then(|| tabs.into_any_element()),
                 |d, tabs| d.child(tabs),
             )
             .when(!self.model.selected_names.is_empty(), |view| {
@@ -1280,17 +1261,6 @@ impl Render for SurfaceView {
                         })),
                 )
             })
-            .when_some(
-                bottom_tabs.filter(|_| {
-                    !self.model.tabs.is_empty()
-                        && self
-                            .model
-                            .fields
-                            .first()
-                            .is_some_and(|field| !field.value.trim().is_empty())
-                }),
-                |d, tabs| d.child(tabs),
-            )
             .when(
                 search_panel && self.model.rows.is_empty() && !self.model.loading,
                 |view| {
@@ -1312,7 +1282,7 @@ impl Render for SurfaceView {
                                 .description(
                                     gpui_kit::component::empty::EmptyDescription::new().child(
                                         if queried {
-                                            "Try a different name or search scope."
+                                            "Try a different name."
                                         } else {
                                             "Find artists, albums, playlists, tracks and genres."
                                         },
@@ -1506,7 +1476,7 @@ impl Render for SurfaceView {
             .size_full()
             .flex()
             .flex_col()
-            .key_context("TextampSurface")
+            .key_context("PresaSurface")
             .on_action(super::keyboard::next_focus)
             .on_action(super::keyboard::previous_focus)
             .bg(cx.theme().background)
@@ -1535,7 +1505,7 @@ impl Render for SurfaceView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .bg(cx.theme().muted.opacity(0.35))
+                            .bg(crate::desktop::theme::column_header_background(cx))
                             .when(
                                 self.updates.borrow().theme
                                     != crate::app::theme::ThemeName::BrushedAluminum,
@@ -1638,27 +1608,6 @@ impl Render for SurfaceView {
     }
 }
 
-fn stable_choices(
-    previous: &[super::surface::Toggle],
-    current: &[super::surface::Toggle],
-) -> Vec<super::surface::Toggle> {
-    previous
-        .iter()
-        .map(|old| {
-            let current = current
-                .iter()
-                .find(|new| match (&old.operation, &new.operation) {
-                    (Operation::ViewOption(a), Operation::ViewOption(b)) => a == b,
-                    _ => old.label == new.label,
-                });
-            let mut choice = current.unwrap_or(old).clone();
-            choice.label = old.label.clone();
-            choice.disabled = current.is_none() || choice.disabled;
-            choice
-        })
-        .collect()
-}
-
 pub fn open_overlay(
     owner: WeakEntity<Desktop>,
     model: Surface,
@@ -1737,7 +1686,7 @@ pub fn open_overlay(
                 dialog.p_3()
             })
             .w(width)
-            .margin_top(px(45.))
+            .margin_top(px(crate::app::presentation::DIALOG_TOP))
             .entrance(DialogEntrance::None)
             .close_button(false)
             .when(model.title == "Search", |dialog| {
@@ -1809,29 +1758,22 @@ fn preferred_size(model: &Surface) -> Size<Pixels> {
         return size(px(640.), px(600.));
     }
     if model.title == "Search" {
-        return size(
-            px(560.),
-            px(
-                if model.rows.is_empty()
-                    && model
-                        .fields
-                        .first()
-                        .is_none_or(|field| field.value.trim().is_empty())
-                {
-                    220.
-                } else if model.rows.is_empty() {
-                    260.
-                } else {
-                    460.
-                },
-            ),
-        );
+        let query = model
+            .fields
+            .first()
+            .map_or("", |field| field.value.as_str());
+        let (width, height) =
+            crate::app::presentation::search_window_size(query, !model.rows.is_empty());
+        return size(px(width), px(height));
     }
     if model.palette {
         return size(px(608.), px(460.));
     }
     if model.fixed_size {
-        return size(px(540.), px(420.));
+        return size(
+            px(crate::app::view_options::WINDOW_WIDTH),
+            px(crate::app::view_options::WINDOW_HEIGHT),
+        );
     }
     if !model.help.is_empty() {
         return size(px(680.), px(612.));
@@ -1961,32 +1903,6 @@ pub(super) fn prompt_playlist_file(
 mod sizing_tests {
     use super::{Operation, Surface, WindowLayout, preferred_size};
     use gpui_kit::px;
-    #[test]
-    fn view_choices_keep_positions_and_labels_when_options_change() {
-        use super::super::surface::{ChoiceControl, Operation, Toggle};
-        use crate::app::state::SortPopupOption;
-        let old = vec![Toggle {
-            disabled: false,
-            control: ChoiceControl::Checkbox,
-            label: "Reverse order".into(),
-            checked: true,
-            operation: Operation::ViewOption(SortPopupOption::Direction),
-        }];
-        let hidden = super::stable_choices(&old, &[]);
-        assert_eq!(hidden.len(), 1);
-        assert!(hidden[0].disabled);
-        let new = vec![Toggle {
-            disabled: false,
-            label: "Oldest first".into(),
-            checked: false,
-            ..old[0].clone()
-        }];
-        let stable = super::stable_choices(&old, &new);
-        assert_eq!(stable[0].label, "Reverse order");
-        assert!(!stable[0].checked);
-        assert!(!stable[0].disabled);
-    }
-
     #[test]
     fn view_options_size_does_not_depend_on_grouping_or_available_controls() {
         let mut options = Surface::default();

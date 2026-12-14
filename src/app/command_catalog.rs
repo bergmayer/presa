@@ -146,7 +146,14 @@ pub fn disabled_reason(
             Some("The queue is empty")
         }
         RemixShuffle if queue_len < 2 => Some("Add at least two tracks to the queue"),
-        RemixUndoShuffle if state.queue.shuffle_undo_queue.is_none() => Some("No shuffle to undo"),
+        RemixUndoShuffle
+            if !matches!(
+                state.queue.shuffle,
+                crate::app::state::QueueShuffle::Remix(_)
+            ) =>
+        {
+            Some("No shuffle to undo")
+        }
         RemoveFocusedFromQueue | MoveQueueSelectionUp | MoveQueueSelectionDown
             if !matches!(state.view, View::Queue | View::NowPlaying)
                 || state.list_state.queue_index >= queue_len =>
@@ -212,6 +219,14 @@ pub fn disabled_reason(
             }) =>
         {
             Some("Focus a column with artwork")
+        }
+        RefreshArtist
+            if state
+                .browse_nav()
+                .and_then(|nav| super::view_options::artist_refresh(state, nav.focused_column))
+                .is_none() =>
+        {
+            Some("Open an artist in an online Navidrome library")
         }
         ToggleAllArtists if column.is_none_or(|c| c.compilation_artist.is_none()) => {
             Some("Focus an artist’s compilation")
@@ -295,7 +310,7 @@ pub fn menu(command: &PaletteCommandKind) -> &'static str {
         | Navidrome(super::sources::navidrome::commands::Command::PromptNewPlaylist(None)) => {
             "File"
         }
-        Quit | OpenSettings | SwitchLibrary | Refresh => "Textamp",
+        Quit | OpenSettings | SwitchLibrary | Refresh => "Presa",
         Downloads(_) => "File",
         QueueTool(_) => "Queue",
         SaveQueue | ImportPlaylist | ExportPlaylist { .. } => "File",
@@ -389,7 +404,8 @@ pub fn submenu_for(menu: &str, command: &PaletteCommandKind) -> Option<&'static 
             | SetAlbumLayout(_)
             | ToggleArtwork
             | ToggleCompilationArtists
-            | ToggleAllArtists,
+            | ToggleAllArtists
+            | RefreshArtist,
         ) => Some("View Options"),
         ("View", ToggleFilter) => Some("Browse"),
         ("View", GotoGenres | GotoFolders | GotoSingles | OpenInLibrary | GotoQueue) => {
@@ -535,7 +551,7 @@ pub fn label(command: &PaletteCommandKind, fallback: &str) -> String {
         OpenSearch => "Search…",
         ResetView => "Reset View",
         OpenSettings => "Settings…",
-        OpenHelp => "Textamp Help",
+        OpenHelp => "Presa Help",
         Refresh => "Refresh Library",
         SwitchLibrary => "Switch Library…",
         SaveQueue => "Save Queue as Playlist…",
@@ -716,7 +732,7 @@ pub fn groups(paths: impl IntoIterator<Item = Vec<String>>) -> Vec<Vec<String>> 
         }
     }
     let order = [
-        "Textamp", "File", "Edit", "View", "Playback", "Queue", "Discover", "Window", "Help",
+        "Presa", "File", "Edit", "View", "Playback", "Queue", "Discover", "Window", "Help",
     ];
     groups.sort_by(|a, b| {
         order
@@ -816,9 +832,9 @@ mod availability_tests {
             PaletteCommandKind::SwitchLibrary,
             PaletteCommandKind::Refresh,
         ] {
-            assert_eq!(path(&command), ["Textamp"]);
-            assert_eq!(menu(&command), "Textamp");
-            assert!(visible(&command, "", &["Textamp".into()], false));
+            assert_eq!(path(&command), ["Presa"]);
+            assert_eq!(menu(&command), "Presa");
+            assert!(visible(&command, "", &["Presa".into()], false));
         }
         assert!(!visible(&PaletteCommandKind::OpenSettings, "", &[], false));
         assert!(!visible(&PaletteCommandKind::Quit, "", &[], false));

@@ -413,13 +413,19 @@ fn static_entries() -> Vec<StaticEntry> {
             aliases: &["thumbnails", "covers", "art tiles"],
         },
         StaticEntry {
+            label: super::view_options::REFRESH_ARTIST_LABEL,
+            hint: "",
+            command: PaletteCommandKind::RefreshArtist,
+            aliases: &["refresh artist"],
+        },
+        StaticEntry {
             label: "Show All Artists",
             hint: "",
             command: PaletteCommandKind::ToggleAllArtists,
             aliases: &[],
         },
         StaticEntry {
-            label: "Show Compilation-Only Artists",
+            label: "Exclude compilation-only and guest artists",
             hint: "",
             command: PaletteCommandKind::ToggleCompilationArtists,
             aliases: &["hide compilation artists", "show compilation artists"],
@@ -960,7 +966,7 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
                 .application_mode()
                 .map(|mode| {
                     SettingsAction::ActivatePreference(
-                        crate::app::state::TextampSetting::Presentation(mode.next()),
+                        crate::app::state::PresaSetting::Presentation(mode.next()),
                     )
                     .into()
                 })
@@ -969,9 +975,9 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
         }
         PaletteCommandKind::SetApplicationMode(mode) => {
             vec![
-                SettingsAction::ActivatePreference(
-                    crate::app::state::TextampSetting::Presentation(mode),
-                )
+                SettingsAction::ActivatePreference(crate::app::state::PresaSetting::Presentation(
+                    mode,
+                ))
                 .into(),
             ]
         }
@@ -1089,8 +1095,6 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
             //   - Anywhere else: no-op with a status hint (the
             //     palette is open globally so the entry needs to
             //     gracefully sit out when it doesn't apply).
-            // Mirrors the Del binding in
-            // `key_input::now_playing::handle_now_playing_keys`.
             if matches!(state.view, View::Queue | View::NowPlaying) {
                 let idx = state.list_state.queue_index;
                 if !state.queue.selected.is_empty() {
@@ -1196,6 +1200,11 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
                 )]
             })
         }
+        PaletteCommandKind::RefreshArtist => state
+            .browse_nav()
+            .and_then(|nav| super::view_options::artist_refresh(state, nav.focused_column))
+            .into_iter()
+            .collect(),
         PaletteCommandKind::ToggleAllArtists => state
             .browse_nav()
             .map(|nav| nav.focused_column)
@@ -1324,13 +1333,10 @@ pub fn run(cmd: PaletteCommandKind, state: &mut AppState) -> Vec<Action> {
             vec![SearchAction::OpenAdventureLauncher.into()]
         }
         PaletteCommandKind::FromTrackContext { kind, track } => {
-            // Translate the shared `ContextKind` into the right
-            // dispatch shape. Mirrors the GUI's
-            // `build_track_context_menu_inner`. Whenever an entry
-            // gets added or reordered in
-            // `app::track_context::track_context_entries`,
-            // both UIs pick it up automatically — the only
-            // per-UI work is this kind-to-dispatch table.
+            // Translate each shared `ContextKind` into its dispatch actions.
+            // The entries come from `track_context_entries`, so every
+            // frontend lists the same operations; this table only maps a
+            // kind to what it triggers.
             use crate::app::action::{BrowseAction, QueueAction, SearchAction, SystemAction};
 
             use crate::app::track_context::ContextKind;
@@ -1692,7 +1698,10 @@ mod presentation_tests {
             }],
         )];
         state.artist_nav.columns[0].artwork_visible = true;
-        super::super::view_options::open_for_input(&mut state);
+        run(
+            PaletteCommandKind::OpenCommandGroup(vec!["View".into(), "View Options".into()]),
+            &mut state,
+        );
         state.palette.selected = state
             .palette
             .matches
@@ -1704,7 +1713,7 @@ mod presentation_tests {
                 )
             })
             .unwrap();
-        let columns = |size| super::super::view_options::terminal_album_grid_columns(120, size);
+        let columns = |size| super::super::view_options::artwork_grid_columns(1200., size);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for (code, expected) in [(KeyCode::Right, 1), (KeyCode::Left, 0)] {
             let PaletteOutcome::Adjust(actions) = handle_key(&mut state, key(code)) else {
@@ -1741,7 +1750,7 @@ mod presentation_tests {
     #[cfg(all(feature = "desktop", target_os = "macos"))]
     #[tokio::test]
     async fn mode_cycle_uses_the_pending_destination_for_rapid_presses() {
-        let profile = std::env::var_os("TEXTAMP_CARGO_TEST_PROFILE")
+        let profile = std::env::var_os("PRESA_CARGO_TEST_PROFILE")
             .expect("Run settings persistence checks through the isolated Cargo test runner");
         assert!(crate::config::config_path().starts_with(std::path::PathBuf::from(profile)));
         use crate::app::launch::ApplicationMode;

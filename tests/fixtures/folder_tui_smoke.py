@@ -18,7 +18,7 @@ wikipedia = "--wikipedia" in sys.argv[2:]
 browse_only = "--browse-only" in sys.argv[2:]
 assert not (wikipedia and browse_only), "Wikipedia smoke requires track metadata loading"
 
-with tempfile.TemporaryDirectory(prefix="textamp-folder-tui-") as temporary:
+with tempfile.TemporaryDirectory(prefix="presa-folder-tui-") as temporary:
     root = pathlib.Path(temporary)
     music = root / "music"
     album = music / "Fixture Album"
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="textamp-folder-tui-") as temporary:
     env = os.environ.copy()
     for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         env[name] = str(root / name)
-    config_dir = pathlib.Path(env["XDG_CONFIG_HOME"]) / "textamp"
+    config_dir = pathlib.Path(env["XDG_CONFIG_HOME"]) / "presa"
     config_dir.mkdir(parents=True)
     (config_dir / "config.toml").write_text(
         f'default_folder_source = "fixture"\n[[folder_sources]]\nid = "fixture"\nname = "Fixture Library"\nkind = "local"\npath = "{music}"\n'

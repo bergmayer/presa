@@ -7,14 +7,13 @@ pub use crate::app::playback_controls::Control;
 
 /// Native tooltip presentation for a shared command definition.
 pub trait ControlTooltip {
-    fn actions_for(&self, option: bool, shift: bool) -> Vec<Action>;
+    fn actions_for(&self, option: bool) -> Vec<Action>;
     fn tooltip(
         &self,
     ) -> impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static;
 }
-fn gesture(control: &Control, option: bool, shift: bool) -> crate::app::playback_controls::Variant {
+fn gesture(control: &Control, option: bool) -> crate::app::playback_controls::Variant {
     use crate::app::playback_controls::Variant;
-    let _ = shift;
     if option && control.has_next() {
         Variant::Next
     } else {
@@ -22,8 +21,8 @@ fn gesture(control: &Control, option: bool, shift: bool) -> crate::app::playback
     }
 }
 impl ControlTooltip for Control {
-    fn actions_for(&self, option: bool, shift: bool) -> Vec<Action> {
-        self.resolve(gesture(self, option, shift)).1.to_vec()
+    fn actions_for(&self, option: bool) -> Vec<Action> {
+        self.resolve(gesture(self, option)).1.to_vec()
     }
     fn tooltip(
         &self,
@@ -33,13 +32,7 @@ impl ControlTooltip for Control {
             let control = control.clone();
             gpui_kit::component::tooltip::Tooltip::element(move |window, _| {
                 use gpui_kit::{InteractiveElement, ParentElement};
-                let label = control
-                    .resolve(gesture(
-                        &control,
-                        window.modifiers().alt,
-                        window.modifiers().shift,
-                    ))
-                    .0;
+                let label = control.resolve(gesture(&control, window.modifiers().alt)).0;
                 gpui_kit::div()
                     .child(label.to_owned())
                     .on_modifiers_changed(|_, window, _| window.refresh())
@@ -49,23 +42,60 @@ impl ControlTooltip for Control {
     }
 }
 
-pub(super) fn compact_controls(mut controls: Vec<Control>) -> Vec<Control> {
-    if controls.len() >= 3 {
-        let next = controls.remove(1);
-        controls[0] = controls[0].clone().with_next_control(&next);
+fn next_control(control: &Control) -> bool {
+    matches!(
+        control.actions.as_slice(),
+        [Action::Queue(
+            QueueAction::EnqueueAlbumNext { .. }
+                | QueueAction::EnqueueTracksNext(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Next,
+                    ..
+                }
+        )]
+    )
+}
+
+fn play_control(control: &Control) -> bool {
+    matches!(
+        control.actions.as_slice(),
+        [Action::Queue(
+            QueueAction::PlayAlbumNow { .. }
+                | QueueAction::PlayPlaylistNow { .. }
+                | QueueAction::PlayTrack(_)
+                | QueueAction::PlayTracksNow(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Now,
+                    ..
+                }
+        )]
+    )
+}
+
+fn attach_next(mut controls: Vec<Control>, compact: bool) -> Vec<Control> {
+    if let (Some(play), Some(next)) = (
+        controls.iter().position(play_control),
+        controls.iter().position(next_control),
+    ) {
+        controls[play] = controls[play].clone().with_next_control(&controls[next]);
+        if compact {
+            controls.remove(next);
+        }
     }
     controls
 }
 
-pub fn collection_controls(row: &PlayAllRow, column: &BrowseColumn) -> Vec<Control> {
-    let mut controls = crate::app::playback_controls::for_column(row, column);
-    if matches!(row, PlayAllRow::Album { .. }) {
-        controls[0] = controls[0].clone().with_next_control(&controls[1]);
-        controls
-    } else {
-        compact_controls(controls)
-    }
+pub(super) fn compact_controls(controls: Vec<Control>) -> Vec<Control> {
+    attach_next(controls, true)
 }
+
+pub fn collection_controls(row: &PlayAllRow, column: &BrowseColumn) -> Vec<Control> {
+    attach_next(
+        crate::app::playback_controls::for_column(row, column),
+        !matches!(row, PlayAllRow::Album { .. }),
+    )
+}
+
 pub use crate::app::details::Kind as PreviewKind;
 pub use crate::app::details::{Document as Preview, similar_seed};
 pub use crate::app::sidebar::{SidebarRow, sidebar};
@@ -291,36 +321,23 @@ mod sidebar_tests {
         assert_eq!(controls[1].label, "Add to Queue");
         let play = &controls[0];
         assert!(matches!(
-            play.actions_for(false, false).as_slice(),
+            play.actions_for(false).as_slice(),
             [crate::app::Action::Queue(QueueAction::PlayTrack(_))]
         ));
         assert!(
-            matches!(play.actions_for(true,false).as_slice(),[crate::app::Action::Queue(QueueAction::EnqueueTracksNext(rows))] if rows.len()==1)
+            matches!(play.actions_for(true).as_slice(),[crate::app::Action::Queue(QueueAction::EnqueueTracksNext(rows))] if rows.len()==1)
         );
-        assert!(
-            matches!(play.actions_for(true,true).as_slice(),[crate::app::Action::Queue(QueueAction::EnqueueTracksNext(rows))] if rows.len()==1)
-        );
-        assert!(matches!(
-            play.actions_for(false, true).as_slice(),
-            [crate::app::Action::Queue(QueueAction::PlayTrack(_))]
-        ));
         let album = compact_controls(crate::app::playback_controls::album_controls(
             "album", "Album",
         ));
         assert!(matches!(
-            album[0].actions_for(true, false).as_slice(),
+            album[0].actions_for(true).as_slice(),
             [crate::app::Action::Queue(
                 QueueAction::EnqueueAlbumNext { .. }
             )]
         ));
         assert!(matches!(
-            album[0].actions_for(true, true).as_slice(),
-            [crate::app::Action::Queue(
-                QueueAction::EnqueueAlbumNext { .. }
-            )]
-        ));
-        assert!(matches!(
-            album[0].actions_for(false, true).as_slice(),
+            album[0].actions_for(false).as_slice(),
             [crate::app::Action::Queue(QueueAction::PlayAlbumNow { .. })]
         ));
     }

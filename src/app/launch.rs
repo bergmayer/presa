@@ -54,7 +54,7 @@ pub enum ArgumentError {
     ContradictoryModes,
     #[error("Unknown argument: {0}")]
     Unknown(String),
-    #[error("Windowed modes require a desktop-enabled Textamp build")]
+    #[error("Windowed modes require a desktop-enabled Presa build")]
     DesktopUnavailable,
     #[error("--terminal requires terminal input and output; run it from an interactive shell")]
     TerminalUnavailable,

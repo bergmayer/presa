@@ -1,9 +1,9 @@
 //! Read-only live compatibility/cache check. --connect explicitly saves local settings.
 //! Never starts analysis, plays audio, writes tags, or creates server playlists.
 use anyhow::{Context, Result};
+use presa::audiomuse::{Client, Connection, Feature, Snapshot};
 use serde::Deserialize;
 use std::{collections::HashSet, io::BufRead, time::Duration};
-use textamp::audiomuse::{Client, Connection, Feature, Snapshot};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -13,36 +13,36 @@ async fn main() -> Result<()> {
 }
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let mut config = textamp::config::load_config()?;
+    let mut config = presa::config::load_config()?;
     anyhow::ensure!(
         config.navidrome_sources.len() == 1,
         "Select exactly one Navidrome account for this bounded check"
     );
     let source = config.navidrome_sources[0].clone();
-    let session = textamp::app::sources::navidrome::Session {
-        client: textamp::navidrome::Client::new(&source, "unused-for-cache-identity".into(), None)?,
+    let session = presa::app::sources::navidrome::Session {
+        client: presa::navidrome::Client::new(&source, "unused-for-cache-identity".into(), None)?,
         source,
         extensions: Default::default(),
     };
-    let key = textamp::app::sources::audiomuse::key(&session);
+    let key = presa::app::sources::audiomuse::key(&session);
     if args.iter().any(|arg| arg == "--sidebar") {
-        let mut state = textamp::app::AppState::new();
-        textamp::app::sources::manager::initialize(&mut state, &config);
-        state.sources.active = textamp::app::sources::ActiveSource::Navidrome(Box::new(session));
-        state.view = textamp::app::state::View::Browse;
+        let mut state = presa::app::AppState::new();
+        presa::app::sources::manager::initialize(&mut state, &config);
+        state.sources.active = presa::app::sources::ActiveSource::Navidrome(Box::new(session));
+        state.view = presa::app::state::View::Browse;
         state.hidden_sections = config.ui.hidden_sections.clone();
         state.hidden_collections = config.ui.hidden_collections.clone();
         println!(
             "Sonic enabled: {}",
-            textamp::app::sources::sonic::enabled(&state)
+            presa::app::sources::sonic::enabled(&state)
         );
         println!(
             "AudioMuse configured: {}",
-            textamp::app::sources::audiomuse::connection(&state).is_some()
+            presa::app::sources::audiomuse::connection(&state).is_some()
         );
         for feature in Feature::ALL {
-            let row = textamp::app::state::CategoryRow::NavidromeCollection(
-                textamp::app::sources::navidrome::commands::CollectionKind::AudioMuse(feature),
+            let row = presa::app::state::CategoryRow::NavidromeCollection(
+                presa::app::sources::navidrome::commands::CollectionKind::AudioMuse(feature),
             );
             println!(
                 "{} in sidebar: {}",
@@ -71,12 +71,12 @@ async fn run() -> Result<()> {
             .context("No saved AudioMuse connection")?
             .clone()
     };
-    let password: textamp::util::SecretString = if supplied {
+    let password: presa::util::SecretString = if supplied {
         let mut line = zeroize::Zeroizing::new(String::new());
         std::io::stdin().lock().read_line(&mut line)?;
         line.trim_end_matches(['\r', '\n']).into()
     } else {
-        textamp::library::credentials::load_source("audiomuse", &key)?
+        presa::library::credentials::load_source("audiomuse", &key)?
             .context("Missing AudioMuse credentials")?
             .as_str()
             .into()
@@ -119,9 +119,9 @@ async fn run() -> Result<()> {
         );
     }
     if connect {
-        textamp::library::credentials::save_source("audiomuse", &key, password)?;
+        presa::library::credentials::save_source("audiomuse", &key, password)?;
         config.audiomuse_connections.insert(key, connection.clone());
-        textamp::config::save_config(&config)?;
+        presa::config::save_config(&config)?;
         println!(
             "PASS: saved local connection with private credentials; library selection unchanged"
         );

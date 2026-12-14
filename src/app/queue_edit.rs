@@ -64,6 +64,7 @@ pub fn snapshot(state: &AppState, description: &str) -> QueueSnapshot {
 
 pub(crate) fn record(state: &mut AppState, description: &str) {
     state.queue.undo_snapshot = Some(snapshot(state, description));
+    invalidate_shuffle(state);
 }
 
 pub fn play_at(state: &AppState, index: usize) -> Vec<crate::app::Action> {
@@ -106,7 +107,7 @@ pub fn reorder(state: &mut AppState, from: usize, to: usize) {
     tracks.sort_unstable_by_key(|(original, _)| destinations[*original]);
     *buffer = tracks.into_iter().map(|(_, track)| track).collect();
     *playing = playing.and_then(|index| destinations.get(index).copied());
-    state.queue.original.clear();
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
     state.queue.selected = wanted
         .iter()
         .enumerate()
@@ -149,9 +150,11 @@ fn remember_previous(state: &mut AppState, index: usize) {
         }
     }
 }
+pub(crate) fn invalidate_shuffle(state: &mut AppState) {
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
+}
 fn invalidate_playback_undo(state: &mut AppState) {
-    state.queue.shuffle_undo_queue = None;
-    state.queue.shuffle_undo_index = None;
+    invalidate_shuffle(state);
     state.queue.undo_snapshot = None;
 }
 pub(crate) fn before_jump(state: &mut AppState, destination: usize) -> usize {
@@ -177,8 +180,7 @@ pub(crate) fn before_jump(state: &mut AppState, destination: usize) -> usize {
             .queue
             .selection_anchor
             .and_then(|index| index.checked_sub(destination));
-        state.queue.original.clear();
-        state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
+        state.queue.shuffle = crate::app::state::QueueShuffle::Original;
         invalidate_playback_undo(state);
         return 0;
     }
@@ -217,7 +219,7 @@ fn remove_selected(state: &mut AppState, selected: &BTreeSet<usize>) -> Removal 
         .queue_index
         .saturating_sub(selected.range(..state.list_state.queue_index).count())
         .min(remaining.saturating_sub(1));
-    state.queue.original.clear();
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
     if removed_playback {
         Removal::RemovedPlayback
     } else {

@@ -113,10 +113,10 @@ fn live_catalog_responsiveness() {
         }
     }
     let profile = PathBuf::from(
-        std::env::var_os("TEXTAMP_CARGO_TEST_PROFILE")
+        std::env::var_os("PRESA_CARGO_TEST_PROFILE")
             .expect("run through Cargo's isolated test runner"),
     );
-    let paths = crate::config::XdgPaths::new("textamp");
+    let paths = crate::config::XdgPaths::new("presa");
     assert!(
         paths.config_dir.starts_with(&profile)
             && paths.data_dir.starts_with(&profile)

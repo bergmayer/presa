@@ -1,9 +1,11 @@
 # macOS desktop frontend
 
-The desktop-enabled `textamp` executable uses GPUI with GPUI Kit 0.9.0 for
+The desktop-enabled `presa` executable uses GPUI 0.3.0 with GPUI Kit 0.13.0 for
 Graphical mode and the existing Ratatui frontend inside libghostty-vt for Text
 mode. `--terminal` runs that TUI in the invoking shell. The default non-desktop
 Cargo build remains the standalone TUI.
+
+The desktop build uses Rust 1.100.1. Cargo resolves GPUI from the official crates.io release. Kit is pinned to its upstream migration commit, and Presa carries its dialog, menu and keyboard changes in the vendored component crate. [GPUI repository](https://github.com/zed-industries/gpui) · [Kit revision](https://github.com/longbridge/gpui-kit/commit/38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f)
 
 ## Ownership
 
@@ -51,9 +53,8 @@ through the hierarchy. Enter opens the selected item like Right Arrow; Command-E
 and the following tracks. Double-click plays. Context menus target the clicked
 item and preserve an existing multi-selection when applicable.
 
-A column with at least 128 displayed catalog items has an alphabet picker beside the list or grid. Filtering, sorting and shuffling update its destinations. The scrollbar stays visible while the main list overflows. Alphabet jumps center the matching row or grid band and keep focus in the current column. Return or a click on an item opens it. Reverse alphabetical order reverses the rail.
-Letter keys jump by initial; Shift-letter uses the second letter within the
-current initial. A Kit text field above the list provides filtering and is
+A column with at least 128 displayed catalog items has an alphabet picker beside the list or grid. Filtering, sorting and shuffling update its destinations. The scrollbar stays visible while the main list overflows. Alphabet jumps highlight and center the matching row or grid band in the current column. Return or a click on an item opens it. Reverse alphabetical order reverses the rail.
+Letter keys jump by initial. Shift-letter jumps to the first displayed name with that second letter within the highlighted initial’s range. A Kit text field above the list provides filtering and is
 shown by clicking the column title or by focusing the filter. Filtering applies
 only to its owning column; child columns remain navigable.
 
@@ -99,7 +100,7 @@ bars, with a separate scale and space above the correlation indicator.
 Settings is available from the application menu and Command-comma in an overlay. Saving credentials does not activate a library or alter
 playback. The command palette opens from the Command-symbol toolbar
 button, keyboard shortcut or colon outside a text field; Escape dismisses it
-immediately, including when a query is present. The unfiltered palette shows available recent commands, selection-specific commands, and the shared menu groups. Settings, Switch Library, and Refresh Library appear in Textamp. Right-click menus retain the same selected-item actions.
+immediately, including when a query is present. The unfiltered palette shows available recent commands, selection-specific commands, and the shared menu groups. Settings, Switch Library, and Refresh Library appear in Presa. Right-click menus retain the same selected-item actions.
 
 The palette follows [Zed's command palette](https://github.com/zed-industries/zed/blob/main/crates/command_palette/src/command_palette.rs)
 and [picker layout](https://github.com/zed-industries/zed/blob/main/crates/picker/src/render.rs):
@@ -111,7 +112,7 @@ filter only matches substrings, so the application supplies fuzzy-ranked items
 through its unfiltered command API. Fuzzy match ranges use styled text inside
 Kit's interactive rows because Kit Label's match highlighting accepts contiguous
 strings. The temporary picker sizes to its results. It uses the existing fuzzy matcher rather
-than importing Zed's workspace-specific picker. Textamp has no keymap editor, so
+than importing Zed's workspace-specific picker. Presa has no keymap editor, so
 it does not present Zed's Add/Change Keybinding action. Temporary dialogs retain Kit's focus restoration and dismissal ownership.
 
 ## Runtime and verification
@@ -129,7 +130,7 @@ artwork rows; clearing artwork cancels that work and fences pending writes. Artw
 retain library scope. Passive requests while disconnected wait for activation;
 explicit operations explain whether a library is connecting or must be selected.
 
-Build with `cargo build --release --features desktop --bin textamp`.
+Build with `cargo build --release --features desktop --bin presa`.
 `packaging/macos-desktop/build.sh --preview` packages the incremental development
 build as a separate Preview app with isolated configuration and caches. It reuses
 the `desktop-tests` feature graph; add `--release` for an optimized Preview. `--no-audio` disables native audio output.
@@ -147,15 +148,15 @@ divider dragging, and a library viewport that fills
 its allocated space. Run with isolated XDG directories.
 The ignored actor test `actor_sidebar_destinations_load_during_slow_similarity_requests`
 uses the loopback catalog fixture with `--sonic --sonic-delay 3`, an isolated
-fixture account configuration, and `TEXTAMP_ACTOR_FIXTURE_URL` set to its loopback
+fixture account configuration, and `PRESA_ACTOR_FIXTURE_URL` set to its loopback
 URL. It verifies sidebar destinations remain responsive during background work.
 The GUI/TUI playback transition test uses that catalog, zero fixture playback volume,
-and an explicit native-audio opt-in through `TEXTAMP_TEST_NATIVE_AUDIO=1`.
+and an explicit native-audio opt-in through `PRESA_TEST_NATIVE_AUDIO=1`.
 
 ## macOS design conformance
 
 The GUI's visual target is the standard SwiftUI experience on the supported
-macOS release, using GPUI Kit 0.9.0 controls where they can satisfy that target.
+macOS release, using GPUI Kit 0.13.0 controls where they can satisfy that target.
 Using Kit does not make an interface native by itself. The application supports
 macOS 15 and later; materials and control geometry need appropriate availability
 handling rather than a single painted approximation of a particular OS release.
@@ -194,10 +195,10 @@ The main window hosts library browsing, playback and Settings.
 | Libraries and connection editor | One account row per Navidrome connection; folders are scopes, not separate accounts. Masked credential Inputs, Form/Field, one Save Connection action and Cancel. | Show included folder names. Editing or saving never switches the active source or playback. Use a native folder chooser with a displayed path for local libraries; typed paths may remain as an additional keyboard option. Place advanced analysis fields in a disclosure group. |
 | Artwork, Audio, Sidebar and Search settings | Radio groups/pop-up pickers for one-of-many settings; checkboxes for independent flags. | Show current values without requiring repeated clicks. Keep rendering controls with artwork, streaming quality with audio and discovery-service flags with search. Audio routing remains macOS-owned. |
 | Cache & Scanning | Grouped per-library metadata/artwork/analysis information, standard progress and command buttons. | Separate Scan/Refresh, Cancel Scan and Clear operations; show task state beside the relevant scope. Use determinate progress only when a real total exists. Destructive labels and confirmations identify exactly which cache is affected. |
-| About | Reusable branding content in Settings About; expose it from the app menu through a standard About presentation. | Original ANSI logo, Textamp name and version, then concise product information. Four clicks on the ANSI artwork open the activity log. The artwork also accepts keyboard activation. |
+| About | Reusable branding content in Settings About; expose it from the app menu through a standard About presentation. | Original ANSI logo, Presa name and version, then concise product information. Four clicks on the ANSI artwork open the activity log. The artwork also accepts keyboard activation. |
 | View Options | Fixed Kit dialog; labeled sort radio group, direction control, independent checkboxes. | Keep one stable footprint. Date Added is available for Recently Added and restores the provider's original newest-first ordering; Oldest First reverses it. Album columns offer Grid or List. Single-album pages keep tracks in release order. Other track columns offer artwork visibility, and playlist and download track lists can be grouped by album. Changes are immediate; no Apply/Save footer is needed. |
 | Library chooser | A compact picker for saved libraries. | Each Navidrome account has one row. Click and keyboard activation open its complete catalog. |
-| Search | Temporary dialog, Kit search field/scope selector, ListItem results and an adjacent inspector. | Keep the query and scope visible, stable window dimensions, and explicit loading, empty and failure states. Selection opens information; playback remains an explicit action. |
+| Search | Temporary dialog, Kit search field, ListItem results and an adjacent inspector. | Keep the query visible, stable window dimensions, and explicit loading, empty and failure states. Selection opens information; playback remains an explicit action. |
 | Artist/Album/Track Info | Selected-item inspector using borderless DescriptionList, artwork and relevant controls. | Album Info is an explicit entry in album track columns. Link metadata to the library, with visible keyboard focus as well as hover affordances. Use aligned label/value columns, square artwork and adequate separation. |
 | Biography, lyrics, text readers and Help | Kit dialogs; selectable Kit TextView and structured help content. | Use content titles, readable line lengths, normal copy/select behavior, a scrollbar when content overflows and platform close controls. Keep source/external links separate from playback controls. |
 | Artist Mix | The Radio detail pane with a search Input and checkbox artist list, limited to 12 selected artists. | Show selected artists and a distinct Start Radio action. Maintain Cancel and keyboard selection. |
@@ -245,7 +246,7 @@ appearance. Keep artwork and visualizer color independent from control tint.
 | Settings category sidebar | Libraries, Appearance, Behavior, Sidebar, Caches and About share one category sidebar. This does not justify non-Mac controls, title behavior or competing focus state. |
 | Command palette and Command-symbol toolbar button | Power-user discovery complements the native menus. It cannot be the only GUI for settings, radio controls or ordinary task commands. |
 | Music-specific artwork, meters and visualizers | No stock Kit widget represents these domain displays. Keep them custom, with truthful scales, accessible descriptions and responsive layout. |
-| ANSI About artwork and the Terminal Note app icon | They identify the application. Retain standard Mac text and controls around them; expose an accessible logo description. |
+| ANSI About artwork and the Segno app icon | They identify the application. Retain standard Mac text and controls around them; expose an accessible logo description. |
 | Unfilled native-material or SF Symbol capability | A specific renderer/platform limitation may justify a semantic opaque surface or a matching Kit icon. Document the affected feature, and use a small native bridge when it materially restores expected behavior. It is not a blanket exemption for generic web styling. |
 
 ### Native acceptance
@@ -323,55 +324,9 @@ node; no custom stepper or framework fork is used.
 
 Go to Random Album (Discover menu, ⌘⇧R) reveals an album from the active catalog without changing the queue or playback. The TUI exposes the same command with Ctrl+Shift+R. It requires a catalog source; folder libraries retain Play Random Albums. Title-bar breadcrumbs use selected destination names, and the Details pane shares the browser background and header styling.
 
-Search uses Kit Input with a magnifying-glass prefix, built-in clear control, rounded semantic fill and a full-width query field. Journey uses one surface, with both editable endpoints above its inline track search, maximum length, route preview and explicit Play Journey action.
+Search uses Kit Input and one combined ranked results list in both desktop personalities. Down selects results, Enter opens the selection, and Delete removes a selected recent choice.
 
-Library jumps use the shared OpenInLibrary reducer, including related-track selection, random albums and search results. Track destinations select the canonical artist, album and track before opening details. Back restores the prior library view; the six-entry history records jumps, not ordinary browsing. Compilation branches and stale-completion guards apply to these destinations. The macOS icon derives its palette from the active theme and updates the Dock and the writable app bundle’s Finder icon through AppKit, using the shared Terminal Note cell-grid artwork.
-
-The Details pane participates in equal-width layout alongside all visible Miller columns. Track and artist details have their own pane. Album information appears in the track column. The Play button sits below the album title and artist, above the metadata. Temporary dialogs dismiss on title-bar clicks. Held-arrow navigation accelerates after a short delay without issuing intermediate inspection requests. Queue remix icons sit beside shuffle and repeat; Radio station selection uses compact Miller columns in the Radio browser. Search input Return submits the omnibox, and type tabs filter its existing results.
-
-Artist columns pin Compilations directly below All Tracks. All Tracks playback
-uses the same small header play icon as playlists. Settings, Search and Command
-Palette live at the left of the status bar below the panes. The palette icon
-opens the palette. Escape dismisses it. Each browsing column has a clickable title that opens its Kit filter input without truncating the hierarchy.
-
-View Options uses a fixed compact 360 × 340 logical-pixel dialog, a concise
-title, a subdued column-context label and closely spaced stock radio/checkbox
-controls. Its dialog uses the same content with one padding inset.
-
-Journey phases are Choosing, Generating, Ready and Failed. Generation retains the
-workflow, shows progress and supports cancellation. Results are reviewed before
-replacing the queue; stale completions after cancellation are rejected. The TUI
-provides the same preview and playback boundary. Radio uses an icon with a theme-accent active state and a full station browser. Album playback/enqueue and
-artist radio controls occupy the typed Details header. Details takes keyboard
-focus with Right or a click, returns focus with Left, scrolls with Up/Down and
-closes with the standard Close Column command.
-
-Continuous playback is expressed through stations rather than queue-insertion
-modes. Artist/Decade/Sonic stations cover artist, era and evolving sonic streams;
-Stay Close Mix retains
-an explicit seed. The Artist Mix chooser is a single searchable Kit checkbox
-list with selected-name tags and explicit Start/Cancel. Seed-based stations reuse
-the track-finder form without Journey’s count/end-point controls.
-
-The queue control row includes a matching Undo icon beside Clear Queue. It
-restores the latest queue edit and is disabled when no queue snapshot exists;
-the app-wide Undo command and shortcut remain available.
-
-Playback and queue actions use stock Kit icon buttons in Details and collection
-headers. Track actions provide an explicit Option-click alternative for the
-selected track and following tracks; tooltips show that alternative while Option is held. The
-two buttons are Play and Add to Queue (plus). Option-click Play supplies Play Next
-without a duplicate button. Album and playlist actions operate on the complete collection.
-The command palette retains Kit's backdrop so outside presses dismiss
-it without passing through to the underlying toolbar or reopening the palette.
-
-Search uses Kit Input and the small segmented TabBar variant as a search scope
-bar. The empty panel is compact, with a Kit Empty state; results expand its usable
-area. Scope labels use title case. This follows Apple's search-field/scope-bar
-pattern: https://developer.apple.com/design/human-interface-guidelines/search-fields
-
-Settings keeps Kit Settings, SettingPage, SettingGroup and SettingField. Kit 0.9
-adds sidebar children for titled groups, so section headings use read-only Kit
+Settings keeps Kit Settings, SettingPage, SettingGroup and SettingField. Kit adds sidebar children for titled groups, so section headings use read-only Kit
 Label items inside untitled groups. The navigation remains flat while libraries,
 layout, sidebar choices and cache sections retain headings in the content pane.
 
@@ -382,7 +337,7 @@ radio navigation also remains in the sidebar, palette and native menu.
 
 The Mac queue and Library sidebars open independently and both default to 280 points. The transport’s up chevron opens Now Playing. Its down chevron sits directly above that control, along the right edge of the player. The queue stays in place while Now Playing opens or closes. Opening Now Playing preserves the Library sidebar’s width and expanded or collapsed state. An expanded sidebar keeps the focused library column or the root destinations, according to the current selection. Back (⌘[) moves up one level. The Library sidebar expands in place from its icon strip, moving the player to the right. Selecting a destination replaces the sidebar rows with a single browsing column in the same space. Radio categories such as Decade Mix fill the sidebar when opened. Back returns through the column hierarchy to the sidebar. The queue stays anchored on the right. Dismissing Now Playing restores the full column layout at the current destination. Reduce Motion disables
 both transitions. The queue list uses the shared playback occurrence
-identity, including duplicate tracks. The queue button uses the standard list icon.
+identity, including duplicate tracks. Library, Playing Next and History use monochrome outlined and filled icons for their closed and open states.
 The main window uses a 72-point transport and a 20-point status bar. Queue Tools and Queue Type sit at the bottom of the right sidebar. Active
 queue modes remain highlighted; tool toggles are checked inside the menu. The default Queue width is 280
 points; its divider remains adjustable.
@@ -457,7 +412,7 @@ new search is pending; matching results replace the child listing. Its prompt
 has a Search action and no separate History button. The history itself restores
 saved results from the active library.
 
-The visualizer selector uses content-sized, horizontally scrollable Kit segmented tabs without an overflow menu. The transport opens Lyrics, Visualizer, Track Info and Similar Tracks in separate Mac windows. Selecting an open tool brings its window forward. The album toolbar places Favorite after the queue actions. A complete album download shows a checkmark that opens a menu with Remove Download. The expanded player retains its resizable visualizer and can show album notes and artist biographies. Clicking transport metadata opens Now Playing. Clicking playback artwork in either Mac presentation switches the window to a compact artwork layout with playback controls and a scrubber along its bottom edge. Clicking the artwork again restores the previous window size and view.
+The visualizer selector uses content-sized, horizontally scrollable Kit segmented tabs without an overflow menu. On the right of the transport, the volume slider and track-actions menu form the upper row and Favorite, Lyrics, Track Info and Similar Tracks sit on the row beneath. The transport opens each of them inside the main window, as a Kit dialog like Search. Pressing the button of an open tool leaves its dialog in place. The album toolbar places Favorite after the queue actions. A complete album download shows a checkmark that opens a menu with Remove Download. The expanded player retains its resizable visualizer and can show album notes and artist biographies. Clicking transport metadata opens Now Playing. Clicking playback artwork in either Mac presentation switches the window to a compact artwork layout with playback controls and a scrubber along its bottom edge. Clicking the artwork again restores the previous window size and view.
 A continuous top separator frames the collapsed transport and Up Next together.
 
 ## Player layout rationale
@@ -503,16 +458,17 @@ do not affect grouping, navigation, caching or available commands.
 System appearance uses Kit's system-appearance synchronization with AppKit semantic
 colors and accent. Window appearance and activation changes refresh those colors;
 named palettes remain explicit alternatives. The System icon follows the system light or dark appearance. The terminal System palette uses terminal defaults.
-Artist View Options includes a shared, saved Show compilation-only artists checkbox.
+Artist View Options includes a shared, saved Exclude compilation-only and guest artists checkbox.
 A hidden artist reached by an explicit name jump remains selected in the normal
 artist column, with muted italic lettering rather than a disabled control. Turning
-the option on makes these artists ordinary entries. Both frontends share this policy.
+the option off includes them in the artist list. Artists with an ordinary album of their own stay visible in either setting. Both frontends share this policy.
+Artwork Size changes album covers in lists and grids. Navigation rows and artist portraits retain their own sizes, and the Similar Artists grid fits its columns to the available width.
 The queue reveal uses Kit's critically damped spring, retains the preferred panel
 width during animation, and combines a short upward motion with a fade. Reduce Motion
 still disables travel. During accelerated arrow navigation the focused row's visible
 highlight is suppressed until key release; the actual selection remains available
 to commands and accessibility.
-The bottom toolbar has a pressed-state sidebar toggle and an inset item count.
+The Library, Playing Next and Listening History buttons use outline icons when closed. Opening a pane fills the sidebar strip, play triangle or clock face. Keyboard focus has its own indicator.
 Click a sidebar group name to open its destinations in a column. Groups with 1–512 items, including Playlists, have an arrow to expand or collapse them inline. Radio and nested destinations use columns.
 View Options uses a fixed 540 by 300 point window with a two-column control grid.
 Its controls also appear in View's Sort and View Options submenus with current
@@ -584,7 +540,7 @@ clears the filter, restores the title, and returns keyboard focus to browsing.
 Search presents one results list. Opening a result navigates to the shared library
 detail destination and restores ancestor selection. Local bundles use an available Apple development
 certificate to keep macOS privacy authorization stable across builds;
-`TEXTAMP_CODESIGN_IDENTITY` selects an explicit signing identity.
+`PRESA_CODESIGN_IDENTITY` selects an explicit signing identity.
 
 The terminal right rail keeps Next and History above Settings, Search, Commands, and Radio, with Queue Type, Queue Tools, and Clear below. History rows support replay, Play Next, and Track Details in both desktop presentations. Its column title is the inline filter entry point; the title and header actions have a keyboard cursor as well as pointer targets. Content columns share available width equally and overflow horizontally below the terminal minimum width. The left sidebar remains fixed. Terminal transport controls use a five-row arrangement with centered metadata, a scrubber and elapsed/remaining time; notifications occupy the fixed bottom-right footer. External terminal image protocols use character rendering beneath modals and palettes; embedded Text retains images and clips their Unicode placements around overlays.
 
@@ -634,7 +590,7 @@ Named palettes and track-card colors come from `app::theme_palette`, shared with
 the terminal adapter. Both frontends offer artwork rendering choices. Artwork
 visibility is shared by column type within each library.
 
-The pinned GPUI Kit 0.9.0 facade and gpui-component 0.9.0 expose inputs, lists,
+The pinned GPUI Kit 0.13.0 facade and gpui-component 0.13.0 expose inputs, lists,
 scrollbars and native window composition, but no VT terminal surface or Kitty
 image placement renderer. Embedded Text mode therefore requires custom cell and
 image painting from libghostty-vt render state; surrounding native controls and
@@ -652,7 +608,7 @@ The host reads render-state rows, dirty flags, grapheme clusters, styles, cursor
 and Kitty placements. It decodes PNG images and draws cached textures separately
 from cell backgrounds and text. Unicode box rules and block graphics use continuous cell geometry, including
 scrollbar thumbs and fractional artwork cells.
-Kit 0.9.0 provides no terminal surface, so this drawing and native event adapter
+Kit 0.13.0 provides no terminal surface, so this drawing and native event adapter
 are custom; surrounding window controls and native menus retain Kit.
 
 The pinned Kit source has two narrow extensions: Settings selection feedback,

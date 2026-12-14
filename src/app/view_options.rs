@@ -66,16 +66,11 @@ pub struct Choice {
     pub checked: bool,
 }
 
-/// Terminal controls open directly at the same path as the native View menu.
-pub fn open_for_input(state: &mut AppState) -> Vec<super::Action> {
-    if state.desktop_frontend {
-        return vec![super::action::SearchAction::OpenSortPopup.into()];
-    }
-    state.palette.player_context = false;
-    super::command_palette::run(
-        PaletteCommandKind::OpenCommandGroup(vec!["View".into(), "View Options".into()]),
-        state,
-    )
+pub const WINDOW_WIDTH: f32 = 540.;
+pub const WINDOW_HEIGHT: f32 = 420.;
+
+pub fn open_for_input() -> Vec<super::Action> {
+    vec![super::action::SearchAction::OpenSortPopup.into()]
 }
 
 pub fn for_column(state: &AppState, index: usize) -> Option<SortPopupState> {
@@ -93,11 +88,43 @@ pub fn for_column(state: &AppState, index: usize) -> Option<SortPopupState> {
         popup.rebuild_options(column.sort_mode);
     }
     popup.artist_compilation = column.compilation_artist.is_some();
-    popup.compilation_album = popup.artist_compilation && column.has_album_details();
     if popup.artist_compilation {
         popup.rebuild_options(column.sort_mode);
     }
     Some(popup)
+}
+
+pub const REFRESH_ARTIST_LABEL: &str = "Refresh from Server";
+
+pub fn artist_refresh(state: &AppState, index: usize) -> Option<Action> {
+    state.sources.active.navidrome()?;
+    if state.downloads.is_offline()
+        || !matches!(
+            state.library.catalog_loading,
+            super::catalog_loading::State::Ready
+        )
+    {
+        return None;
+    }
+    let column = state.browse_nav()?.columns.get(index)?;
+    let (key, name) = column.items.iter().find_map(|item| match item {
+        BrowseItem::AllTracks {
+            scope:
+                AllTracksScope::Artist {
+                    artist_key,
+                    artist_name,
+                },
+            ..
+        } => Some((artist_key, artist_name)),
+        _ => None,
+    })?;
+    Some(
+        super::sources::navidrome::NavAction::RefreshArtist {
+            key: key.clone(),
+            name: name.clone(),
+        }
+        .into(),
+    )
 }
 
 pub(crate) fn command_option(command: &PaletteCommandKind) -> Option<SortPopupOption> {
@@ -403,7 +430,9 @@ pub fn choices(state: &AppState, popup: &SortPopupState) -> Vec<Choice> {
                 SortPopupOption::AlbumList => "List",
                 SortPopupOption::GroupByAlbum => "Group by album",
                 SortPopupOption::ShowAllArtists => "Show All Artists",
-                SortPopupOption::CompilationOnlyArtists => "Show compilation-only artists",
+                SortPopupOption::CompilationOnlyArtists => {
+                    "Exclude compilation-only and guest artists"
+                }
             };
             let kind = if matches!(
                 id,
@@ -434,7 +463,7 @@ pub fn choices(state: &AppState, popup: &SortPopupState) -> Vec<Choice> {
 pub fn is_checked(state: &AppState, index: Option<usize>, id: SortPopupOption) -> bool {
     let column = index.and_then(|index| state.browse_nav()?.columns.get(index));
     match id {
-        SortPopupOption::CompilationOnlyArtists => state.show_compilation_only_artists,
+        SortPopupOption::CompilationOnlyArtists => !state.show_compilation_only_artists,
         SortPopupOption::ShowAllArtists => column.is_some_and(|c| c.show_all_artists),
         SortPopupOption::AlbumGrid | SortPopupOption::AlbumList => {
             let grid = index
@@ -759,6 +788,7 @@ pub fn library_grid(state: &AppState, index: usize) -> bool {
 pub fn artwork_size(state: &AppState, index: usize) -> u8 {
     state
         .column_options_type(index)
+        .filter(|kind| kind.is_album())
         .and_then(|kind| {
             state
                 .column_artwork_sizes
@@ -770,7 +800,9 @@ pub fn artwork_size(state: &AppState, index: usize) -> u8 {
 }
 
 pub fn artwork_size_action(state: &AppState, index: usize, size: u8) -> Option<super::Action> {
-    let kind = state.column_options_type(index)?;
+    let kind = state
+        .column_options_type(index)
+        .filter(|kind| kind.is_album())?;
     Some(super::action::SettingsAction::SetColumnArtworkSize { kind, size }.into())
 }
 
@@ -815,7 +847,9 @@ pub fn set_layout(state: &AppState, index: usize, grid: bool) -> super::Action {
 }
 
 pub fn artwork_size_available(state: &AppState, index: usize) -> bool {
-    state.column_options_type(index).is_some()
+    state
+        .column_options_type(index)
+        .is_some_and(SortColumnType::is_album)
         && state
             .browse_nav()
             .and_then(|nav| nav.columns.get(index))
@@ -846,10 +880,9 @@ fn refresh_compilation_tracks(column: &mut BrowseColumn) {
             column.show_all_artists
                 || column.artist_track_keys.as_ref().map_or_else(
                     || {
-                        crate::services::compilations::credited_to_album_artist(
-                            track.track_artist(),
-                            &artist,
-                        )
+                        crate::services::compilations::recording_credits(track).any(|credit| {
+                            crate::services::compilations::credited_to_album_artist(credit, &artist)
+                        })
                     },
                     |keys| keys.contains(&track.rating_key),
                 )
@@ -976,11 +1009,19 @@ pub fn wrapped_caption(caption: &str, width: usize) -> std::borrow::Cow<'_, str>
 
 pub const MAX_GRID_ARTWORK_SIZE: u8 = 8;
 
-pub fn terminal_grid_columns(width: u16) -> usize {
-    terminal_album_grid_columns(width, 0)
+pub const GRID_COVER_POINTS: f32 = 72.;
+
+pub fn cover_points(grid: bool, size: u8) -> f32 {
+    let base = if grid { GRID_COVER_POINTS } else { 48. };
+    base + 16. * f32::from(size.min(MAX_GRID_ARTWORK_SIZE))
 }
 
-pub fn terminal_album_grid_columns(width: u16, size: u8) -> usize {
-    let minimum = if size == 0 && width >= 12 { 2 } else { 1 };
-    usize::from((width / (24 + 6 * u16::from(size))).clamp(minimum, 8))
+pub fn artwork_grid_columns(width_points: f32, size: u8) -> usize {
+    let minimum = if size == 0 { 2 } else { 1 };
+    ((width_points / (64. + cover_points(true, size))) as usize).max(minimum)
+}
+
+pub fn terminal_grid_columns(width: u16) -> usize {
+    // The recommendation grid uses fixed portrait tiles.
+    usize::from((width / 24).clamp(if width >= 12 { 2 } else { 1 }, 8))
 }

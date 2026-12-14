@@ -1,13 +1,11 @@
-//! Configuration management for textamp.
+//! Configuration management for presa.
 //!
 //! Handles XDG-compliant paths and TOML configuration loading.
 
 pub mod settings;
 mod xdg;
 
-pub use settings::{
-    AlbumLayout, Config, DatedAlbumSort, DeviceSync, GeneralConfig, PlaybackConfig, UiConfig,
-};
+pub use settings::{AlbumLayout, Config, DatedAlbumSort, DeviceSync, PlaybackConfig, UiConfig};
 pub use xdg::XdgPaths;
 
 use anyhow::{Result, anyhow};
@@ -18,7 +16,7 @@ use std::path::PathBuf;
 /// Validates configuration values after loading and replaces
 /// invalid values with defaults. Malformed files return an error and remain unchanged.
 pub fn load_config() -> Result<Config> {
-    let paths = XdgPaths::new("textamp");
+    let paths = XdgPaths::new("presa");
     paths.ensure_dirs()?;
 
     let config_path = paths.config_file();
@@ -58,6 +56,12 @@ pub fn load_config() -> Result<Config> {
         return Err(anyhow!("The default Navidrome account is not configured"));
     }
     migrated |= canonicalize_navidrome(&mut config)?;
+    for recent in config.recent_search_results.values_mut() {
+        if recent.len() > crate::app::library_details::RECENT_SEARCH_LIMIT {
+            recent.truncate(crate::app::library_details::RECENT_SEARCH_LIMIT);
+            migrated = true;
+        }
+    }
     if migrated {
         save_config(&config)?;
         tracing::info!("Migrated saved library selections and discontinued transports");
@@ -155,7 +159,7 @@ pub fn canonicalize_navidrome(config: &mut Config) -> Result<bool> {
                         merged.push(item);
                     }
                 }
-                merged.truncate(12);
+                merged.truncate(crate::app::library_details::RECENT_SEARCH_LIMIT);
                 changed = true;
             }
             if let Some(destination) = config.ui.last_playlist_destinations.remove(&old) {
@@ -211,21 +215,11 @@ fn validate_config(config: &mut Config) {
     if !(0.0..=1.0).contains(&config.playback.default_volume) {
         config.playback.default_volume = 0.8;
     }
-
-    // Buffer size must be positive
-    if config.playback.buffer_size_kb == 0 {
-        config.playback.buffer_size_kb = 1024;
-    }
-
-    // Album art size must be reasonable
-    if config.ui.album_art_size == 0 || config.ui.album_art_size > 200 {
-        config.ui.album_art_size = 40;
-    }
 }
 
 /// Get the path to the config file.
 pub fn config_path() -> PathBuf {
-    XdgPaths::new("textamp").config_file()
+    XdgPaths::new("presa").config_file()
 }
 
 /// Save configuration to XDG config directory.
@@ -233,25 +227,32 @@ pub fn config_path() -> PathBuf {
 /// Uses atomic write pattern: writes to temp file first, then renames.
 /// This prevents data corruption if the app crashes during write.
 pub fn save_config(config: &Config) -> Result<()> {
-    let paths = XdgPaths::new("textamp");
+    save_config_revision(config, next_save_revision())
+}
+
+static SAVE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LAST_SAVE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+pub(crate) fn next_save_revision() -> u64 {
+    SAVE_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn save_config_revision(config: &Config, revision: u64) -> Result<()> {
+    use std::io::Write;
+    let mut last = LAST_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if revision < *last {
+        return Ok(());
+    }
+    *last = revision;
+    let paths = XdgPaths::new("presa");
     paths.ensure_dirs()?;
-
-    let config_file = paths.config_file();
-    let toml_str = toml::to_string(config)?;
-
-    // Write to temp file in the same directory (ensures same filesystem for rename)
-    let temp_file = config_file.with_extension("toml.tmp");
-
-    std::fs::write(&temp_file, &toml_str)
-        .map_err(|e| anyhow!("Failed to write temp config file: {}", e))?;
-
-    // Atomic rename
-    std::fs::rename(&temp_file, &config_file).map_err(|e| {
-        // Clean up temp file on failure
-        let _ = std::fs::remove_file(&temp_file);
-        anyhow!("Failed to save config: {}", e)
-    })?;
-
+    let contents = toml::to_string(config)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&paths.config_dir)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.persist(paths.config_file())
+        .map_err(|error| anyhow!("Failed to save config: {}", error.error))?;
     Ok(())
 }
 

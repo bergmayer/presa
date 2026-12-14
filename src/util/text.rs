@@ -4,7 +4,7 @@
 ///
 /// # Examples
 /// ```
-/// use textamp::util::format_duration;
+/// use presa::util::format_duration;
 /// assert_eq!(format_duration(62000), "1:02");
 /// assert_eq!(format_duration(3661000), "1:01:01");
 /// ```
@@ -25,7 +25,7 @@ pub fn format_duration(ms: u64) -> String {
 ///
 /// # Examples
 /// ```
-/// use textamp::util::format_bytes;
+/// use presa::util::format_bytes;
 /// assert_eq!(format_bytes(1024), "1.0 KB");
 /// assert_eq!(format_bytes(1536000), "1.5 MB");
 /// ```
@@ -194,7 +194,7 @@ pub fn force_text_presentation(s: &str) -> String {
 ///
 /// # Examples
 /// ```
-/// use textamp::util::truncate_middle;
+/// use presa::util::truncate_middle;
 /// assert_eq!(truncate_middle("ExtremelyLongFileName_2024.png", 20), "ExtremelyL…_2024.png");
 /// assert_eq!(truncate_middle("short", 20), "short");
 /// ```

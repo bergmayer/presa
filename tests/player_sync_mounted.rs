@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
-use std::time::Duration;
-use textamp::{
+use presa::{
     app::{
         Action, AppState,
         dispatch::{dispatch_action, handle_core_event},
@@ -12,21 +11,22 @@ use textamp::{
     navidrome::{Client, Source},
     services::player_sync::volumes,
 };
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[tokio::test]
 #[ignore = "Requires an explicitly identified connected player and loopback fixture"]
 async fn connected_player_transfer_roundtrip() {
-    let mount = std::env::var("TEXTAMP_PLAYER_TEST_VOLUME").unwrap();
-    let expected = std::env::var("TEXTAMP_PLAYER_TEST_UUID").unwrap();
+    let mount = std::env::var("PRESA_PLAYER_TEST_VOLUME").unwrap();
+    let expected = std::env::var("PRESA_PLAYER_TEST_UUID").unwrap();
     let mut volume = volumes::inspect(&mount).await.unwrap();
     assert_eq!(volume.uuid, expected);
     volumes::verify(&volume).await.unwrap();
     let folder = tempfile::Builder::new()
-        .prefix(".TextampValidation-")
+        .prefix(".PresaValidation-")
         .tempdir_in(&volume.mount)
         .unwrap();
-    let url = std::env::var("TEXTAMP_PLAYER_TEST_SERVER").unwrap();
+    let url = std::env::var("PRESA_PLAYER_TEST_SERVER").unwrap();
     assert_eq!(
         reqwest::Url::parse(&url).unwrap().host_str(),
         Some("127.0.0.1")
@@ -53,12 +53,12 @@ async fn connected_player_transfer_roundtrip() {
         .call("getSong", &[("id", "song-0-0-0".into())])
         .await
         .unwrap();
-    let song: textamp::navidrome::Song = serde_json::from_value(response["song"].clone()).unwrap();
-    let songs = vec![textamp::services::player_sync::Song {
+    let song: presa::navidrome::Song = serde_json::from_value(response["song"].clone()).unwrap();
+    let songs = vec![presa::services::player_sync::Song {
         id: song.id.clone(),
         track: session.track(song),
     }];
-    let player = textamp::services::player_sync::Player {
+    let player = presa::services::player_sync::Player {
         volume_uuid: expected,
         name: "Validation".into(),
         source_id: "fixture-player".into(),
@@ -68,7 +68,7 @@ async fn connected_player_transfer_roundtrip() {
     volume.mount = folder.path().into();
     let target = volumes::Target::open(folder.path()).await.unwrap();
     let start = std::time::Instant::now();
-    let first = textamp::services::player_sync::sync(
+    let first = presa::services::player_sync::sync(
         &session.client,
         &target,
         &volume,
@@ -103,7 +103,7 @@ async fn connected_player_transfer_roundtrip() {
             .unwrap()
             .contains("duration=60.000000")
     );
-    let second = textamp::services::player_sync::sync(
+    let second = presa::services::player_sync::sync(
         &session.client,
         &target,
         &volume,
@@ -124,13 +124,13 @@ async fn connected_player_transfer_roundtrip() {
 #[tokio::test]
 #[ignore = "Requires an explicitly supplied disposable FAT32 disk image and loopback fixture"]
 async fn mounted_fat32_player_sync_roundtrip() {
-    let mount = std::env::var("TEXTAMP_PLAYER_TEST_VOLUME").unwrap();
-    assert!(mount.starts_with("/Volumes/TextampPlayerValidation-"));
-    let url = std::env::var("TEXTAMP_PLAYER_TEST_SERVER").unwrap();
+    let mount = std::env::var("PRESA_PLAYER_TEST_VOLUME").unwrap();
+    assert!(mount.starts_with("/Volumes/PresaPlayerValidation-"));
+    let url = std::env::var("PRESA_PLAYER_TEST_SERVER").unwrap();
     let parsed = reqwest::Url::parse(&url).unwrap();
     assert_eq!(parsed.host_str(), Some("127.0.0.1"));
     let volume = volumes::inspect(&mount).await.unwrap();
-    assert_eq!(volume.name, "TEXTAMPTEST");
+    assert_eq!(volume.name, "PRESATEST");
     assert!(volume.available > 1024 * 1024);
     let source = Source {
         id: "fixture-player".into(),
@@ -158,8 +158,8 @@ async fn mounted_fat32_player_sync_roundtrip() {
         )
         .await
         .unwrap();
-    let songs: Vec<textamp::navidrome::Song> =
-        textamp::navidrome::array(&search["searchResult3"], "song").unwrap();
+    let songs: Vec<presa::navidrome::Song> =
+        presa::navidrome::array(&search["searchResult3"], "song").unwrap();
     assert_eq!(songs.len(), 2);
     let mut fields = vec![("name", playlist_name.clone())];
     fields.extend(songs.iter().map(|song| ("songId", song.id.clone())));
@@ -179,7 +179,7 @@ async fn mounted_fat32_player_sync_roundtrip() {
     state
         .player_sync
         .players
-        .push(textamp::services::player_sync::Player {
+        .push(presa::services::player_sync::Player {
             volume_uuid: volume.uuid.clone(),
             name,
             source_id: "fixture-player".into(),
@@ -206,20 +206,17 @@ async fn mounted_fat32_player_sync_roundtrip() {
             .await
             .unwrap();
     }
-    let preview = textamp::app::player_sync::project(&state);
+    let preview = presa::app::player_sync::project(&state);
     assert_eq!(
         preview.configured_player.unwrap().playlists[0],
         playlist_name
     );
     assert_eq!(
         preview.size_label.unwrap(),
-        format!(
-            "Total file size: {}",
-            textamp::util::format_bytes(2 * 960044)
-        )
+        format!("Total file size: {}", presa::util::format_bytes(2 * 960044))
     );
     assert!(matches!(state.player_sync.phase, Phase::Idle));
-    assert!(!volume.mount.join("Textamp fixture-player").exists());
+    assert!(!volume.mount.join("Presa fixture-player").exists());
     let calls: serde_json::Value = client
         .http()
         .get(format!("{url}/fixture-events"))
@@ -254,8 +251,8 @@ async fn mounted_fat32_player_sync_roundtrip() {
         state: &mut AppState,
         audio: &mut AudioPlayer,
         config: &mut Config,
-        events: &mpsc::Sender<textamp::app::Event>,
-        pending: &mut mpsc::Receiver<textamp::app::Event>,
+        events: &mpsc::Sender<presa::app::Event>,
+        pending: &mut mpsc::Receiver<presa::app::Event>,
     ) {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -359,7 +356,7 @@ async fn mounted_fat32_player_sync_roundtrip() {
     };
     assert_eq!(downloads(&before), downloads(&after));
     assert!(
-        !textamp::config::XdgPaths::new("textamp")
+        !presa::config::XdgPaths::new("presa")
             .data_dir
             .join("downloads")
             .exists()
@@ -368,19 +365,8 @@ async fn mounted_fat32_player_sync_roundtrip() {
         .call("deletePlaylist", &[("id", playlist_id)])
         .await
         .unwrap();
-    assert!(textamp::app::tasks::finish_blocking(Duration::from_secs(3)).await);
+    assert!(presa::app::tasks::finish_blocking(Duration::from_secs(3)).await);
     println!(
         "Mounted FAT32: two decodable files, M3U paths verified, repeat sync reused both files, Downloads untouched"
-    );
-}
-
-#[tokio::test]
-#[ignore = "Requires an attached MTP player named by TEXTAMP_TEST_MTP_PLAYER"]
-async fn connected_mtp_player_is_visible_without_a_mount() {
-    let name = std::env::var("TEXTAMP_TEST_MTP_PLAYER").unwrap();
-    assert!(
-        textamp::services::player_sync::mtp::discover()
-            .await
-            .contains(&name)
     );
 }

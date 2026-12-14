@@ -148,10 +148,13 @@ pub fn setup_terminal() -> io::Result<TerminalSession> {
 /// This is a single process-wide hook. Library code must not replace it
 /// temporarily; doing so would race panics on other threads.
 pub fn install_panic_hook() {
+    let owner = std::thread::current().id();
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         if !expected_panic_on_this_thread() {
-            restore_stdio_best_effort();
+            if std::thread::current().id() == owner && tokio::task::try_id().is_none() {
+                restore_stdio_best_effort();
+            }
             original_hook(panic_info);
         }
     }));

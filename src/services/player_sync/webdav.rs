@@ -549,7 +549,7 @@ pub async fn review_webdav<F: Future<Output = Result<()>>>(
     for path in removed {
         check_volume(target, &root, &volume.uuid).await?;
         target.remove(&safe_path(&root, &path).await?).await?;
-        tracing::info!(target: "textamp::activity", "Player sync · Removed {}", path.escape_debug());
+        tracing::info!(target: "presa::activity", "Player sync · Removed {}", path.escape_debug());
         manifest.files.remove(&path);
         manifest.listening_tags.remove(&path);
         summary.removed += 1;

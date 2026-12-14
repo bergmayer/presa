@@ -93,7 +93,7 @@ impl super::AppState {
     }
 }
 
-use crate::app::state::{AppState, BrowseCategory, BrowseItem, BrowseNavigationState};
+use crate::app::state::{AppState, BrowseItem, BrowseNavigationState};
 
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub(crate) fn track_subtitle(artist: Option<&str>, duration_ms: u64) -> String {
@@ -131,14 +131,11 @@ pub fn is_two_row_browse_column(
 
     // Album columns in "All Artists" mode
     if first_is_album
-        && (nav
+        && nav
             .columns
             .first()
             .and_then(|c| c.selected_item())
             .is_some_and(|item| matches!(item, BrowseItem::AllArtists))
-            || (state.browse_category == BrowseCategory::Library
-                && state.library.library_sub_mode != crate::app::state::LibrarySubMode::Normal
-                && col_idx == 0))
     {
         return true;
     }
@@ -153,4 +150,30 @@ pub fn is_two_row_browse_column(
     }
 
     false
+}
+
+/// Logical points from the top of the content viewport to a desktop dialog.
+pub const DIALOG_TOP: f32 = 45.;
+
+pub fn search_window_size(query: &str, has_rows: bool) -> (f32, f32) {
+    let height = if has_rows {
+        460.
+    } else if !query.trim().is_empty() {
+        260.
+    } else {
+        220.
+    };
+    (560., height)
+}
+/// Count total selectable items in the current search list.
+pub fn search_result_count(state: &super::AppState) -> usize {
+    if state.search.query.is_empty() {
+        return state.search.recent.len();
+    }
+    let results = match &state.search.results {
+        Some(r) => r,
+        None => return 0,
+    };
+
+    results.total_count()
 }

@@ -201,6 +201,17 @@ pub(crate) fn parse_listing(
         {
             bail!("WebDAV entry leaves the configured origin");
         }
+        if let Some(status) = response.children().find(|node| dav(*node, "status")) {
+            let code = status
+                .text()
+                .and_then(|value| value.split_whitespace().nth(1))
+                .and_then(|value| value.parse::<u16>().ok())
+                .context("Invalid WebDAV resource status")?;
+            anyhow::ensure!(
+                (200..300).contains(&code),
+                "WebDAV resource returned HTTP {code}"
+            );
+        }
         let decoded = urlencoding::decode(url.path())?;
         if decoded.trim_end_matches('/') == request_path.trim_end_matches('/') {
             continue;

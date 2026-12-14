@@ -10,10 +10,10 @@ pub enum Operation {
     Key(KeyCode),
     Actions(Vec<Action>),
     Row(usize),
+    SearchHit(crate::app::library_details::SearchHit),
     ViewOption(SortPopupOption),
     GridArtworkSize(u8),
     RadioSelect { column: usize, key: String },
-    Tab(usize),
     Palette(PaletteCommandKind),
     Confirm { instance: u64, accept: bool },
     AdventureStep(AdventureStep),
@@ -96,6 +96,7 @@ pub struct Surface {
     pub rows: Vec<Item>,
     pub disabled_rows: std::collections::BTreeMap<usize, &'static str>,
     pub buttons: Vec<Item>,
+    pub destructive_button: Option<String>,
     pub primary: Option<String>,
     pub primary_disabled: bool,
     pub tabs: Vec<Item>,
@@ -208,78 +209,43 @@ impl Surface {
         self
     }
 }
-fn result_rows(
-    results: &crate::library::models::SearchResults,
-    tab: SearchTab,
-) -> Vec<(String, String)> {
-    let mut rows = Vec::new();
-    if matches!(tab, SearchTab::Global | SearchTab::Artists) {
-        rows.extend(
-            results
-                .artists
-                .iter()
-                .map(|a| (a.rating_key.clone(), format!("Artist · {}", a.title))),
-        );
-    }
-    if matches!(tab, SearchTab::Global | SearchTab::Albums) {
-        rows.extend(
-            results
-                .albums
-                .iter()
-                .map(|a| (a.rating_key.clone(), format!("Album · {}", a.title))),
-        );
-    }
-    if matches!(tab, SearchTab::Global | SearchTab::Playlists) {
-        rows.extend(
-            results
-                .playlists
-                .iter()
-                .map(|p| (p.rating_key.clone(), format!("Playlist · {}", p.title))),
-        );
-    }
-    if matches!(tab, SearchTab::Global | SearchTab::Genres) {
-        rows.extend(
-            results
-                .genres
-                .iter()
-                .map(|g| (g.key.clone(), format!("Genre · {}", g.title))),
-        );
-    }
-    if matches!(tab, SearchTab::Global | SearchTab::Tracks) {
-        rows.extend(results.tracks.iter().map(|t| {
-            (
-                t.rating_key.clone(),
-                format!(
-                    "{}\nTrack · {} · {}",
-                    t.title,
-                    t.track_artist(),
-                    t.album_name()
+fn result_rows(results: &crate::library::models::SearchResults) -> Vec<(String, String)> {
+    (0..results.total_count())
+        .filter_map(|row| {
+            let (kind, index) =
+                crate::app::handlers::dispatch_search::resolve_global_index(results, row)?;
+            let (key, title) = match kind {
+                SearchTab::Artists => (
+                    &results.artists[index].rating_key,
+                    &results.artists[index].title,
                 ),
-            )
-        }));
-    }
-    if tab == SearchTab::Global && !results.global_order.is_empty() {
-        return results
-            .global_order
-            .iter()
-            .map(|&i| std::mem::take(&mut rows[i]))
-            .collect();
-    }
-    rows
+                SearchTab::Albums => (
+                    &results.albums[index].rating_key,
+                    &results.albums[index].title,
+                ),
+                SearchTab::Playlists => (
+                    &results.playlists[index].rating_key,
+                    &results.playlists[index].title,
+                ),
+                SearchTab::Genres => (&results.genres[index].key, &results.genres[index].title),
+                SearchTab::Tracks => {
+                    let t = &results.tracks[index];
+                    return Some((
+                        t.rating_key.clone(),
+                        format!(
+                            "{}\nTrack · {} · {}",
+                            t.title,
+                            t.track_artist(),
+                            t.album_name()
+                        ),
+                    ));
+                }
+                SearchTab::Global => return None,
+            };
+            Some((key.clone(), format!("{} · {}", kind.result_kind(), title)))
+        })
+        .collect()
 }
-fn tabs(model: &mut Surface, selected: SearchTab) {
-    for (index, tab) in SearchTab::all().iter().enumerate() {
-        model.tabs.push(Item {
-            glyph: None,
-            aliases: vec![],
-            key: tab.name().into(),
-            label: tab.name().into(),
-            selected: *tab == selected,
-            operation: Operation::Tab(index),
-        });
-    }
-}
-
 pub(super) fn radio_surface(state: &AppState) -> Surface {
     let mut model = Surface::new("radio-browser", state, "Radio");
     model.layout = WindowLayout::Browser;
@@ -312,9 +278,6 @@ pub fn project(state: &AppState) -> Option<Surface> {
         );
         m.palette = true;
         m.palette_path = state.palette.path.clone();
-        if !m.palette_path.is_empty() {
-            m.title = format!("Command Palette — {}", m.palette_path.join(" › "));
-        }
         m.query = state.palette.query.clone();
         let entries = crate::app::sources::navidrome::playlist_edit::choices(state)
             .unwrap_or_else(|| crate::app::command_palette::materialize_entries(state));
@@ -353,7 +316,7 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
         Modal::Closed => match state.view {
             View::Search => search(state),
             View::Help => {
-                let mut m = Surface::new("help", state, "Textamp Help");
+                let mut m = Surface::new("help", state, "Presa Help");
                 m.layout = WindowLayout::Reading;
                 m.help = vec![
                     HelpSection {
@@ -374,7 +337,7 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                             ("A–Z", "Go to a name’s first letter."),
                             (
                                 "⇧A–Z",
-                                "Go by the second letter within the current alphabet section.",
+                                "Go to the first name with that second letter within the highlighted initial.",
                             ),
                             ("# / %", "Go to numbers or symbols."),
                             (
@@ -439,12 +402,12 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                             ("⌘,", "Open Settings."),
                             (": / ⇧⌘P", "Open the command palette from any window."),
                             ("Escape", "Dismiss the command palette or active dialog."),
-                            ("F1", "Open Textamp Help."),
+                            ("F1", "Open Presa Help."),
                             ("F5", "Refresh the library."),
                             ("⌘W", "Close the current window."),
                             ("⌘M", "Minimize the current window."),
                             ("⌃⌘F", "Enter or leave native Mac full screen."),
-                            ("⌘Q", "Quit Textamp."),
+                            ("⌘Q", "Quit Presa."),
                             (
                                 "Reset View",
                                 "Restore default pane sizes and library view options.",
@@ -582,12 +545,18 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                 },
             );
             m.primary_button(
-                "Confirm",
+                dialog.on_confirm.label(),
                 Operation::Confirm {
                     instance,
                     accept: true,
                 },
             );
+            if dialog.on_confirm.destructive() {
+                m.destructive_button = Some(dialog.on_confirm.label().into());
+            }
+            if !dialog.selected_yes {
+                m.primary = Some("Cancel".into());
+            }
             m
         }
         Modal::Sort(popup) => {
@@ -621,6 +590,13 @@ pub(super) fn content(state: &AppState) -> Option<Surface> {
                     checked: choice.checked,
                     operation: Operation::ViewOption(choice.id),
                 });
+            }
+            if let Some(action) = crate::app::view_options::artist_refresh(state, popup.column_idx)
+            {
+                m.button(
+                    crate::app::view_options::REFRESH_ARTIST_LABEL,
+                    Operation::Actions(vec![action]),
+                );
             }
             m
         }
@@ -898,7 +874,6 @@ fn search(state: &AppState) -> Surface {
     let mut m = Surface::new("search", state, "Search");
     m.layout = WindowLayout::Browser;
     m.field("Search", &state.search.query, false);
-    tabs(&mut m, state.search.tab);
     if state.search.query.is_empty() {
         for (i, result) in state.search.recent.iter().enumerate() {
             m.row(
@@ -909,16 +884,16 @@ fn search(state: &AppState) -> Surface {
             );
         }
     } else if let Some(results) = &state.search.results {
-        for (i, (key, label)) in result_rows(results, state.search.tab)
-            .into_iter()
-            .enumerate()
-        {
+        for (i, (key, label)) in result_rows(results).into_iter().enumerate() {
             m.row(key, label, i == state.list_state.search_item_index, i);
         }
     }
-    m.loading = state.library_loading
-        || state.library.artists_loading
-        || crate::app::handlers::dispatch_search::search_pending(state);
+    for (index, item) in m.rows.iter_mut().enumerate() {
+        if let Some(hit) = crate::app::library_details::SearchHit::at(state, index) {
+            item.operation = Operation::SearchHit(hit);
+        }
+    }
+    m.loading = crate::app::handlers::dispatch_search::search_pending(state);
     if m.rows.is_empty() && !state.search.query.trim().is_empty() && !m.loading {
         m.text = format!("No results for “{}”", state.search.query);
     }
@@ -1305,17 +1280,6 @@ pub fn apply(
         Operation::AdventureStep(step) => vec![SearchAction::AdventureLauncherSetStep(step).into()],
         Operation::AdventureReverse => vec![SearchAction::AdventureLauncherReverse.into()],
         Operation::AdventureGenerate => vec![SearchAction::AdventureLauncherGenerate.into()],
-        Operation::Tab(index) => {
-            if let Some(tab) = SearchTab::all().get(index) {
-                if let Some(l) = state.popups.adventure_launcher_mut() {
-                    l.search_tab = *tab;
-                    l.item_index = 0;
-                } else {
-                    return vec![SearchAction::SetSearchTab(*tab).into()];
-                }
-            }
-            vec![]
-        }
         Operation::GridArtworkSize(size) => state
             .popups
             .sort()
@@ -1335,6 +1299,17 @@ pub fn apply(
                 return crate::app::handlers::key_input::sort_popup::apply_selected_option(state);
             }
             vec![]
+        }
+        Operation::SearchHit(hit) => {
+            if !state.popups.search_active() && state.view != View::Search {
+                return vec![];
+            }
+            let Some(index) = hit.resolve(state) else {
+                return vec![];
+            };
+            state.list_state.search_item_index = index;
+            state.search.focus = SearchFocus::Results;
+            crate::app::library_details::search_result_actions(state)
         }
         Operation::Row(index) => {
             if state.palette.open {
@@ -1725,7 +1700,10 @@ mod tests {
                     .unwrap();
                 }
                 assert_eq!(
-                    state.queue.sort_mode == crate::app::state::QueueSortMode::Shuffle,
+                    matches!(
+                        state.queue.shuffle,
+                        crate::app::state::QueueShuffle::Queue(_)
+                    ),
                     shuffled
                 );
             }
@@ -1993,11 +1971,12 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let rows = result_rows(&results, SearchTab::Global);
+        let rows = result_rows(&results);
         for (index, (key, label)) in rows.iter().enumerate() {
-            let (tab, local) =
-                crate::app::handlers::dispatch_search::resolve_global_index(&results, index);
-            assert_eq!(*key, result_rows(&results, tab)[local].0);
+            let (tab, _) =
+                crate::app::handlers::dispatch_search::resolve_global_index(&results, index)
+                    .unwrap();
+            assert_eq!(key, &tab.result_kind().to_ascii_lowercase());
             assert!(
                 label
                     .lines()
@@ -2009,7 +1988,7 @@ mod tests {
     fn search_result_click_and_result_enter_navigate_to_library_details() {
         let mut state = AppState::new();
         state.popups.set_search_active(true);
-        state.search.tab = SearchTab::Tracks;
+
         state.search.focus = SearchFocus::Results;
         state.search.results = Some(SearchResults {
             tracks: vec![Track {
@@ -2033,24 +2012,15 @@ mod tests {
         }
     }
     #[test]
-    fn native_query_edits_and_tab_selection_dispatch_shared_search_actions() {
+    fn native_search_edits_query_without_scope_controls() {
         let mut state = AppState::new();
         state.popups.set_search_active(true);
         let actions = edit(&mut state, 0, "Album".into());
         assert!(
             matches!(actions.as_slice(),[Action::Search(SearchAction::SetSearchQuery(q))] if q=="Album")
         );
-        let index = SearchTab::all()
-            .iter()
-            .position(|t| *t == SearchTab::Tracks)
-            .unwrap();
-        let actions = apply(Operation::Tab(index), &mut state, &Default::default());
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Search(SearchAction::SetSearchTab(
-                SearchTab::Tracks
-            ))]
-        ));
+        state.search.query = "Album".into();
+        assert!(search(&state).tabs.is_empty());
     }
     #[test]
     fn date_added_sort_uses_radio_choices_and_reverse_order_is_a_checkbox() {

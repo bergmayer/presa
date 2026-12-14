@@ -1,5 +1,5 @@
 //! Two-pane settings: flat categories, focused controls, and contextual actions.
-use crate::app::state::{SettingsFocus, SettingsPage, SettingsSection, TextampSetting};
+use crate::app::state::{PresaSetting, SettingsFocus, SettingsPage, SettingsSection};
 use crate::ui::RenderState as AppState;
 use crate::ui::theme::theme;
 use ratatui::prelude::*;
@@ -68,7 +68,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
             SettingsSection::Libraries => {
                 super::super::app::render_library_manager(frame, state, content)
             }
-            SettingsSection::Textamp => render_textamp(frame, state, content),
+            SettingsSection::Presa => render_presa(frame, state, content),
             SettingsSection::About => render_about(frame, state, content),
         }
     }
@@ -156,7 +156,7 @@ fn render_categories(frame: &mut Frame, state: &AppState, area: Rect) {
     );
 }
 
-fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
+fn render_presa(frame: &mut Frame, state: &AppState, area: Rect) {
     let page = state.settings_state.page;
     let focused = state.settings_state.focus == SettingsFocus::Content;
     let block = panel(format!(" {} ", page.name()))
@@ -191,7 +191,7 @@ fn render_textamp(frame: &mut Frame, state: &AppState, area: Rect) {
         render_rows(frame, state, inner, lines, targets);
         return;
     }
-    let settings = state.textamp_settings();
+    let settings = state.presa_settings();
     let subtitle = match page {
         SettingsPage::Themes => crate::app::sources::library_choices(state)
             .into_iter()
@@ -323,7 +323,7 @@ fn render_rows(
         .map_or(0, |(line, _)| *line);
     let offset = state
         .scroll
-        .settings_textamp
+        .settings_presa
         .unwrap_or_else(|| selected_line.saturating_sub(controls.height.saturating_sub(1) as usize))
         .min(total.saturating_sub(controls.height as usize));
     let hits = item_lines
@@ -336,7 +336,7 @@ fn render_rows(
             ))
         })
         .collect();
-    state.hit_regions.borrow_mut().settings_textamp =
+    state.hit_regions.borrow_mut().settings_presa =
         Some(crate::app::presentation::SettingsContentRegion {
             inner: controls,
             rows: hits,
@@ -367,10 +367,10 @@ fn render_preview(
     state: &AppState,
     area: Rect,
     focused: bool,
-    settings: &[TextampSetting],
+    settings: &[PresaSetting],
 ) {
     let name = match settings.get(state.settings_state.item_index) {
-        Some(TextampSetting::Theme(name)) if focused => *name,
+        Some(PresaSetting::Theme(name)) if focused => *name,
         _ => state.theme,
     };
     let colors = crate::ui::theme::Theme::new(name).colors;
@@ -455,12 +455,12 @@ fn render_about(frame: &mut Frame, state: &AppState, area: Rect) {
     let inner = rows[1];
     let lines = vec![
         Line::styled(
-            format!("Textamp {}", env!("CARGO_PKG_VERSION")),
+            format!("Presa {}", env!("CARGO_PKG_VERSION")),
             paper().add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
-        Line::from("John Bergmayer · Textamp source: Unlicense"),
-        Line::from("github.com/bergmayer/textamp"),
+        Line::from("John Bergmayer · Presa source: Unlicense"),
+        Line::from("github.com/bergmayer/presa"),
         Line::from(""),
         Line::from(format!(
             "Graphics: {}",

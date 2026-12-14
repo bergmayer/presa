@@ -159,22 +159,43 @@ fn artist_compilation_tracks(state: &AppState, artist_key: &str) -> Option<Vec<T
     )
 }
 
-fn artist_collection_scope(column: &BrowseColumn) -> Option<(&str, &str)> {
-    column
-        .items
-        .iter()
-        .take(column.pinned_count())
-        .find_map(|item| match item {
-            BrowseItem::AllTracks {
-                scope:
-                    crate::app::state::AllTracksScope::Artist {
-                        artist_key,
-                        artist_name,
-                    },
+/// Follow a pending album link through the artist's discography, including a guest release.
+fn pending_artist_album(state: &mut AppState) -> Option<Action> {
+    let key = state.search.pending_album_key.take()?;
+    let col = state.artist_nav.columns.last_mut()?;
+    for (index, item) in col.items.iter().enumerate() {
+        let action = match item {
+            BrowseItem::Album {
+                key: album_key,
+                title,
                 ..
-            } => Some((artist_key.as_str(), artist_name.as_str())),
-            _ => None,
-        })
+            } if album_key == &key => {
+                state.library.selected_album_title = title.clone();
+                MillerAction::LoadAlbumTracksForMiller {
+                    album_key: key,
+                    replace_child: false,
+                }
+            }
+            BrowseItem::Appearances { artist_key }
+                if state
+                    .library
+                    .compilations
+                    .guest_albums
+                    .get(artist_key)
+                    .is_some_and(|albums| albums.contains(&key)) =>
+            {
+                state.search.pending_album_key = Some(key);
+                MillerAction::LoadAppearancesForMiller {
+                    artist_key: artist_key.clone(),
+                    replace_child: false,
+                }
+            }
+            _ => continue,
+        };
+        col.selected_index = index;
+        return Some(action.into());
+    }
+    None
 }
 
 /// Dispatch Miller column actions. Returns follow-up actions.
@@ -244,14 +265,6 @@ pub fn dispatch(
             }
             match result {
                 Ok(albums) => {
-                    let all_tracks = BrowseItem::AllTracks {
-                        scope: crate::app::state::AllTracksScope::Artist {
-                            artist_key: artist_key.clone(),
-                            artist_name: state.library.selected_artist_name.clone(),
-                        },
-                        thumb: None,
-                    };
-
                     // Start with albums, then merge any from preloaded state.library.albums
                     // that the API missed (e.g. compilation-subtype albums)
                     let mut all_albums = albums;
@@ -278,45 +291,12 @@ pub fn dispatch(
                         }
                     }
 
-                    let mut items: Vec<BrowseItem> =
-                        BrowseItem::from_albums(&all_albums, &state.library.album_display_artist);
-
-                    // Append single-artist compilations (albums where this artist
-                    // is the sole performer but parent is a different artist)
-                    if let Some(solo_comps) =
-                        state.library.compilations.single_artist.get(&artist_key)
-                    {
-                        let existing_keys: std::collections::HashSet<&str> =
-                            all_albums.iter().map(|a| a.rating_key.as_str()).collect();
-                        let new_comps: Vec<_> = solo_comps
-                            .iter()
-                            .filter(|a| !existing_keys.contains(a.rating_key.as_str()))
-                            .cloned()
-                            .collect();
-                        if !new_comps.is_empty() {
-                            items.extend(BrowseItem::from_albums(
-                                &new_comps,
-                                &state.library.album_display_artist,
-                            ));
-                        }
-                    }
-
-                    // Keep the whole-artist track list pinned before albums.
-                    items.insert(0, all_tracks);
-                    if state
-                        .library
-                        .compilations
-                        .artist_map
-                        .contains_key(&artist_key)
-                    {
-                        items.insert(
-                            1,
-                            BrowseItem::CompilationTracks {
-                                artist_key: artist_key.clone(),
-                                artist_name: state.library.selected_artist_name.clone(),
-                            },
-                        );
-                    }
+                    let items = artist_album_items(
+                        state,
+                        &artist_key,
+                        &state.library.selected_artist_name,
+                        &all_albums,
+                    );
 
                     let title = format!("albums \u{2014} {}", state.library.selected_artist_name);
                     let mut col = BrowseColumn::new(title, items);
@@ -357,28 +337,12 @@ pub fn dispatch(
                         art_batch.insert(0, (header.artist_key.clone(), thumb.clone()));
                     }
 
-                    // Auto-select album and drill into tracks if pending_album_key is set (Alt+B)
-                    if let Some(album_key) = state.search.pending_album_key.take()
-                        && let Some(col) = state.artist_nav.columns.last_mut()
-                            && let Some(idx) = col.items.iter().position(|item| {
-                                matches!(item, BrowseItem::Album { key, .. } if *key == album_key)
-                            }) {
-                                col.selected_index = idx;
-                                if let Some(BrowseItem::Album { title, .. }) = col.items.get(idx) {
-                                    state.library.selected_album_title = title.clone();
-                                }
-                                let mut actions: Vec<Action> = vec![MillerAction::LoadAlbumTracksForMiller { album_key, replace_child: false }.into()];
-                                if !art_batch.is_empty() {
-                                    actions.push(SystemAction::LoadAlbumArt(art_batch).into());
-                                }
-                                state.artist_nav.loading = false;
-                                return Ok(actions);
-                            }
-
+                    let mut actions: Vec<_> = pending_artist_album(state).into_iter().collect();
                     if !art_batch.is_empty() {
-                        state.artist_nav.loading = false;
-                        return Ok(vec![SystemAction::LoadAlbumArt(art_batch).into()]);
+                        actions.push(SystemAction::LoadAlbumArt(art_batch).into());
                     }
+                    state.artist_nav.loading = false;
+                    return Ok(actions);
                 }
                 Err(error) => {
                     state.set_error(error.message);
@@ -403,57 +367,18 @@ pub fn dispatch(
                         .library
                         .visited_album_tracks
                         .insert(album_key.clone(), tracks.clone());
-                    let scope = state
-                        .artist_nav
-                        .focused()
-                        .filter(|parent| {
-                            parent
-                                .selected_item()
-                                .is_some_and(|item| item.key() == album_key)
-                        })
-                        .and_then(|parent| {
-                            parent
-                                .compilation_artist
-                                .clone()
-                                .map(|artist| (artist, parent.show_all_artists))
-                                .or_else(|| {
-                                    let (key, artist) = artist_collection_scope(parent)?;
-                                    state
-                                        .library
-                                        .compilations
-                                        .artist_map
-                                        .get(key)?
-                                        .contains(&album_key)
-                                        .then(|| (artist.to_owned(), false))
-                                })
-                        });
                     let items = state.track_items(&tracks);
                     let title = format!("tracks \u{2014} {}", album_title);
                     // Store full tracks for playback (includes media info)
-                    let mut col = BrowseColumn::new_with_tracks(title, items, tracks.clone());
+                    let mut col = BrowseColumn::new_with_tracks(title, items, tracks);
                     state.initialize_column_artwork(&mut col);
                     col.play_all_row = Some(crate::app::state::PlayAllRow::Album {
                         rating_key: album_key.clone(),
                         title: album_title,
                     });
-                    if let Some((artist, show)) = scope {
-                        col.compilation_artist = Some(artist);
-                        col.show_all_artists = show || state.search.pending_track_key.is_some();
-                        crate::app::view_options::set_compilation_tracks(&mut col, tracks);
-                    }
                     col.header_selection = crate::app::state::ColumnHeaderSelection::Play;
                     state.artist_nav.drill_column(col, replace_child);
                     state.miller_reveal_right = true;
-
-                    // Auto-select track if pending from search navigation
-                    if let Some(ref tk) = state.search.pending_track_key {
-                        if let Some(col) = state.artist_nav.columns.last_mut()
-                            && let Some(pos) = col.items.iter().position(|i| i.key() == tk.as_str())
-                        {
-                            col.selected_index = pos;
-                        }
-                        state.search.pending_track_key = None;
-                    }
                 }
                 Err(error) => {
                     state.set_error(error.message);
@@ -670,6 +595,33 @@ pub fn dispatch(
             }
         }
 
+        MillerAction::LoadAppearancesForMiller {
+            artist_key,
+            replace_child,
+        } => {
+            let keys = state.library.compilations.guest_albums.get(&artist_key);
+            let albums: Vec<_> = state
+                .library
+                .albums
+                .iter()
+                .filter(|album| keys.is_some_and(|keys| keys.contains(&album.rating_key)))
+                .cloned()
+                .collect();
+            let mut column = BrowseColumn::new(
+                "Appearances",
+                BrowseItem::from_albums(&albums, &Default::default()),
+            );
+            state.initialize_column_artwork(&mut column);
+            state.artist_nav.drill_column(column, replace_child);
+            state.miller_reveal_right = true;
+            let mut actions: Vec<_> = pending_artist_album(state).into_iter().collect();
+            let art = collect_viewport_art(state);
+            if !art.is_empty() {
+                actions.push(SystemAction::LoadAlbumArt(art).into());
+            }
+            return Ok(actions);
+        }
+
         MillerAction::LoadCompilationAlbumsForMiller {
             artist_key,
             artist_name,
@@ -716,8 +668,7 @@ pub fn dispatch(
                     },
                 );
 
-                let title = format!("compilations \u{2014} {}", artist_name);
-                let mut col = BrowseColumn::new(title, items);
+                let mut col = BrowseColumn::new("Compilations", items);
                 col.compilation_artist = Some(artist_name);
                 state.initialize_column_artwork(&mut col);
                 state.artist_nav.drill_column(col, auto_drill);
@@ -848,4 +799,72 @@ pub fn dispatch(
         _ => anyhow::bail!("Unsupported library operation reached shared handler"),
     }
     Ok(vec![])
+}
+
+pub(crate) fn artist_album_items(
+    state: &AppState,
+    artist_key: &str,
+    artist_name: &str,
+    all_albums: &[crate::library::models::Album],
+) -> Vec<BrowseItem> {
+    let all_tracks = BrowseItem::AllTracks {
+        scope: crate::app::state::AllTracksScope::Artist {
+            artist_key: artist_key.to_owned(),
+            artist_name: artist_name.to_owned(),
+        },
+        thumb: None,
+    };
+
+    let mut items: Vec<BrowseItem> =
+        BrowseItem::from_albums(all_albums, &state.library.album_display_artist);
+
+    // Append single-artist compilations (albums where this artist
+    // is the sole performer but parent is a different artist)
+    if let Some(solo_comps) = state.library.compilations.single_artist.get(artist_key) {
+        let existing_keys: std::collections::HashSet<&str> =
+            all_albums.iter().map(|a| a.rating_key.as_str()).collect();
+        let new_comps: Vec<_> = solo_comps
+            .iter()
+            .filter(|a| !existing_keys.contains(a.rating_key.as_str()))
+            .cloned()
+            .collect();
+        if !new_comps.is_empty() {
+            items.extend(BrowseItem::from_albums(
+                &new_comps,
+                &state.library.album_display_artist,
+            ));
+        }
+    }
+
+    // Keep the whole-artist track list pinned before albums.
+    items.insert(0, all_tracks);
+    if state
+        .library
+        .compilations
+        .guest_albums
+        .contains_key(artist_key)
+    {
+        items.insert(
+            1,
+            BrowseItem::Appearances {
+                artist_key: artist_key.to_owned(),
+            },
+        );
+    }
+    if state
+        .library
+        .compilations
+        .artist_map
+        .contains_key(artist_key)
+    {
+        items.insert(
+            1,
+            BrowseItem::CompilationTracks {
+                artist_key: artist_key.to_owned(),
+                artist_name: artist_name.to_owned(),
+            },
+        );
+    }
+
+    items
 }

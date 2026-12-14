@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use textamp::app::{
+use presa::app::{
     Action, AppState,
     action::{BrowseAction, MillerAction},
     command_palette,
@@ -7,7 +7,7 @@ use textamp::app::{
     sources::{ActiveSource, navidrome::Session},
     state::{BrowseCategory, BrowseItem, PaletteCommandKind, View},
 };
-use textamp::{
+use presa::{
     config::Config,
     library::models::{Album, Artist, Track},
     navidrome::{Client, Source},
@@ -57,8 +57,8 @@ fn fixture() -> AppState {
     state.view = View::NowPlaying;
     state
 }
-#[test]
-fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigation() {
+#[tokio::test]
+async fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigation() {
     let mut state = fixture();
     state.search.pending_album_key = Some("old".into());
     state.category_column_focused = true;
@@ -67,7 +67,7 @@ fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigat
     let [
         Action::Browse(BrowseAction::OpenDetailsInLibrary {
             track,
-            destination: textamp::app::library_details::Destination::Album,
+            destination: presa::app::library_details::Destination::Album,
         }),
     ] = actions.as_slice()
     else {
@@ -79,8 +79,7 @@ fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigat
     let Action::Browse(action) = actions[0].clone() else {
         unreachable!()
     };
-    let follow =
-        textamp::app::handlers::dispatch_browse::dispatch(&tx, action, &mut state).unwrap();
+    let follow = presa::app::handlers::dispatch_browse::dispatch(&tx, action, &mut state).unwrap();
     assert!(matches!(
         follow.as_slice(),
         [Action::Miller(
@@ -94,7 +93,7 @@ fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigat
     assert!(
         matches!(state.artist_nav.selected_item(),Some(BrowseItem::Artist {key,..}) if key==artist_key)
     );
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let albums = state
         .library
         .albums
@@ -103,7 +102,7 @@ fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigat
         .cloned()
         .collect();
     let current = state.artist_nav_request_id;
-    let follow = textamp::app::handlers::dispatch_miller::dispatch(
+    let follow = presa::app::handlers::dispatch_miller::dispatch(
         &tx,
         MillerAction::ArtistAlbumsForMillerLoaded {
             request_id: current,
@@ -125,7 +124,7 @@ fn random_album_reveals_a_catalog_album_without_playing_and_clears_stale_navigat
     );
     assert_eq!(state.queue.tracks[0].rating_key, "playing");
     assert_eq!(state.queue.index, Some(0));
-    textamp::app::handlers::dispatch_miller::dispatch(
+    presa::app::handlers::dispatch_miller::dispatch(
         &tx,
         MillerAction::ArtistAlbumsForMillerLoaded {
             request_id: old_request,
@@ -165,7 +164,7 @@ fn terminal_shift_control_r_handles_both_terminal_letter_encodings() {
         assert!(matches!(
             actions.as_slice(),
             [Action::Browse(BrowseAction::OpenDetailsInLibrary {
-                destination: textamp::app::library_details::Destination::Album,
+                destination: presa::app::library_details::Destination::Album,
                 ..
             })]
         ));
@@ -185,7 +184,7 @@ fn empty_or_unsupported_catalog_preserves_the_current_view_and_queue() {
         assert_eq!(state.view, View::NowPlaying);
         assert_eq!(state.queue.tracks[0].rating_key, "playing");
         assert!(
-            textamp::app::command_catalog::disabled_reason(
+            presa::app::command_catalog::disabled_reason(
                 &state,
                 &PaletteCommandKind::GoToRandomAlbum
             )
@@ -195,12 +194,8 @@ fn empty_or_unsupported_catalog_preserves_the_current_view_and_queue() {
 }
 
 #[test]
-fn omnibox_matches_artist_and_album_metadata_and_tabs_only_filter_existing_results() {
-    use textamp::app::{
-        action::SearchAction,
-        handlers::dispatch_search,
-        state::{SearchFocus, SearchTab},
-    };
+fn omnibox_matches_artist_and_album_metadata_in_one_result_list() {
+    use presa::app::{action::SearchAction, handlers::dispatch_search, state::SearchFocus};
     let mut state = fixture();
     std::sync::Arc::make_mut(&mut state.library.artists)[0].title = "Thee Headcoats".into();
     std::sync::Arc::make_mut(&mut state.library.albums)[0].parent_title =
@@ -214,7 +209,7 @@ fn omnibox_matches_artist_and_album_metadata_and_tabs_only_filter_existing_resul
         ..Default::default()
     }]);
     state.popups.set_search_active(true);
-    state.search.tab = SearchTab::Tracks;
+
     let (tx, _) = tokio::sync::mpsc::channel(8);
     let actions = dispatch_search::dispatch(
         &tx,
@@ -222,7 +217,7 @@ fn omnibox_matches_artist_and_album_metadata_and_tabs_only_filter_existing_resul
         &mut state,
     )
     .unwrap();
-    assert_eq!(state.search.tab, SearchTab::Global);
+
     assert_eq!(state.search.focus, SearchFocus::Input);
     for action in actions {
         let Action::Search(action) = action else {
@@ -234,14 +229,7 @@ fn omnibox_matches_artist_and_album_metadata_and_tabs_only_filter_existing_resul
     assert_eq!(result.artists.len(), 1);
     assert_eq!(result.albums.len(), 1);
     assert_eq!(result.tracks.len(), 1);
-    dispatch_search::dispatch(
-        &tx,
-        SearchAction::SetSearchTab(SearchTab::Tracks),
-        &mut state,
-    )
-    .unwrap();
     assert_eq!(state.search.query, "headcoats");
-    assert_eq!(state.search.results.as_ref().unwrap().artists.len(), 1);
     assert!(
         dispatch_search::dispatch(
             &tx,
@@ -251,7 +239,6 @@ fn omnibox_matches_artist_and_album_metadata_and_tabs_only_filter_existing_resul
         .unwrap()
         .is_empty()
     );
-    assert_eq!(state.search.tab, SearchTab::Tracks);
 }
 
 #[test]

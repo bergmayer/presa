@@ -7,7 +7,7 @@ pub(super) const MIN_COLUMN: f32 = 260.;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Layout {
     group: EntityId,
-    columns: Vec<String>,
+    columns: usize,
     inspector: bool,
     available: u32,
 }
@@ -27,8 +27,7 @@ impl Desktop {
                 .columns
                 .iter()
                 .filter(|column| !column.hidden && !column.metadata)
-                .map(|column| column.identity.clone())
-                .collect(),
+                .count(),
             inspector: self.snapshot.has_inspector(),
         };
         if self.column_layout.as_ref() == Some(&layout) {
@@ -43,7 +42,7 @@ impl Desktop {
                     return;
                 }
                 let available = panels.read(cx).container_size();
-                let count = layout.columns.len() + usize::from(layout.inspector);
+                let count = layout.columns + usize::from(layout.inspector);
                 if available <= px(0.) || count == 0 {
                     this.column_layout = None;
                     return;

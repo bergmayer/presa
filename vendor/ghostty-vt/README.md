@@ -6,6 +6,6 @@ The archive SHA-256 matches the upstream SHA256SUMS. The selected library checks
 is recorded alongside it. No installed Ghostty or Zig toolchain is required.
 
 The MIT library license and the simdutf Apache/MIT notices are included here and
-must accompany redistributed Textamp bundles. Headers preserve their upstream
+must accompany redistributed Presa bundles. Headers preserve their upstream
 API documentation. The image decoder and terminal surface are provided by the
-Textamp host; this static library supplies the VT state machine and render state.
+Presa host; this static library supplies the VT state machine and render state.

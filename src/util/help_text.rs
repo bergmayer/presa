@@ -10,7 +10,7 @@ ESSENTIAL
   Ctrl+F         Search (current-folder files for Local/WebDAV)
   Audio Player: choose storage, then check playlists with Space or Enter. / filters long playlist lists. Review Sync shows pending changes. On this player searches synced libraries. / filters either list.
   WebDAV Audio Player: / filters descendants, Enter or row click opens, Space or checkbox click selects, Left goes up.
-  Open an empty search to reuse a query whose result you previously chose in this library.
+  Empty Search shows recent choices in this library. Down selects one; Delete removes it.
   Search boxes: AND, OR, NOT; parentheses; quotes for exact phrases. Adjacent terms imply AND.
   F1   Ctrl+H    Toggle this help
   Tab / Shift+Tab Next / previous pane; arrows select rows and controls
@@ -30,6 +30,7 @@ VIEW MODES
   [ / ]          Show / hide sidebar / queue
   ^              Library ↔ Now Playing
   Ctrl+2 / Ctrl+U / |  Show / hide the queue
+                 Transport buttons include Favorite, Lyrics, Track Info and Similar Tracks.
   Alt+T          Focus transport; arrows choose controls, Enter activates
   Sliders        Left/Right adjusts track position or volume
   ,    F2        Toggle Settings
@@ -44,7 +45,8 @@ NAVIGATE
   In title-ordered lists of 128 or more items, move Right past the column header controls to the alphabet strip to scroll by title without changing the selection.
   Album View Options: Grid (default) or List, including playlists and downloads grouped by album.
   Recently Played albums can sort by Last Played. Reverse order shows the oldest plays first.
-  Artist View Options: Show compilation-only artists; hidden name jumps appear dimmed.
+  Artist View Options: Exclude compilation-only and guest artists; hidden name jumps appear dimmed.
+  On a Navidrome artist page, Refresh from Server updates that artist’s release metadata.
   Backspace / Alt+Left   Back through the last six library locations
   Ctrl+Z         Undo the latest library jump or queue edit
   Ctrl+Shift+A   Search Apple Music in the app (⌘⇧A on Apple keyboards)
@@ -52,7 +54,7 @@ NAVIGATE
   Ctrl+Shift+R   Also Go to Random Album (Alt+Shift+R works)
   Left           Drill out
   PgUp/Dn  Home/End   Big jumps
-  A–Z            Go to first item starting with that letter (shift+letter to first item with that as second letter)
+  A–Z            Go to first item starting with that letter (shift+letter matches the second letter within the highlighted initial)
 
 COLUMN HEADERS
   Up at top      Focus the title and controls; Left/Right moves between them
@@ -62,6 +64,7 @@ COLUMN HEADERS
   Detail panes   ▷ Play · ▹ Play Next · + Add to Queue
   Shift/Alt+click Sidebar heading opens subitems in a column
   :              Track-and-following operations are contextual commands
+  Artwork grids  Wheel scrolls by line; arrows move the highlight
   Shift+wheel    Scroll columns horizontally (scrollbar also supports click/drag)
 
 
@@ -72,10 +75,11 @@ VIEWS  (Ctrl+key)
   U  Queue       N  Now Playing
   P              Command palette  (same as `:`)
 
-COMPILATIONS (Subsonic / Navidrome)
+ARTIST DISCOGRAPHIES (Subsonic / Navidrome)
   Library → Compilations groups tagged multi-artist releases.
-  An artist's Compilations entry shows albums they appear on.
-  Single-artist collections stay with the performer. No AI needed.
+  Compilations and Appearances open the entire album in track order.
+  Appearances contains ordinary releases where the artist has a guest credit.
+  Separate artist tags or semicolons credit each named performer.
 
 PLAYBACK
   Space          Play / Pause
@@ -123,7 +127,8 @@ MULTI-SELECT  (track lists)
   Esc            Clear
 
 TOOLS
-  F6 or ≡ opens View Options in the command palette. Dimmed options are unavailable in this column.
+  F6 or ≡ opens the column’s View Options window.
+  Highlight Artwork Size and press Left/Right to adjust it.
   Recently Added: Date added restores newest first; reverse shows oldest first.
   F3  Switch library    F4  Artist Biography    F5  Refresh    F6  View options
   Biography: ↓ past text or Tab focuses Search Google; Enter selects. G searches, B opens source.
@@ -159,7 +164,7 @@ TOOLS
   Server setup includes optional AudioMuse fields; blank AudioMuse URL skips it.
   Saving a new library starts its metadata scan without switching playback.
   Enter checks/saves; Esc cancels. Blank password keeps the existing sign-in.
-  Removing a server account removes its libraries/sign-ins from Textamp, not music.
+  Removing a server account removes its libraries/sign-ins from Presa, not music.
   Settings categories: Libraries, Appearance, Behavior, Sidebar, Caches, About.
   In Appearance, R resets the view. In Caches, Enter manages the selected library.
   Library Cache clears that library's metadata or downloaded artwork separately.
@@ -188,7 +193,7 @@ TOOLS
   Describe music: Enter opens a new prompt; Right browses saved description history.
   Similar tracks opens over the current view; Esc returns to that view.
   Similar request failures stay in results; F5 retries (also clickable).
-  Description history: Delete removes the selected saved search.
+  Describe Music: Delete removes the selected saved search.
   Description results: : → Save as playlist, or click the results header button.
   History keeps 30 searches per library across restarts. Arrows browse; Enter opens track details.
   AudioMuse background failures keep cached results; F5 in an analysis category retries.

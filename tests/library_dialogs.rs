@@ -1,12 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::handlers::key_input;
-use textamp::app::sources::{
+use presa::app::handlers::key_input;
+use presa::app::sources::{
     self, ActiveSource, LibraryChoice, SourceAction,
     dialogs::{Dialog, WebdavForm},
 };
-use textamp::app::{Action, AppState, Event};
-use textamp::config::Config;
+use presa::app::{Action, AppState, Event};
+use presa::config::Config;
+use ratatui::{Terminal, backend::TestBackend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn press(state: &mut AppState, code: KeyCode) -> Vec<Action> {
@@ -35,7 +35,7 @@ async fn dispatch(
     sources::dispatch(
         action,
         state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
         config,
         tx,
     )
@@ -74,7 +74,7 @@ async fn add_library_chooses_type_without_touching_playback() {
 
 #[test]
 fn navidrome_form_shows_all_fields_and_cancels_inflight_sign_in() {
-    use textamp::app::sources::dialogs::ServerForm;
+    use presa::app::sources::dialogs::ServerForm;
     let mut state = AppState::new();
     state
         .popups
@@ -102,7 +102,7 @@ fn navidrome_form_shows_all_fields_and_cancels_inflight_sign_in() {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|f| {
-            textamp::ui::render(f, &state);
+            presa::ui::render(f, &state);
         })
         .unwrap();
     let text: String = terminal
@@ -176,7 +176,7 @@ fn form_is_one_screen_and_never_renders_or_debug_prints_password() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| {
-                state.hit_regions = textamp::ui::render(f, &state).hit_regions;
+                state.hit_regions = presa::ui::render(f, &state).hit_regions;
             })
             .unwrap();
         let text: String = terminal
@@ -263,12 +263,12 @@ async fn server(status: &str, body: &str) -> (String, tokio::task::JoinHandle<Ve
 async fn webdav_checks_real_listing_and_reports_auth_and_protocol_errors() {
     let (url, task) = server("207 Multi-Status", r#"<d:multistatus xmlns:d="DAV:"/>"#).await;
     let source = sources::source_from_location(&url).unwrap();
-    textamp::library::check_webdav(&source, "").await.unwrap();
+    presa::library::check_webdav(&source, "").await.unwrap();
     assert!(task.await.unwrap().starts_with(b"PROPFIND / HTTP/1.1"));
     let (url, task) = server("401 Unauthorized", "").await;
     let source = sources::source_from_location(&url).unwrap();
     assert!(
-        textamp::library::check_webdav(&source, "")
+        presa::library::check_webdav(&source, "")
             .await
             .unwrap_err()
             .to_string()
@@ -277,7 +277,7 @@ async fn webdav_checks_real_listing_and_reports_auth_and_protocol_errors() {
     task.await.unwrap();
     let (url, task) = server("400 Bad Request", "plain HTTP endpoint").await;
     let source = sources::source_from_location(&url.replacen("http:", "https:", 1)).unwrap();
-    let error = textamp::library::check_webdav(&source, "fixture-secret")
+    let error = presa::library::check_webdav(&source, "fixture-secret")
         .await
         .unwrap_err();
     assert!(
@@ -333,8 +333,12 @@ async fn failed_connection_stays_in_form_and_does_not_create_library() {
 fn verified_save_uses_private_isolated_storage() {
     let root = tempfile::tempdir().unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "verified_save_worker", "--nocapture"])
-        .env("TEXTAMP_DIALOG_TEST", "1")
+        .args([
+            "--exact",
+            "verified_save_worker",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("XDG_DATA_HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path())
         .env("XDG_CACHE_HOME", root.path())
@@ -344,11 +348,11 @@ fn verified_save_uses_private_isolated_storage() {
     assert!(status.success());
 }
 
+/// Subprocess worker of `verified_save_uses_private_isolated_storage`; it
+/// writes the profile that test supplies.
 #[tokio::test]
+#[ignore = "subprocess worker of verified_save_uses_private_isolated_storage"]
 async fn verified_save_worker() {
-    if std::env::var("TEXTAMP_DIALOG_TEST").as_deref() != Ok("1") {
-        return;
-    }
     let (url, server) = server("207 Multi-Status", r#"<d:multistatus xmlns:d="DAV:"/>"#).await;
     let mut state = AppState::new();
     state
@@ -382,18 +386,18 @@ async fn verified_save_worker() {
     assert_eq!(config.folder_sources.len(), 1);
     assert_eq!(config.folder_sources[0].id, id);
     assert_eq!(
-        textamp::library::credentials::load(&id)
+        presa::library::credentials::load(&id)
             .unwrap()
             .unwrap()
             .as_str(),
         "fixture-secret"
     );
     assert!(!toml::to_string(&config).unwrap().contains("fixture-secret"));
-    assert!(textamp::app::tasks::finish_blocking(std::time::Duration::from_secs(5)).await);
+    assert!(presa::app::tasks::finish_blocking(std::time::Duration::from_secs(5)).await);
     server.await.unwrap();
 
     // A private-store failure must leave the form open and configuration intact.
-    let credential_path = textamp::config::XdgPaths::new("textamp")
+    let credential_path = presa::config::XdgPaths::new("presa")
         .data_dir
         .join("folder-credentials.toml");
     std::fs::write(&credential_path, "[invalid fixture").unwrap();
@@ -473,7 +477,7 @@ async fn cancel_aborts_an_in_flight_connection_check() {
 #[test]
 fn dialog_mouse_buttons_work_and_clicks_do_not_reach_the_player() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use textamp::app::handlers::mouse_input;
+    use presa::app::handlers::mouse_input;
     let mut state = AppState::new();
     state
         .popups
@@ -481,7 +485,7 @@ fn dialog_mouse_buttons_work_and_clicks_do_not_reach_the_player() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|f| {
-            state.hit_regions = textamp::ui::render(f, &state).hit_regions;
+            state.hit_regions = presa::ui::render(f, &state).hit_regions;
         })
         .unwrap();
     let click = |x, y| MouseEvent {

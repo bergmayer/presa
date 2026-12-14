@@ -51,6 +51,13 @@ pub fn confirm(state: &mut AppState, action: ConfirmAction, accept: bool) -> Vec
             vec![crate::app::sources::navidrome::NavAction::Remove(id).into()]
         }
 
+        ConfirmAction::RemoveAlbumDownload { generation, key } => {
+            if generation == state.library_generation {
+                vec![super::downloads::Command::RemoveAlbum(key).into()]
+            } else {
+                vec![]
+            }
+        }
         ConfirmAction::Quit => vec![SystemAction::Quit.into()],
     }
 }

@@ -10,6 +10,7 @@ pub(crate) mod detail_links;
 mod fullscreen;
 pub mod layout;
 pub(crate) mod motion;
+pub(crate) mod pane_icons;
 pub(crate) mod playlist_picker;
 pub mod screens;
 pub mod theme;
@@ -51,6 +52,22 @@ impl RenderState<'_> {
                 ..
             } => f32::from(cell_width) / f32::from(cell_height.max(1)) * 20.,
         }
+    }
+    pub(crate) fn dialog_rect(
+        &self,
+        area: ratatui::layout::Rect,
+        width: f32,
+        height: f32,
+    ) -> ratatui::layout::Rect {
+        let width = ((width / self.cell_width()).round() as u16).min(area.width);
+        let height = ((height / 20.).round() as u16).min(area.height);
+        let top = (crate::app::presentation::DIALOG_TOP / 20.).round() as u16;
+        ratatui::layout::Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + top.min(area.height - height),
+            width,
+            height,
+        )
     }
     pub(crate) fn sidebar_width(&self) -> u16 {
         let width = self.window_geometry().sidebar_width;

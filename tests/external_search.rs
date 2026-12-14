@@ -1,17 +1,17 @@
-use textamp::app::AppState;
-use textamp::app::action::SystemAction;
-use textamp::app::dispatch::dispatch_action;
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
+use presa::app::AppState;
+use presa::app::action::SystemAction;
+use presa::app::dispatch::dispatch_action;
+use presa::audio::AudioPlayer;
+use presa::config::Config;
 
-use textamp::services::external_search::{SearchTarget, generate_search_url};
+use presa::services::external_search::{SearchTarget, generate_search_url};
 
 /// Opt-in because this brings Music to the foreground.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "Opens the Music app"]
 async fn native_music_search_handoff() {
-    let notice = textamp::services::external_search::open_search(SearchTarget::AppleMusic, "Björk")
+    let notice = presa::services::external_search::open_search(SearchTarget::AppleMusic, "Björk")
         .await
         .unwrap();
     assert_eq!(notice, None);
@@ -20,7 +20,7 @@ async fn native_music_search_handoff() {
 #[tokio::test]
 #[ignore = "Queries the live US Apple catalog"]
 async fn apple_music_song_opens_its_catalog_album_with_the_track_selected() {
-    use textamp::services::external_search::{MusicQuery, resolve};
+    use presa::services::external_search::{MusicQuery, resolve};
     let result = resolve(
         SearchTarget::AppleMusic,
         MusicQuery::Song {
@@ -74,8 +74,8 @@ fn apple_music_universal_link_includes_the_storefront() {
 #[test]
 fn apple_music_shortcut_dispatches_the_palette_search_in_the_terminal() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use textamp::app::{Action, handlers::key_input, state::PlayStatus};
-    use textamp::library::models::Track;
+    use presa::app::{Action, handlers::key_input, state::PlayStatus};
+    use presa::library::models::Track;
     let mut state = AppState::new();
     state.queue.tracks = vec![Track {
         title: "Test song".into(),

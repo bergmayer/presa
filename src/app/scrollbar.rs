@@ -5,16 +5,16 @@ pub fn calc_thumb(
     scroll_offset: usize,
     track_height: usize,
 ) -> (usize, usize) {
+    if track_height == 0 || visible_items >= total_items {
+        return (track_height, 0);
+    }
     let thumb_size = ((visible_items as f64 / total_items as f64) * track_height as f64)
         .ceil()
         .max(1.0) as usize;
-    let max_scroll = total_items.saturating_sub(visible_items);
-    let thumb_pos = if max_scroll > 0 {
-        ((scroll_offset as f64 / max_scroll as f64) * (track_height - thumb_size) as f64).round()
-            as usize
-    } else {
-        0
-    };
+    let max_scroll = total_items - visible_items;
+    let offset = scroll_offset.min(max_scroll);
+    let thumb_pos =
+        ((offset as f64 / max_scroll as f64) * (track_height - thumb_size) as f64).round() as usize;
     (thumb_size, thumb_pos)
 }
 
@@ -49,4 +49,16 @@ pub fn scroll_offset_from_y(
     //       => scroll = thumb_pos * max_scroll / max_thumb_pos
     let offset = (clamped as f64 / max_thumb_pos as f64 * max_scroll as f64).round() as usize;
     offset.min(max_scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calc_thumb;
+
+    #[test]
+    fn scrollbar_thumb_stays_on_track_after_resize_or_list_shrink() {
+        assert_eq!(calc_thumb(10, 1, 10, 0), (0, 0));
+        assert_eq!(calc_thumb(0, 10, 0, 7), (7, 0));
+        assert_eq!(calc_thumb(10, 2, usize::MAX, 5), (1, 4));
+    }
 }

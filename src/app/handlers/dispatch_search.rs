@@ -18,7 +18,9 @@ const FIRST_LETTER_DELAY: std::time::Duration = std::time::Duration::from_millis
 const SEARCH_SLOT: &str = "catalog-search";
 
 pub(crate) fn search_pending(state: &AppState) -> bool {
-    state.sources.nav_tasks.contains_key(SEARCH_DEBOUNCE_SLOT)
+    state.library_loading
+        || state.library.artists_loading
+        || state.sources.nav_tasks.contains_key(SEARCH_DEBOUNCE_SLOT)
         || state.sources.nav_tasks.contains_key(SEARCH_SLOT)
         || (!state.search.query.trim().is_empty()
             && state.sources.nav_tasks.contains_key("search-index"))
@@ -82,13 +84,14 @@ fn normalize_query(query: &str) -> (String, String) {
 /// Check if a title fuzzy-matches a query (exact lowercase or normalized match).
 fn fuzzy_matches(title: &str, query: &str, query_normalized: &str) -> bool {
     let lower = title.to_lowercase();
-    lower.contains(query) || {
-        let norm: String = lower
-            .chars()
-            .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-            .collect();
-        norm.contains(query_normalized)
-    }
+    lower.contains(query)
+        || (!query_normalized.trim().is_empty() && {
+            let norm: String = lower
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect();
+            norm.contains(query_normalized)
+        })
 }
 
 /// Dispatch search and filter actions. Returns follow-up actions.
@@ -194,42 +197,16 @@ pub fn dispatch(
             if state.search.query.is_empty() && !state.search.recent.is_empty() {
                 return Ok(crate::app::library_details::search_result_actions(state));
             }
-            let section = state.search.results.as_ref().map(|results| {
-                if state.search.tab == SearchTab::Global {
-                    resolve_global_index(results, state.list_state.search_item_index).0
-                } else {
-                    state.search.tab
-                }
-            });
+            let Some((section, _)) = state.search.results.as_ref().and_then(|results| {
+                resolve_global_index(results, state.list_state.search_item_index)
+            }) else {
+                return Ok(vec![]);
+            };
             if matches!(
                 section,
-                Some(SearchTab::Artists | SearchTab::Albums | SearchTab::Tracks)
+                SearchTab::Artists | SearchTab::Albums | SearchTab::Tracks
             ) {
                 return Ok(crate::app::library_details::search_result_actions(state));
-            }
-            if state.sources.active.folder().is_some() {
-                let track = state
-                    .search
-                    .results
-                    .as_ref()
-                    .and_then(|r| r.tracks.get(state.list_state.search_item_index));
-                if let Some(crate::library::track::TrackOrigin::Folder { path, .. }) =
-                    track.map(|t| &t.origin)
-                {
-                    if let Some(column) = state
-                        .folder_state
-                        .as_mut()
-                        .and_then(|nav| nav.focused_mut())
-                        && let Some(index) = column.items.iter().position(|item| &item.key == path)
-                    {
-                        column.selected_index = index;
-                    }
-                    state.popups.set_search_active(false);
-                    state.category_column_focused = false;
-                    state.browse_category = BrowseCategory::Folders;
-                    state.set_view(View::Browse);
-                }
-                return Ok(vec![]);
             }
             if let Some(result) = selected_collection(state) {
                 follow_ups.push(
@@ -254,6 +231,7 @@ pub fn dispatch(
             state.list_state.search_item_index = 0;
             state.scroll.search = None;
             let previous = state.search.results.take();
+
             state.search.query = q;
             let query = state.search.query.trim();
             let mut characters = unicode_segmentation::UnicodeSegmentation::graphemes(query, true);
@@ -288,17 +266,6 @@ pub fn dispatch(
                 follow_ups.push(SearchAction::ExecuteLocalSearch.into());
             }
         }
-        SearchAction::SetSearchTab(tab) => {
-            state.search.tab = if state.sources.active.folder().is_some() {
-                SearchTab::Tracks
-            } else {
-                tab
-            };
-            // Tab switch resets the visible-result cursor so the
-            // first item in the newly-filtered list is highlighted.
-            state.list_state.search_item_index = 0;
-        }
-
         // Inline list filter actions
         SearchAction::ActivateListFilter => {
             state.list_filter.advance_version();
@@ -346,126 +313,24 @@ pub fn dispatch(
             state.list_filter.deactivate();
             state.scroll.browse = None;
         }
-        SearchAction::FilteredListUp => {
-            // Wrap-around at the top: pressing Up on the first match
-            // jumps to the last match. Mirrors the search-dropdown
-            // convention. Without this the user sees Up "do nothing"
-            // when the column is already at `matched_indices[0]`,
-            // which reads as broken.
-            //
-            // Also: always sync the underlying column's
-            // `selected_index` to `matched_indices[selected]`, even
-            // when the cursor was already there. If the column had
-            // drifted (e.g. the user clicked an unfiltered row before
-            // the filter narrowed the visible set), this re-anchors
-            // the visible highlight on the filtered cursor.
-            let len = state
-                .list_filter
-                .results
-                .as_ref()
-                .map(|r| r.matched_indices.len())
-                .unwrap_or(0);
-            if len == 0 {
-                return Ok(follow_ups);
-            }
-            state.list_filter.selected = if state.list_filter.selected == 0 {
-                len - 1
-            } else {
-                state.list_filter.selected - 1
-            };
-            if let Some(ref results) = state.list_filter.results
-                && let Some(&item_idx) = results.matched_indices.get(state.list_filter.selected)
+        SearchAction::FilteredListUp | SearchAction::FilteredListDown => {
+            if let Some(results) = &state.list_filter.results
+                && !results.matched_indices.is_empty()
             {
-                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
+                let indices = &results.matched_indices;
+                let current = state.list_filter.selected.min(indices.len() - 1);
+                state.list_filter.selected = if matches!(action, SearchAction::FilteredListUp) {
+                    current.checked_sub(1).unwrap_or(indices.len() - 1)
+                } else {
+                    (current + 1) % indices.len()
+                };
+                let row = indices[state.list_filter.selected];
+                crate::app::browse_drill::update_filter_column_selection(state, row);
+                crate::app::browse_drill::truncate_filter_right_columns(state);
             }
-            crate::app::browse_drill::truncate_filter_right_columns(state);
-        }
-        SearchAction::FilteredListDown => {
-            // Wrap-around at the bottom: Down on the last match
-            // jumps to the first.
-            let len = state
-                .list_filter
-                .results
-                .as_ref()
-                .map(|r| r.matched_indices.len())
-                .unwrap_or(0);
-            if len == 0 {
-                return Ok(follow_ups);
-            }
-            state.list_filter.selected = (state.list_filter.selected + 1) % len;
-            if let Some(ref results) = state.list_filter.results
-                && let Some(&item_idx) = results.matched_indices.get(state.list_filter.selected)
-            {
-                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
-            }
-            crate::app::browse_drill::truncate_filter_right_columns(state);
         }
         SearchAction::SelectFilteredItem => {
-            // Pick the item to drill: prefer the current filter
-            // match (results.matched_indices[selected]); fall back
-            // to the column's current selected_index when results
-            // haven't arrived yet (30 ms debounce on a fast typist
-            // can race the keypress). Without the fallback Enter
-            // is a silent no-op and the user thinks the bind is
-            // broken.
-            let target_idx = state
-                .list_filter
-                .results
-                .as_ref()
-                .and_then(|r| r.matched_indices.get(state.list_filter.selected).copied())
-                .or_else(|| {
-                    let col_idx = state.list_filter.column;
-                    let cat = state.list_filter.category;
-                    let nav: Option<&crate::app::state::BrowseNavigationState> = match cat {
-                        BrowseCategory::Library => Some(&state.artist_nav),
-                        BrowseCategory::Playlists => Some(&state.playlist_nav),
-                        cat if cat.is_tag_section() => Some(&state.tag_nav),
-                        _ => None,
-                    };
-                    nav.and_then(|n| n.columns.get(col_idx).map(|c| c.selected_index))
-                });
-            if let Some(item_idx) = target_idx {
-                crate::app::browse_drill::update_filter_column_selection(state, item_idx);
-                // Anchor `focused_column` to the filter target
-                // before dispatching the drill. Without this, the
-                // drill helper reads `selected_item()` off
-                // whatever column happened to be focused — which
-                // can be a stale child column if the user drilled
-                // past the filter column before activating the
-                // filter, and the truncation step missed it.
-                // Anchoring guarantees the drill targets the row
-                // the user just highlighted in the filter results.
-                let filter_col_idx = state.list_filter.column;
-                let filter_cat = state.list_filter.category;
-                match filter_cat {
-                    BrowseCategory::Library => {
-                        state.artist_nav.focused_column = filter_col_idx;
-                        state.artist_nav.columns.truncate(filter_col_idx + 1);
-                    }
-                    BrowseCategory::Playlists => {
-                        state.playlist_nav.focused_column = filter_col_idx;
-                        state.playlist_nav.columns.truncate(filter_col_idx + 1);
-                    }
-                    cat if cat.is_tag_section() => {
-                        state.tag_nav.focused_column = filter_col_idx;
-                        state.tag_nav.columns.truncate(filter_col_idx + 1);
-                    }
-                    BrowseCategory::Folders => {
-                        if let Some(ref mut fs) = state.folder_state {
-                            fs.focused_column = filter_col_idx;
-                            fs.columns.truncate(filter_col_idx + 1);
-                        }
-                    }
-                    _ => {}
-                }
-                // Deactivate filter before drill-down (new column clears filter)
-                state.alphabet_strip_focused = false;
-                state.list_filter.deactivate();
-                state.miller_scroll_manual = false;
-                let drilldown_actions =
-                    crate::app::browse_drill::get_filter_drilldown_actions(state);
-                follow_ups.extend(drilldown_actions);
-            }
+            follow_ups.extend(crate::app::browse_drill::confirm_filter(state))
         }
         SearchAction::AppendListFilterChar(c) => {
             state.list_filter.query.push(c);
@@ -527,9 +392,7 @@ pub fn dispatch(
             state.search.query.clear();
             state.search.results = None;
             state.list_state.search_item_index = 0;
-            if state.sources.active.folder().is_some() {
-                state.search.tab = SearchTab::Tracks;
-            }
+            state.scroll.search = None;
         }
         SearchAction::CloseSearchPopup => {
             state.sources.nav_tasks.remove(SEARCH_DEBOUNCE_SLOT);
@@ -680,6 +543,7 @@ pub fn dispatch(
                 }));
         }
         SearchAction::CloseAdventureLauncher => {
+            state.sources.nav_tasks.remove("journey-search");
             crate::app::journey::cancel_preview(state);
             state.adventure_launcher_request_id =
                 state.adventure_launcher_request_id.wrapping_add(1);
@@ -700,6 +564,9 @@ pub fn dispatch(
             }
         }
         SearchAction::AdventureLauncherEdit => {
+            state.sources.nav_tasks.remove("journey-search");
+            state.adventure_launcher_request_id =
+                state.adventure_launcher_request_id.wrapping_add(1);
             crate::app::journey::cancel_preview(state);
             if let Some(launcher) = state.popups.adventure_launcher_mut() {
                 launcher.stage = crate::app::state::JourneyStage::Choosing;
@@ -709,17 +576,34 @@ pub fn dispatch(
                 launcher.focus = SearchFocus::Input;
             }
         }
-        SearchAction::AdventureLauncherSearch => {
-            adventure_launcher_search(event_tx, state)?;
+        SearchAction::AdventureLauncherResults {
+            generation,
+            request_id,
+            results,
+        } => {
+            if generation == state.library_generation
+                && request_id == state.adventure_launcher_request_id
+                && let Some(launcher) = state.popups.adventure_launcher_mut()
+                && matches!(
+                    launcher.drill,
+                    crate::app::state::AdventureDrillLevel::Search
+                )
+            {
+                launcher.results = Some(results);
+                launcher.loading = false;
+            }
         }
 
         SearchAction::AdventureLauncherSelectTrack => {
+            state.sources.nav_tasks.remove("journey-search");
             follow_ups = adventure_launcher_select_track(event_tx, state)?;
         }
         SearchAction::AdventureLauncherBack => {
+            state.sources.nav_tasks.remove("journey-search");
             adventure_launcher_back(state);
         }
         SearchAction::AdventureLauncherSetStep(step) => {
+            state.sources.nav_tasks.remove("journey-search");
             state.adventure_launcher_request_id =
                 state.adventure_launcher_request_id.wrapping_add(1);
             if let Some(l) = state.popups.adventure_launcher_mut() {
@@ -909,11 +793,7 @@ fn selected_collection(state: &AppState) -> Option<crate::app::library_details::
     use crate::app::library_details::{RecentResult, RecentTarget};
     let results = state.search.results.as_ref()?;
     let index = state.list_state.search_item_index;
-    let (tab, index) = if state.search.tab == SearchTab::Global {
-        resolve_global_index(results, index)
-    } else {
-        (state.search.tab, index)
-    };
+    let (tab, index) = resolve_global_index(results, index)?;
     let (label, key, target) = match tab {
         SearchTab::Playlists => {
             let p = results.playlists.get(index)?;
@@ -1004,47 +884,31 @@ fn open_collection(
     }
 }
 
-/// For the All tab, map a global flat index to (section, local_index).
-/// Sections order: Artists, Albums, Playlists, Genres, Tracks.
-pub fn resolve_global_index(results: &SearchResults, global_idx: usize) -> (SearchTab, usize) {
-    let mut offset = 0;
-
-    let global_idx = results
+/// Resolve a displayed row into the matching result collection.
+pub fn resolve_global_index(results: &SearchResults, row: usize) -> Option<(SearchTab, usize)> {
+    let count = results.total_count();
+    if row >= count {
+        return None;
+    }
+    let mut index = results
         .global_order
-        .get(global_idx)
+        .get(row)
         .copied()
-        .unwrap_or(global_idx);
-    let artists_len = results.artists.len();
-    if global_idx < offset + artists_len {
-        return (SearchTab::Artists, global_idx - offset);
+        .filter(|&i| i < count)
+        .unwrap_or(row);
+    for (section, count) in [
+        (SearchTab::Artists, results.artists.len()),
+        (SearchTab::Albums, results.albums.len()),
+        (SearchTab::Playlists, results.playlists.len()),
+        (SearchTab::Genres, results.genres.len()),
+        (SearchTab::Tracks, results.tracks.len()),
+    ] {
+        if index < count {
+            return Some((section, index));
+        }
+        index -= count;
     }
-    offset += artists_len;
-
-    let albums_len = results.albums.len();
-    if global_idx < offset + albums_len {
-        return (SearchTab::Albums, global_idx - offset);
-    }
-    offset += albums_len;
-
-    let playlists_len = results.playlists.len();
-    if global_idx < offset + playlists_len {
-        return (SearchTab::Playlists, global_idx - offset);
-    }
-    offset += playlists_len;
-
-    let genres_len = results.genres.len();
-    if global_idx < offset + genres_len {
-        return (SearchTab::Genres, global_idx - offset);
-    }
-    offset += genres_len;
-
-    let tracks_len = results.tracks.len();
-    if global_idx < offset + tracks_len {
-        return (SearchTab::Tracks, global_idx - offset);
-    }
-
-    // Fallback
-    (SearchTab::Artists, 0)
+    None
 }
 
 /// Schedule inline list filtering without cloning the source column on every
@@ -1156,7 +1020,7 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
     };
     let mut comp_keys =
         if category == BrowseCategory::Library && !state.show_compilation_only_artists {
-            state.library.compilations.artist_keys.clone()
+            state.library.compilations.excluded_artists()
         } else {
             Default::default()
         };
@@ -1186,8 +1050,11 @@ fn run_list_filter(event_tx: &mpsc::Sender<Event>, state: &mut AppState, version
     state.list_filter.task = Some(crate::app::tasks::TaskLease::new(&task));
 }
 
-fn adventure_launcher_search(_event_tx: &mpsc::Sender<Event>, state: &mut AppState) -> Result<()> {
+fn adventure_launcher_search(event_tx: &mpsc::Sender<Event>, state: &mut AppState) -> Result<()> {
     state.adventure_launcher_request_id = state.adventure_launcher_request_id.wrapping_add(1);
+    state.sources.nav_tasks.remove("journey-search");
+    let request_id = state.adventure_launcher_request_id;
+    let generation = state.library_generation;
     let launcher = match state.popups.adventure_launcher_mut() {
         Some(l) => l,
         None => return Ok(()),
@@ -1202,65 +1069,97 @@ fn adventure_launcher_search(_event_tx: &mpsc::Sender<Event>, state: &mut AppSta
         return Ok(());
     }
 
-    use crate::services::{search_albums_with_ranking, search_with_ranking};
     let query = launcher.query.to_lowercase();
-    let mut artists = search_with_ranking(
-        &state.library.artists,
-        &query,
-        |a| &a.title,
-        SEARCH_RESULT_LIMIT,
-    );
-
-    // Also find artists whose aliases match the query (using normalized matching)
-    let alias_extras: Vec<_> = {
-        let existing_keys: std::collections::HashSet<&str> =
-            artists.iter().map(|a| a.rating_key.as_str()).collect();
-        let query_norm = crate::services::artist_alias_service::normalize_artist_name(&query);
-        state
-            .library
-            .artists
-            .iter()
-            .filter(|a| !existing_keys.contains(a.rating_key.as_str()))
-            .filter(|a| {
-                state
-                    .library
-                    .artist_aliases
-                    .get(&a.rating_key)
-                    .is_some_and(|aliases| {
-                        aliases.iter().any(|al| {
-                            let norm =
-                                crate::services::artist_alias_service::normalize_artist_name(al);
-                            norm.contains(&query_norm)
-                        })
-                    })
-            })
-            .cloned()
-            .collect()
-    };
-    artists.extend(alias_extras);
-
-    let albums = search_albums_with_ranking(&state.library.albums, &query, SEARCH_RESULT_LIMIT);
-    let navidrome = state.sources.active.navidrome().is_some();
-    let tracks = if navidrome {
-        search_with_ranking(
-            &state.library.all_tracks,
-            &query,
-            |t| &t.title,
-            SEARCH_RESULT_LIMIT,
-        )
-    } else {
-        vec![]
-    };
-    launcher.results = Some(SearchResults {
-        artists,
-        albums,
-        tracks,
-        ..Default::default()
-    });
-    launcher.loading = false;
+    launcher.results = None;
+    launcher.loading = true;
     launcher.item_index = 0;
     launcher.focus = SearchFocus::Input;
+    let catalog_artists = state.library.artists.clone();
+    let catalog_albums = state.library.albums.clone();
+    let catalog_tracks = state.library.all_tracks.clone();
+    let aliases = state.library.artist_aliases.clone();
+    let navidrome = state.sources.active.navidrome().is_some();
+    crate::app::sources::navidrome::effects::spawn(state, event_tx, "journey-search", async move {
+        let permit = SEARCH_WORKERS.acquire().await?;
+        let (live, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        let results = crate::app::tasks::spawn_blocking(move || {
+            let _permit = permit;
+            let mut is_cancelled = || {
+                matches!(
+                    cancelled.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                )
+            };
+            use crate::services::{search_albums_with_ranking_until, search_with_ranking_until};
+            let mut artists = search_with_ranking_until(
+                &catalog_artists,
+                &query,
+                |a| &a.title,
+                SEARCH_RESULT_LIMIT,
+                &mut is_cancelled,
+            );
 
+            // Also find artists whose aliases match the query (using normalized matching)
+            let alias_extras: Vec<_> = {
+                let existing_keys: std::collections::HashSet<&str> =
+                    artists.iter().map(|a| a.rating_key.as_str()).collect();
+                let query_norm =
+                    crate::services::artist_alias_service::normalize_artist_name(&query);
+                catalog_artists
+                    .iter()
+                    .take_while(|_| !is_cancelled())
+                    .filter(|a| !existing_keys.contains(a.rating_key.as_str()))
+                    .filter(|a| {
+                        !query_norm.trim().is_empty()
+                            && aliases.get(&a.rating_key).is_some_and(|aliases| {
+                                aliases.iter().any(|al| {
+                                    let norm =
+                                crate::services::artist_alias_service::normalize_artist_name(al);
+                                    norm.contains(&query_norm)
+                                })
+                            })
+                    })
+                    .take(SEARCH_RESULT_LIMIT.saturating_sub(artists.len()))
+                    .cloned()
+                    .collect()
+            };
+            artists.extend(alias_extras);
+
+            let albums = search_albums_with_ranking_until(
+                &catalog_albums,
+                &query,
+                SEARCH_RESULT_LIMIT,
+                &mut is_cancelled,
+            );
+            let tracks = if navidrome && !is_cancelled() {
+                search_with_ranking_until(
+                    &catalog_tracks,
+                    &query,
+                    |t| &t.title,
+                    SEARCH_RESULT_LIMIT,
+                    &mut is_cancelled,
+                )
+            } else {
+                vec![]
+            };
+            SearchResults {
+                artists,
+                albums,
+                tracks,
+                ..Default::default()
+            }
+        })
+        .await?;
+        drop(live);
+        Ok(vec![
+            SearchAction::AdventureLauncherResults {
+                generation,
+                request_id,
+                results,
+            }
+            .into(),
+        ])
+    });
     Ok(())
 }
 
@@ -1345,9 +1244,44 @@ pub(super) fn is_on_filter_column(state: &AppState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn punctuation_only_artist_filter_matches_literal_names() {
+        let (raw, normalized) = normalize_query("!!!");
+        assert!(fuzzy_matches("!!!", &raw, &normalized));
+        assert!(!fuzzy_matches("Artist", &raw, &normalized));
+    }
+
     use super::*;
     use crate::{app::runtime::Session, audio::AudioPlayer, library::track::Track};
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn confirming_a_filter_requires_a_current_match() {
+        let mut state = AppState::new();
+        state.artist_nav.reset(
+            "artists",
+            vec![BrowseItem::Artist {
+                key: "one".into(),
+                title: "One".into(),
+                thumb: None,
+                is_placeholder: false,
+            }],
+        );
+        state.list_filter.active = true;
+        state.list_filter.query = "other".into();
+        let (tx, _rx) = mpsc::channel(8);
+        for rows in [None, Some(vec![]), Some(vec![2])] {
+            state.list_filter.results =
+                rows.map(|matched_indices| crate::services::ListFilterResults {
+                    matched_indices,
+                    ..Default::default()
+                });
+            let actions = dispatch(&tx, SearchAction::SelectFilteredItem, &mut state).unwrap();
+            assert!(actions.is_empty());
+            assert!(state.list_filter.active);
+            assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+        }
+    }
 
     fn search_session() -> Session {
         let mut session = Session::with_audio(Default::default(), AudioPlayer::new_without_audio());

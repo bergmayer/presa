@@ -15,6 +15,7 @@ pub fn handle(event: PlaylistEvent, state: &mut AppState) -> Vec<Action> {
     {
         return vec![];
     }
+    state.playlist_nav.loading = false;
     let Some(playlist) = state
         .playlist_nav
         .columns
@@ -25,7 +26,6 @@ pub fn handle(event: PlaylistEvent, state: &mut AppState) -> Vec<Action> {
         return vec![];
     };
     let playlist_name = playlist.title().to_owned();
-    state.playlist_nav.loading = false;
     let tracks = match tracks {
         Ok(tracks) => tracks,
         Err(error) => {

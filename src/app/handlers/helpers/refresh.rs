@@ -55,7 +55,7 @@ pub fn refresh_current_view(state: &mut AppState) -> Vec<Action> {
     }
     if state.view == View::Settings
         && (state.settings_state.section == crate::app::state::SettingsSection::Libraries
-            || (state.settings_state.section == crate::app::state::SettingsSection::Textamp
+            || (state.settings_state.section == crate::app::state::SettingsSection::Presa
                 && state.settings_state.page == crate::app::state::SettingsPage::Caches))
     {
         return vec![SettingsAction::RefreshCacheStats.into()];

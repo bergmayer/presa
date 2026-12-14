@@ -1,8 +1,4 @@
-//! textamp - a music player for the terminal.
-//!
-//! The `textamp` binary uses ratatui + crossterm. The app module owns state
-//! and orchestration, including terminal input adapters. The ui module renders
-//! it; audio, config, server access, and services provide the underlying operations.
+//! Shared music-player core and feature-gated terminal, desktop and mobile frontends.
 
 pub mod app;
 pub mod audio;

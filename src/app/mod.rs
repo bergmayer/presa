@@ -31,7 +31,7 @@ pub use action::Action;
 pub use event::Event;
 #[cfg(feature = "terminal-ui")]
 pub use handlers::key_input::{AltCommand, CommandModifier, available_alt_commands};
-pub use state::{AppState, BrowseCategory, Focus, PlayStatus, RightPanelMode, View};
+pub use state::{AppState, BrowseCategory, Focus, PlayStatus, View};
 pub mod command_catalog;
 pub mod command_history;
 pub mod command_palette;

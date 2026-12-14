@@ -1,10 +1,10 @@
 @echo off
-REM Build script for textamp on Windows.
+REM Build script for presa on Windows.
 REM Usage: build.bat [--makepackage | --clean | --help]
 
 setlocal enabledelayedexpansion
 
-set "PKG_NAME=textamp"
+set "PKG_NAME=presa"
 set "MODE=build"
 
 :parse
@@ -27,7 +27,7 @@ if "%MODE%"=="clean" (
 )
 
 echo Building %PKG_NAME% (release)...
-cargo build --release --bin textamp
+cargo build --release --bin presa
 if errorlevel 1 exit /b 1
 
 echo.
@@ -45,7 +45,7 @@ exit /b 0
 :help
 echo Usage: build.bat [OPTIONS]
 echo.
-echo Builds the textamp binary.
+echo Builds the presa binary.
 echo.
 echo Options:
 echo   --makepackage       Placeholder (use cargo-wix or zip the binary)

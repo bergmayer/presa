@@ -1,12 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use presa::app::action::SearchAction;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::sources::{self, ActiveSource, LibraryChoice, SourceAction, manager};
+use presa::app::state::{SettingsFocus, SettingsSection, View};
+use presa::app::{Action, AppState};
+use presa::config::Config;
+use presa::library::{FolderLocation, FolderSource};
 use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::action::SearchAction;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::sources::{self, ActiveSource, LibraryChoice, SourceAction, manager};
-use textamp::app::state::{SettingsFocus, SettingsSection, View};
-use textamp::app::{Action, AppState};
-use textamp::config::Config;
-use textamp::library::{FolderLocation, FolderSource};
 
 fn config() -> Config {
     Config {
@@ -19,14 +19,14 @@ fn config() -> Config {
                 password_env: None,
             },
         }],
-        navidrome_sources: vec![textamp::navidrome::Source {
+        navidrome_sources: vec![presa::navidrome::Source {
             id: "nav".into(),
             name: "Navidrome account".into(),
             url: "https://nav.test/".into(),
             username: "listener".into(),
             libraries: vec![],
         }],
-        default_navidrome: Some(textamp::navidrome::Selection {
+        default_navidrome: Some(presa::navidrome::Selection {
             source_id: "nav".into(),
             folder: None,
         }),
@@ -49,7 +49,7 @@ fn tab_and_arrows_reach_all_categories() {
     manager::initialize(&mut state, &config());
     open_settings(&mut state);
     press(&mut state, KeyCode::Left);
-    for index in 0..textamp::app::state::SettingsState::CATEGORY_COUNT {
+    for index in 0..presa::app::state::SettingsState::CATEGORY_COUNT {
         assert_eq!(state.settings_state.category_index(), index);
         press(&mut state, KeyCode::Tab);
         assert_eq!(state.settings_state.focus, SettingsFocus::Content);
@@ -71,7 +71,7 @@ fn active_marker_is_visible_before_a_long_name_and_not_the_highlighted_row() {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let text: String = terminal
@@ -94,12 +94,12 @@ fn active_marker_is_visible_before_a_long_name_and_not_the_highlighted_row() {
 fn navidrome_account_has_one_named_choice_regardless_of_server_folders() {
     let mut config = config();
     let source = &mut config.navidrome_sources[0];
-    source.libraries = vec![textamp::navidrome::MusicFolder {
+    source.libraries = vec![presa::navidrome::MusicFolder {
         id: "1".into(),
         name: "Music Library".into(),
     }];
     let session = sources::navidrome::Session {
-        client: textamp::navidrome::Client::new(source, "fixture".into(), None).unwrap(),
+        client: presa::navidrome::Client::new(source, "fixture".into(), None).unwrap(),
         source: source.clone(),
         extensions: Default::default(),
     };
@@ -120,7 +120,7 @@ fn navidrome_account_has_one_named_choice_regardless_of_server_folders() {
     }
     state.sources.navidrome[0]
         .libraries
-        .push(textamp::navidrome::MusicFolder {
+        .push(presa::navidrome::MusicFolder {
             id: "2".into(),
             name: "Other".into(),
         });
@@ -151,7 +151,7 @@ fn manager_owns_navigation_and_refresh_keys_instead_of_the_underlying_view() {
     assert!(matches!(
         press(&mut state, KeyCode::F(5)).as_slice(),
         [Action::Settings(
-            textamp::app::action::SettingsAction::RescanSourceCache(_)
+            presa::app::action::SettingsAction::RescanSourceCache(_)
         )]
     ));
     assert!(matches!(
@@ -187,11 +187,11 @@ fn add_is_in_the_same_list_and_left_always_reaches_sidebar() {
 fn libraries_are_grouped_by_account_not_name() {
     let mut cfg = config();
     cfg.navidrome_sources[0].libraries = vec![
-        textamp::navidrome::MusicFolder {
+        presa::navidrome::MusicFolder {
             id: "1".into(),
             name: "Z music".into(),
         },
-        textamp::navidrome::MusicFolder {
+        presa::navidrome::MusicFolder {
             id: "2".into(),
             name: "A music".into(),
         },
@@ -212,7 +212,7 @@ fn manager_rows_skip_headings_and_click_preserves_viewport() {
         open_settings(&mut state);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+            .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
             .unwrap();
         let region = state.hit_regions.library_manager_rows.clone().unwrap();
         assert!(!region.rows.is_empty());
@@ -227,7 +227,7 @@ fn manager_rows_skip_headings_and_click_preserves_viewport() {
         assert!(mouse_input::handle_mouse(click, &mut state).is_empty());
         assert_eq!(state.popups.library_picker_index, index);
         terminal
-            .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+            .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
             .unwrap();
         assert_eq!(
             state
@@ -253,7 +253,7 @@ fn manager_rows_skip_headings_and_click_preserves_viewport() {
             assert!(matches!(
                 actions.as_slice(),
                 [Action::Settings(
-                    textamp::app::action::SettingsAction::RefreshCacheStats
+                    presa::app::action::SettingsAction::RefreshCacheStats
                 )]
             ));
         }
@@ -289,7 +289,7 @@ fn quick_switcher_is_compact_and_does_not_offer_management_commands() {
     let mut terminal = Terminal::new(TestBackend::new(140, 42)).unwrap();
     terminal
         .draw(|frame| {
-            let feedback = textamp::ui::render(frame, &state);
+            let feedback = presa::ui::render(frame, &state);
             state.apply_render_feedback(feedback);
         })
         .unwrap();
@@ -338,7 +338,7 @@ fn quick_switcher_is_compact_and_does_not_offer_management_commands() {
     open_settings(&mut state);
     terminal
         .draw(|frame| {
-            let feedback = textamp::ui::render(frame, &state);
+            let feedback = presa::ui::render(frame, &state);
             state.apply_render_feedback(feedback);
         })
         .unwrap();
@@ -347,7 +347,7 @@ fn quick_switcher_is_compact_and_does_not_offer_management_commands() {
 
 #[tokio::test]
 async fn switching_and_managing_are_separate_and_cancel_preserves_player_state() {
-    use textamp::app::dispatch::dispatch_action;
+    use presa::app::dispatch::dispatch_action;
     let mut state = AppState::new();
     let mut config = config();
     manager::initialize(&mut state, &config);
@@ -355,7 +355,7 @@ async fn switching_and_managing_are_separate_and_cancel_preserves_player_state()
     state.playback.position_ms = 1234;
     state.set_view(View::Browse);
 
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     for action in [
         SearchAction::OpenLibraryPicker,
@@ -418,7 +418,7 @@ fn up_from_first_saved_library_returns_to_settings_menu() {
     assert_eq!(state.popups.library_picker_index, 0);
     assert_eq!(state.settings_state.focus, SettingsFocus::Sections);
     press(&mut state, KeyCode::Down);
-    assert_eq!(state.settings_state.section, SettingsSection::Textamp);
+    assert_eq!(state.settings_state.section, SettingsSection::Presa);
     press(&mut state, KeyCode::Right);
     assert_eq!(state.settings_state.focus, SettingsFocus::Content);
     assert!(state.popups.library_dialog().is_none());
@@ -426,7 +426,7 @@ fn up_from_first_saved_library_returns_to_settings_menu() {
 
 #[test]
 fn manager_buttons_and_f5_use_the_selected_library_without_switching_playback() {
-    use textamp::app::action::SettingsAction;
+    use presa::app::action::SettingsAction;
     for (width, height) in [(30, 16), (60, 20), (110, 35)] {
         let mut state = AppState::new();
         manager::initialize(&mut state, &config());
@@ -435,7 +435,7 @@ fn manager_buttons_and_f5_use_the_selected_library_without_switching_playback() 
         state.playback.position_ms = 3210;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+            .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
             .unwrap();
         assert_eq!(state.hit_regions.library_manager_actions.len(), 3);
         let (rect, _) = state
@@ -470,7 +470,7 @@ fn manager_buttons_and_f5_use_the_selected_library_without_switching_playback() 
 
 #[test]
 fn combined_connection_form_keeps_focused_fields_and_buttons_visible_in_short_terminals() {
-    use textamp::app::sources::dialogs::{Dialog, ServerForm};
+    use presa::app::sources::dialogs::{Dialog, ServerForm};
     for (width, height) in [(30, 10), (60, 16), (110, 35)] {
         let mut state = AppState::new();
         open_settings(&mut state);
@@ -485,7 +485,7 @@ fn combined_connection_form_keeps_focused_fields_and_buttons_visible_in_short_te
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         for focus in 0..10 {
             terminal
-                .draw(|f| state.apply_render_feedback(textamp::ui::render(f, &state)))
+                .draw(|f| state.apply_render_feedback(presa::ui::render(f, &state)))
                 .unwrap();
             let text = terminal
                 .backend()

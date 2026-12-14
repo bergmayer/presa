@@ -61,8 +61,16 @@ pub fn reconcile(state: &mut AppState, events: &mpsc::Sender<Event>) {
         slot,
         move |generation, request_id| async move {
             let params = [("id", id)];
-            let response = client.call("getAlbumInfo2", &params).await?;
-            let info = AlbumInfo::from_response(&response["albumInfo"]);
+            let fetch = || async {
+                match client.call("getAlbumInfo2", &params).await {
+                    Ok(response) => Ok(AlbumInfo::from_response(&response["albumInfo"])),
+                    Err(error) if crate::navidrome::item_unavailable(&error, "getAlbumInfo2") => {
+                        Ok(AlbumInfo::default())
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            let info = fetch().await?;
             if info.link.is_none() || !info.review.is_empty() {
                 return Ok(vec![NavAction::AlbumNotes { key, info }.into()]);
             }
@@ -84,8 +92,10 @@ pub fn reconcile(state: &mut AppState, events: &mpsc::Sender<Event>) {
             }
             for delay in [5, 15] {
                 tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                let response = client.call("getAlbumInfo2", &params).await?;
-                let info = AlbumInfo::from_response(&response["albumInfo"]);
+                let info = fetch().await?;
+                if info.link.is_none() && info.review.is_empty() {
+                    break;
+                }
                 if !info.review.is_empty() {
                     return Ok(vec![NavAction::AlbumNotes { key, info }.into()]);
                 }

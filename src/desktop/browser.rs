@@ -109,16 +109,26 @@ pub enum Origin {
     AlphabetJump,
     LibraryJump,
 }
-pub const GRID_COVER_SIZE: f32 = 72.;
+pub const PLAIN_ROW_HEIGHT: f32 = 33.;
+pub const TRACK_ROW_HEIGHT: f32 = 48.;
+pub use crate::app::view_options::GRID_COVER_POINTS as GRID_COVER_SIZE;
 pub const GRID_ROW_HEIGHT: f32 = 138.;
 
 impl Column {
     pub fn grid_cover_size(&self) -> f32 {
-        GRID_COVER_SIZE + 16. * f32::from(self.grid_artwork_size)
+        crate::app::view_options::cover_points(true, self.grid_artwork_size)
     }
 
     pub fn list_cover_size(&self) -> f32 {
-        crate::ui::layout::SMALL_ARTWORK + 16. * f32::from(self.grid_artwork_size)
+        crate::app::view_options::cover_points(false, self.grid_artwork_size)
+    }
+
+    pub fn navigation_row_height(&self) -> f32 {
+        if self.artist_header.is_some() {
+            TRACK_ROW_HEIGHT
+        } else {
+            PLAIN_ROW_HEIGHT
+        }
     }
 
     pub fn row_height(&self) -> f32 {
@@ -131,9 +141,9 @@ impl Column {
         } else if self.artwork_visible {
             self.list_cover_size() + 16.
         } else if !self.tracks.is_empty() {
-            48.
+            TRACK_ROW_HEIGHT
         } else {
-            33.
+            PLAIN_ROW_HEIGHT
         }
     }
     pub fn target(&self, generation: u64, column: usize, row: usize) -> Option<Target> {
@@ -596,17 +606,8 @@ pub fn columns(state: &AppState) -> Vec<Column> {
                     if let Some(crate::app::state::PlayAllRow::Album { rating_key, .. }) =
                         &c.play_all_row
                     {
-                        if !state.downloads.is_offline()
-                            && !state.sources.nav_tasks.contains_key("metadata-write")
-                        {
-                            result.album_favorite =
-                                crate::app::sources::navidrome::commands::favorite_status(
-                                    state,
-                                    &crate::app::sources::navidrome::commands::FavoriteItem::Album(
-                                        rating_key.clone(),
-                                    ),
-                                );
-                        }
+                        result.album_favorite =
+                            crate::app::column_controls::album_favorite(state, rating_key);
                         result.downloaded = crate::app::downloads::album_download_complete(
                             state,
                             rating_key,
@@ -1085,7 +1086,7 @@ mod navigation_tests {
     }
 
     #[test]
-    fn alphabet_rail_follows_displayed_order_including_shuffle() {
+    fn alphabet_rail_follows_displayed_order_and_hides_for_shuffle() {
         use crate::app::state::{BrowseColumn, ColumnSortMode};
         let mut state = AppState::new();
         let mut rows = vec![BrowseItem::AllArtists];
@@ -1096,8 +1097,9 @@ mod navigation_tests {
             is_placeholder: false,
         }));
         state.artist_nav.columns = vec![BrowseColumn::new("artists", rows)];
-        state.artist_nav.columns[0].sort_mode = ColumnSortMode::Shuffled;
         assert_eq!(columns(&state)[0].alphabet, ['Z', 'A']);
+        state.artist_nav.columns[0].sort_mode = ColumnSortMode::Shuffled;
+        assert!(columns(&state)[0].alphabet.is_empty());
     }
 
     #[test]
@@ -1140,7 +1142,7 @@ mod navigation_tests {
         let play = projected[0].header_controls.first().unwrap();
         assert_eq!(play.label, "Play All Tracks");
         assert!(
-            matches!(play.actions.as_slice(), [crate::app::Action::Queue(crate::app::action::QueueAction::PlayTracksNow(tracks))] if tracks.len() == 1)
+            matches!(play.actions.as_slice(), [crate::app::Action::Queue(crate::app::action::QueueAction::UseTrackSelection { selection, .. })] if selection.materialize().len() == 1)
         );
     }
 

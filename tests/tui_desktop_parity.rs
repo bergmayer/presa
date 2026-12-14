@@ -1,26 +1,26 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
-use textamp::app::{
+use presa::app::{
     Action, AppState,
     action::{BrowseAction, NavigationAction, SettingsAction},
     handlers::{dispatch_navigation, key_input, mouse_input},
     state::*,
 };
-use textamp::config::Config;
-use textamp::library::models::{Artist, Track};
+use presa::config::Config;
+use presa::library::models::{Artist, Track};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
 fn fixture() -> AppState {
     let mut state = AppState::new();
-    let source = textamp::navidrome::Source {
+    let source = presa::navidrome::Source {
         id: "fixture".into(),
         name: "Fixture".into(),
         url: "http://127.0.0.1:9".into(),
         username: "fixture".into(),
         libraries: vec![],
     };
-    state.sources.active = textamp::app::sources::ActiveSource::Navidrome(Box::new(
-        textamp::app::sources::navidrome::Session {
-            client: textamp::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
+    state.sources.active = presa::app::sources::ActiveSource::Navidrome(Box::new(
+        presa::app::sources::navidrome::Session {
+            client: presa::navidrome::Client::new(&source, "fixture".into(), None).unwrap(),
             source,
             extensions: Default::default(),
         },
@@ -64,10 +64,10 @@ fn draw(state: &mut AppState, width: u16, height: u16) -> Buffer {
     state.terminal_height = height;
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, state)))
         .unwrap();
     let buffer = terminal.backend().buffer().clone();
-    if let Ok(directory) = std::env::var("TEXTAMP_TUI_REVIEW_DIR") {
+    if let Ok(directory) = std::env::var("PRESA_TUI_REVIEW_DIR") {
         let path = std::path::Path::new(&directory);
         std::fs::create_dir_all(path).unwrap();
         let lines: Vec<String> = buffer
@@ -251,7 +251,7 @@ fn queue_stays_on_the_right_and_tools_and_artist_labels_are_operable() {
                 assert!(matches!(
                     click(&mut state, link.area).as_slice(),
                     [Action::Browse(BrowseAction::OpenDetailsInLibrary {
-                        destination: textamp::app::library_details::Destination::Artist,
+                        destination: presa::app::library_details::Destination::Artist,
                         ..
                     })]
                 ));
@@ -316,7 +316,7 @@ fn about_restores_colored_ansi_art_and_settings_do_not_offer_output_routing() {
         );
     }
     assert!(
-        textamp::app::command_palette::global_entries()
+        presa::app::command_palette::global_entries()
             .iter()
             .all(|entry| !entry.label.contains("Sound Output"))
     );
@@ -333,7 +333,7 @@ fn library_roots_share_source_actions_and_preserve_playback() {
     ] {
         let mut state = fixture();
         state.playback.position_ms = 12_345;
-        let actions = textamp::app::sidebar::open_root(root, &mut state);
+        let actions = presa::app::sidebar::open_root(root, &mut state);
         assert_eq!(state.desktop_library_root, root);
         assert_eq!(state.browse_column_offset(), expected_offset);
         assert_eq!(state.playback.position_ms, 12_345);
@@ -379,7 +379,7 @@ fn now_playing_multi_artist_fields_link_names_without_linking_the_track_title() 
 
 #[test]
 fn headers_filter_and_commands_have_keyboard_and_pointer_targets() {
-    use textamp::app::{
+    use presa::app::{
         action::SearchAction,
         column_controls::{ColumnControl, ColumnHeaderFocus},
     };
@@ -548,7 +548,7 @@ fn columns_overflow_with_fixed_sidebar_and_scroll_back_to_parents() {
 
 #[test]
 fn queue_toggle_and_back_are_independent_of_workspace() {
-    use textamp::app::action::NavigationAction;
+    use presa::app::action::NavigationAction;
     let mut state = fixture();
     for view in [View::Browse, View::NowPlaying] {
         state.view = view;
@@ -602,7 +602,7 @@ fn notifications_share_the_bottom_right_footer_and_do_not_cover_content() {
 
 #[tokio::test]
 async fn journey_has_the_same_explicit_endpoint_preview_flow_in_both_frontends() {
-    use textamp::app::{action::SearchAction, handlers::dispatch_search, journey::JourneyControl};
+    use presa::app::{action::SearchAction, handlers::dispatch_search, journey::JourneyControl};
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     for desktop in [false, true] {
         let mut state = fixture();
@@ -616,7 +616,7 @@ async fn journey_has_the_same_explicit_endpoint_preview_flow_in_both_frontends()
             let launcher = state.popups.adventure_launcher_mut().unwrap();
             launcher.step = step;
             launcher.search_tab = SearchTab::Tracks;
-            launcher.results = Some(textamp::library::models::SearchResults {
+            launcher.results = Some(presa::library::models::SearchResults {
                 tracks: vec![Track {
                     rating_key: key.into(),
                     title: format!("{key} track"),
@@ -703,7 +703,7 @@ async fn journey_has_the_same_explicit_endpoint_preview_flow_in_both_frontends()
 
 #[tokio::test]
 async fn journey_endpoint_fields_and_buttons_are_keyboard_and_mouse_operable() {
-    use textamp::app::{action::SearchAction, handlers::dispatch_search, journey::JourneyControl};
+    use presa::app::{action::SearchAction, handlers::dispatch_search, journey::JourneyControl};
     let mut state = fixture();
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     dispatch_search::dispatch(&tx, SearchAction::OpenAdventureLauncher, &mut state).unwrap();
@@ -799,21 +799,39 @@ async fn journey_endpoint_fields_and_buttons_are_keyboard_and_mouse_operable() {
 
 #[test]
 fn transport_keeps_metadata_centered_and_seeking_separate_from_navigation() {
-    use textamp::app::{action::PlaybackAction, transport_controls::TransportControl};
+    use presa::app::{action::PlaybackAction, transport_controls::TransportControl};
     let mut state = fixture();
-    state.playback.status = textamp::app::PlayStatus::Paused;
+    state.playback.status = presa::app::PlayStatus::Paused;
     state.playback.duration_ms = 123_000;
     for view in [View::Browse, View::NowPlaying] {
         state.view = view;
         draw(&mut state, 120, 35);
         let transport = state.hit_regions.transport.as_ref().unwrap().clone();
         assert_eq!(transport.area.height, 5);
-        assert!(
-            transport
+        for control in [
+            TransportControl::Favorite,
+            TransportControl::Lyrics,
+            TransportControl::Info,
+            TransportControl::Similar,
+        ] {
+            let (rect, _) = transport
                 .controls
                 .iter()
-                .any(|(_, control)| *control == TransportControl::Lyrics)
-        );
+                .find(|(_, target)| *target == control)
+                .expect("transport button");
+            assert!(rect.y > transport.play_pause.y);
+            let expected = presa::app::transport_controls::activate(&mut state, control);
+            let actions = mouse_input::handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut state,
+            );
+            assert_eq!(format!("{actions:?}"), format!("{expected:?}"));
+        }
         let actions = mouse_input::handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -871,7 +889,7 @@ fn visible_artist_names_have_keyboard_access_through_the_shared_jump_action() {
         &Config::default(),
     );
     assert!(
-        matches!(actions.as_slice(),[Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:textamp::app::library_details::Destination::Artist})] if track.grandparent_title.as_deref()==Some(name.as_str()))
+        matches!(actions.as_slice(),[Action::Browse(BrowseAction::OpenDetailsInLibrary{track,destination:presa::app::library_details::Destination::Artist})] if track.grandparent_title.as_deref()==Some(name.as_str()))
     );
     assert!(state.tui_artist_focus.is_none());
 }
@@ -894,7 +912,7 @@ fn terminal_header_and_transport_focus_do_not_intercept_desktop_navigation() {
 
 #[test]
 fn closing_a_filter_reveals_the_retained_selection_in_the_unfiltered_column() {
-    use textamp::app::{action::SearchAction, handlers::dispatch_search};
+    use presa::app::{action::SearchAction, handlers::dispatch_search};
     let mut state = fixture();
     state.docked_queue.set_visible(false);
     state.category_column_focused = false;
@@ -926,6 +944,27 @@ fn closing_a_filter_reveals_the_retained_selection_in_the_unfiltered_column() {
         .expect("retained artist must remain visible after removing the filter");
     assert!((10..=18).contains(&selected_row));
     assert_eq!(state.artist_nav.columns[0].selected_index, 60);
+}
+
+#[test]
+fn shift_letter_uses_highlighted_initial_in_both_terminal_encodings() {
+    let mut state = fixture();
+    state.artist_nav.columns[0] = long_artist_column();
+    state.artist_nav.columns[0].selected_index = 80;
+    state.category_column_focused = false;
+    for (letter, modifiers) in [('i', KeyModifiers::SHIFT), ('I', KeyModifiers::NONE)] {
+        state.artist_nav.columns[0].selected_index = 80;
+        key(&mut state, KeyCode::Char('a'));
+        assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+        state.scroll.browse = None;
+        key_input::handle_key(
+            KeyEvent::new(KeyCode::Char(letter), modifiers),
+            &mut state,
+            &Config::default(),
+        );
+        assert_eq!(state.scroll.browse, Some((0, 0)));
+        assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+    }
 }
 
 #[test]
@@ -1020,11 +1059,11 @@ fn opening_a_child_after_manual_pan_reveals_it_and_keeps_it_visible() {
     draw(&mut state, 100, 30);
     let (tx, _) = tokio::sync::mpsc::channel(8);
     let request_id = state.artist_nav_request_id;
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let tracks = state.queue.tracks.clone();
-    textamp::app::handlers::dispatch_miller::dispatch(
+    presa::app::handlers::dispatch_miller::dispatch(
         &tx,
-        textamp::app::action::MillerAction::AlbumTracksForMillerLoaded {
+        presa::app::action::MillerAction::AlbumTracksForMillerLoaded {
             request_id,
             album_key: "replacement".into(),
             album_title: "Replacement".into(),
@@ -1054,12 +1093,12 @@ fn opening_a_child_after_manual_pan_reveals_it_and_keeps_it_visible() {
 fn description_field_submits_without_losing_history_or_opening_a_dialog() {
     let mut state = fixture();
     state.sources.nav_collection = Some(
-        textamp::app::sources::navidrome::commands::CollectionKind::AudioMuse(
-            textamp::audiomuse::Feature::Describe,
+        presa::app::sources::navidrome::commands::CollectionKind::AudioMuse(
+            presa::audiomuse::Feature::Describe,
         ),
     );
     state.artist_nav.reset(
-        "Description history",
+        "Describe Music",
         vec![BrowseItem::Description {
             query: "trumpet rock".into(),
         }],
@@ -1071,13 +1110,13 @@ fn description_field_submits_without_losing_history_or_opening_a_dialog() {
         key(&mut state, KeyCode::Char(c));
     }
     let actions = key(&mut state, KeyCode::Enter);
-    let [Action::Source(textamp::app::sources::SourceAction::AudioMuse(command))] =
+    let [Action::Source(presa::app::sources::SourceAction::AudioMuse(command))] =
         actions.as_slice()
     else {
         panic!("description must use the shared source search command");
     };
     assert!(
-        matches!(command.as_ref(), textamp::app::sources::audiomuse::Command::Search { query, .. } if query == "quiet jazz")
+        matches!(command.as_ref(), presa::app::sources::audiomuse::Command::Search { query, .. } if query == "quiet jazz")
     );
     assert!(matches!(state.popups.modal(), Modal::Closed));
     assert_eq!(state.artist_nav.columns[0].items[0].title(), "trumpet rock");
@@ -1085,7 +1124,7 @@ fn description_field_submits_without_losing_history_or_opening_a_dialog() {
 
 #[test]
 fn closing_the_decades_root_leaves_zero_columns() {
-    use textamp::app::column_controls::ColumnControl;
+    use presa::app::column_controls::ColumnControl;
     let mut state = fixture();
     state.docked_queue.set_visible(false);
     state.browse_category = BrowseCategory::Decades;
@@ -1106,7 +1145,7 @@ fn closing_the_decades_root_leaves_zero_columns() {
     click(&mut state, close);
     state.active_library = Some("fixture-library".into());
     let (tx, _) = tokio::sync::mpsc::channel(8);
-    let follow = textamp::app::handlers::dispatch_browse::dispatch(
+    let follow = presa::app::handlers::dispatch_browse::dispatch(
         &tx,
         BrowseAction::TagListLoaded {
             library_key: "fixture-library".into(),
@@ -1149,12 +1188,8 @@ fn closing_the_decades_root_leaves_zero_columns() {
         refresh.as_slice(),
         [Action::Browse(BrowseAction::RefreshTagView)]
     ));
-    textamp::app::handlers::dispatch_browse::dispatch(
-        &tx,
-        BrowseAction::RefreshTagView,
-        &mut state,
-    )
-    .unwrap();
+    presa::app::handlers::dispatch_browse::dispatch(&tx, BrowseAction::RefreshTagView, &mut state)
+        .unwrap();
     let buffer = draw(&mut state, 120, 32);
     let reopened = &state.hit_regions.miller_columns.as_ref().unwrap().columns[0];
     let title: String = (reopened.area.x..reopened.area.right())
@@ -1171,8 +1206,8 @@ fn closing_the_decades_root_leaves_zero_columns() {
 
 #[test]
 fn closing_the_folder_root_removes_its_header_until_reopened_from_the_sidebar() {
-    use textamp::app::{action::FolderAction, column_controls::ColumnControl};
-    use textamp::library::folder::{FolderColumn, FolderNavigationState};
+    use presa::app::{action::FolderAction, column_controls::ColumnControl};
+    use presa::library::folder::{FolderColumn, FolderNavigationState};
 
     let mut state = fixture();
     state.browse_category = BrowseCategory::Folders;
@@ -1236,7 +1271,7 @@ fn shift_click_next_in_track_details_queues_the_selected_track_and_following() {
         &mut state,
     );
     assert!(
-        matches!(actions.as_slice(), [Action::Queue(textamp::app::action::QueueAction::EnqueueTracksNext(tracks))] if tracks.len() == 2 && tracks[1].rating_key == "second")
+        matches!(actions.as_slice(), [Action::Queue(presa::app::action::QueueAction::EnqueueTracksNext(tracks))] if tracks.len() == 2 && tracks[1].rating_key == "second")
     );
     let buffer = draw(&mut state, 160, 40);
     let footer: String = (0..160).map(|x| buffer[(x, 39)].symbol()).collect();
@@ -1270,9 +1305,9 @@ fn tab_traversal_preserves_workspace_and_operates_queue_tools() {
 
 #[test]
 fn arrows_reach_transport_controls_and_tab_leaves_the_panel() {
-    use textamp::app::{action::PlaybackAction, transport_controls::TransportControl as Control};
+    use presa::app::{action::PlaybackAction, transport_controls::TransportControl as Control};
     let mut state = fixture();
-    state.playback.status = textamp::app::PlayStatus::Paused;
+    state.playback.status = presa::app::PlayStatus::Paused;
     state.playback.duration_ms = 123_000;
     draw(&mut state, 140, 40);
     key_input::handle_key(
@@ -1303,7 +1338,12 @@ fn arrows_reach_transport_controls_and_tab_leaves_the_panel() {
             Action::Playback(PlaybackAction::ShowLyrics)
         ]
     ));
-    key(&mut state, KeyCode::Down); // Mute
+    key(&mut state, KeyCode::Down); // Info
+    assert_eq!(state.tui_transport_focus, Some(Control::Info));
+    key(&mut state, KeyCode::Down);
+    if state.tui_transport_focus == Some(Control::Similar) {
+        key(&mut state, KeyCode::Down);
+    } // Mute
     assert!(matches!(
         key(&mut state, KeyCode::Enter).as_slice(),
         [Action::Playback(PlaybackAction::ToggleMute)]
@@ -1363,8 +1403,8 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
         (View::NowPlaying, true, true, "Compact", 70, 22),
     ] {
         let mut state = fixture();
-        if let Ok(name) = std::env::var("TEXTAMP_TUI_REVIEW_THEME") {
-            state.theme = *textamp::app::theme::ThemeName::all()
+        if let Ok(name) = std::env::var("PRESA_TUI_REVIEW_THEME") {
+            state.theme = *presa::app::theme::ThemeName::all()
                 .iter()
                 .find(|theme| theme.display_name() == name)
                 .expect("known review theme");
@@ -1406,7 +1446,7 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
         state.artwork.mode = ArtworkMode::Braille;
         state.waveform.track_key = Some("track-0".into());
         state.waveform.phase = AnalysisPhase::Ready(std::sync::Arc::new(
-            textamp::media::generate_waveform_from_pcm(
+            presa::media::generate_waveform_from_pcm(
                 "track-0".into(),
                 123_000,
                 &(0..1024)
@@ -1449,7 +1489,7 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
                     .all(|region| region.area.right() <= transport.area.right())
             );
         }
-        if let Ok(directory) = std::env::var("TEXTAMP_TUI_REVIEW_DIR") {
+        if let Ok(directory) = std::env::var("PRESA_TUI_REVIEW_DIR") {
             for extension in ["json", "txt"] {
                 let root = std::path::Path::new(&directory);
                 std::fs::copy(
@@ -1460,6 +1500,11 @@ fn review_layouts_keep_the_transport_and_drawer_frames_inside_the_window() {
             }
         }
     }
+}
+
+#[test]
+fn reversing_a_player_animation_preserves_its_presented_position() {
+    use std::time::{Duration, Instant};
     let mut state = fixture();
     let start = Instant::now() - Duration::from_millis(80);
     state.tui_motion.initialize(true, false, false, start);
@@ -1518,8 +1563,8 @@ fn inline_filter_leaves_adjacent_columns_and_their_keyboard_navigation_intact() 
     state.artist_nav.focused_column = 1;
     let buffer = draw(&mut state, 160, 32);
     let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-    assert!(text.contains("Unrelated release"));
-    assert!(text.contains("Another release"));
+    assert!(text.contains("Unrelated") && text.contains("Another"));
+    assert_eq!(text.matches("release").count(), 2);
     let actions = key_input::handle_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut state,
@@ -1527,7 +1572,7 @@ fn inline_filter_leaves_adjacent_columns_and_their_keyboard_navigation_intact() 
     );
     assert!(!actions.iter().any(|action| matches!(
         action,
-        textamp::app::Action::Search(textamp::app::action::SearchAction::FilteredListDown)
+        presa::app::Action::Search(presa::app::action::SearchAction::FilteredListDown)
     )));
     assert_eq!(state.artist_nav.columns.len(), 2);
     assert_eq!(state.artist_nav.focused_column, 1);
@@ -1535,7 +1580,7 @@ fn inline_filter_leaves_adjacent_columns_and_their_keyboard_navigation_intact() 
 
 #[tokio::test]
 async fn opening_artist_details_focuses_and_reveals_the_existing_destination() {
-    use textamp::app::handlers::dispatch_search;
+    use presa::app::handlers::dispatch_search;
     let mut state = fixture();
     state.category_column_focused = false;
     state.artist_nav.columns.push(BrowseColumn::new(
@@ -1562,7 +1607,7 @@ async fn opening_artist_details_focuses_and_reveals_the_existing_destination() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     dispatch_search::dispatch(
         &tx,
-        textamp::app::action::SearchAction::ShowArtistInfo {
+        presa::app::action::SearchAction::ShowArtistInfo {
             artist_key: "artist".into(),
             artist_name: "Artist A".into(),
         },
@@ -1607,7 +1652,7 @@ fn enter_on_a_library_track_opens_details_without_queue_actions() {
 
 #[test]
 fn backspace_restores_a_jump_but_keeps_its_text_editing_role_in_a_filter() {
-    use textamp::app::{action::SearchAction, navigation_history};
+    use presa::app::{action::SearchAction, navigation_history};
     let mut state = fixture();
     navigation_history::record(&mut state);
     state.artist_nav = BrowseNavigationState::with_root("Jump", vec![]);
@@ -1689,7 +1734,7 @@ fn shift_status_changes_only_on_modifier_events_and_releases_do_not_activate() {
     state.track_pane_focused = true;
     state.track_pane_index = 1;
     assert_eq!(
-        textamp::app::tui_navigation::status(&state).as_deref(),
+        presa::app::tui_navigation::status(&state).as_deref(),
         Some("Play Next")
     );
     for (kind, expected) in [
@@ -1709,7 +1754,7 @@ fn shift_status_changes_only_on_modifier_events_and_releases_do_not_activate() {
             .is_empty()
         );
         assert_eq!(
-            textamp::app::tui_navigation::status(&state).as_deref(),
+            presa::app::tui_navigation::status(&state).as_deref(),
             Some(expected)
         );
     }
@@ -1758,6 +1803,7 @@ fn reversed_player_transitions_do_not_include_library_cells_inside_the_player() 
         .tui_motion
         .initialize(false, false, false, Instant::now() - Duration::from_secs(1));
     draw(&mut state, 100, 35);
+    let mut overlays = 0;
     for view in [
         View::NowPlaying,
         View::Browse,
@@ -1774,6 +1820,7 @@ fn reversed_player_transitions_do_not_include_library_cells_inside_the_player() 
         );
         let buffer = draw(&mut state, 100, 35);
         if let Some(overlay) = state.hit_regions.player_overlay {
+            overlays += 1;
             let text: String = (overlay.y..overlay.bottom())
                 .flat_map(|y| (overlay.x..overlay.right()).map(move |x| (x, y)))
                 .map(|(x, y)| buffer[(x, y)].symbol())
@@ -1781,6 +1828,10 @@ fn reversed_player_transitions_do_not_include_library_cells_inside_the_player() 
             assert!(!text.contains("LIBRARYLEAK"));
         }
     }
+    assert!(
+        overlays > 0,
+        "a reversed transition must present the player"
+    );
 }
 
 #[test]
@@ -1793,7 +1844,7 @@ fn artist_artwork_uses_the_library_artwork_preference_and_reclaims_hidden_space(
         artist_key: "artist".into(),
         artist_name: "Artist A".into(),
         request_id: 1,
-        document: textamp::services::biography::Biography {
+        document: presa::services::biography::Biography {
             text: "Biography marker".into(),
             ..Default::default()
         },
@@ -1829,6 +1880,94 @@ fn artist_artwork_uses_the_library_artwork_preference_and_reclaims_hidden_space(
 }
 
 #[test]
+fn artwork_grid_scrolls_by_line_until_the_last_caption() {
+    let mut state = fixture();
+    state.tui_sidebar_visible = false;
+    state.docked_queue.set_visible(false);
+    state.category_column_focused = false;
+    state.album_grid = true;
+    let mut column = BrowseColumn::new(
+        "Albums",
+        (0..120)
+            .map(|i| BrowseItem::Album {
+                key: i.to_string(),
+                title: format!("Album {i}"),
+                artist: "Artist".into(),
+                year: None,
+                thumb: None,
+                is_placeholder: false,
+            })
+            .collect(),
+    );
+    column.artwork_visible = true;
+    state.artist_nav.columns = vec![column];
+    draw(&mut state, 80, 32);
+    let (_, first, _) = state.hit_regions.miller_item_rows[0];
+    let region = state.hit_regions.miller_columns.as_ref().unwrap().columns[0].clone();
+    let mouse = |state: &mut AppState, kind, x, y| {
+        mouse_input::handle_mouse(
+            MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            state,
+        )
+    };
+    mouse(&mut state, MouseEventKind::ScrollDown, first.x, first.y);
+    draw(&mut state, 80, 32);
+    assert_eq!(state.hit_regions.grid_scroll[0].1.first, 1);
+    assert_eq!(
+        state.hit_regions.miller_item_rows[0].1.height,
+        first.height - 1
+    );
+    assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+    mouse(
+        &mut state,
+        MouseEventKind::Down(MouseButton::Left),
+        region.area.right() - 1,
+        region.inner.bottom() - 1,
+    );
+    draw(&mut state, 80, 32);
+    let scroll = state.hit_regions.grid_scroll[0].1;
+    assert_eq!(scroll.first, scroll.max_first);
+    assert_eq!(state.hit_regions.miller_item_rows.last().unwrap().2, 119);
+    assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+    mouse(
+        &mut state,
+        MouseEventKind::Drag(MouseButton::Left),
+        region.area.right() - 1,
+        region.inner.y + region.inner.height / 2,
+    );
+    draw(&mut state, 80, 32);
+    let middle = state.hit_regions.grid_scroll[0].1.first;
+    assert!((1..scroll.max_first).contains(&middle));
+    mouse(
+        &mut state,
+        MouseEventKind::Up(MouseButton::Left),
+        region.area.right() - 1,
+        region.inner.y + region.inner.height / 2,
+    );
+    state.scroll.scroll_cooldown = None;
+    mouse(&mut state, MouseEventKind::ScrollUp, first.x, first.y);
+    draw(&mut state, 80, 32);
+    assert_eq!(state.hit_regions.grid_scroll[0].1.first, middle - 1);
+    assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+    key(&mut state, KeyCode::Down);
+    draw(&mut state, 80, 32);
+    assert!(state.artist_nav.columns[0].selected_index > 0);
+    let selected = state.artist_nav.columns[0].selected_index;
+    assert!(
+        state
+            .hit_regions
+            .miller_item_rows
+            .iter()
+            .any(|(_, area, index)| { *index == selected && area.height == first.height })
+    );
+}
+
+#[test]
 fn album_artwork_captions_move_below_large_covers_and_keep_the_year() {
     let mut state = fixture();
     state.tui_sidebar_visible = false;
@@ -1848,31 +1987,51 @@ fn album_artwork_captions_move_below_large_covers_and_keep_the_year() {
     );
     column.artwork_visible = true;
     state.artist_nav.columns = vec![column];
-    for large in [false, true] {
-        state.album_grid = large;
+    for (grid, size) in [false, true]
+        .into_iter()
+        .flat_map(|grid| (0..=8).map(move |size| (grid, size)))
+    {
+        state.album_grid = grid;
+        state.column_artwork_sizes.insert("albums".into(), size);
         let buffer = draw(&mut state, 80, 32);
         let rows = buffer
             .content
             .chunks(80)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>();
-        let (y, x) = rows
-            .iter()
-            .enumerate()
-            .find_map(|(y, row)| {
-                row.find("Night Signals (2024)")
-                    .map(|x| (y, unicode_width::UnicodeWidthStr::width(&row[..x])))
+        let (_, tile, _) = state.hit_regions.miller_item_rows[0];
+        let caption = (tile.y..tile.bottom())
+            .map(|y| {
+                (tile.x..tile.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
             })
-            .expect("album caption includes its year");
-        let inner = state.hit_regions.miller_columns.as_ref().unwrap().columns[0].inner;
-        if large {
-            let (_, tile, _) = state.hit_regions.miller_item_rows[0];
-            let midpoint = x + "Night Signals (2024)".len() / 2;
-            assert!(midpoint.abs_diff(usize::from(tile.x + tile.width / 2)) <= 1);
-            assert!(y > usize::from(inner.y + 1));
+            .collect::<Vec<_>>();
+        let y = caption
+            .iter()
+            .position(|line| line.contains("Night"))
+            .expect("album title")
+            + usize::from(tile.y);
+        let x = usize::from(tile.x) + caption[y - usize::from(tile.y)].find("Night").unwrap();
+        let caption_words = caption
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect::<Vec<_>>();
+        assert!(
+            caption_words
+                .windows(3)
+                .any(|words| words == ["Night", "Signals", "(2024)"])
+        );
+        let cover = presa::app::view_options::cover_points(grid, size);
+        let cover_rows = (cover / 20.).round() as u16;
+        if grid {
+            assert_eq!(tile.height, cover_rows + 3);
+            assert!(y >= usize::from(tile.y + cover_rows));
+            let line = &caption[y - usize::from(tile.y)];
+            assert!(line.trim_start().len().abs_diff(line.trim_end().len()) <= 1);
         } else {
-            assert!(x > usize::from(inner.x));
-            assert!(y <= usize::from(inner.y + 1));
+            assert_eq!(tile.height, cover_rows + 1);
+            assert!(x > usize::from(tile.x));
         }
         assert!(!rows.iter().any(|row| row.contains("Hidden Artist Credit")));
         let (_, selection, _) = state.hit_regions.miller_item_rows[0];
@@ -1981,7 +2140,7 @@ fn arrows_move_between_library_columns_and_tab_leaves_the_whole_library() {
 
 #[test]
 fn up_from_first_sidebar_row_focuses_the_library_button() {
-    use textamp::app::tui_navigation::{SidebarButton, status};
+    use presa::app::tui_navigation::{SidebarButton, status};
     let mut state = fixture();
     state.category_column_focused = true;
     state.category_column_index = 0;
@@ -2011,12 +2170,12 @@ fn up_from_first_sidebar_row_focuses_the_library_button() {
 
 #[test]
 fn workspace_keyboard_reaches_history_on_the_queue_rail() {
-    use textamp::app::{action::QueueAction, tui_navigation::RailControl};
+    use presa::app::{action::QueueAction, tui_navigation::RailControl};
     let mut state = fixture();
     state.docked_queue.set_visible(false);
     draw(&mut state, 120, 32);
     let (tx, _) = tokio::sync::mpsc::channel(8);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     key(&mut state, KeyCode::Tab);
     assert_eq!(state.tui_rail_focus, Some(RailControl::Next));
     for history in [false, true] {
@@ -2029,7 +2188,7 @@ fn workspace_keyboard_reaches_history_on_the_queue_rail() {
             panic!("expected the queue tab to open");
         };
         assert_eq!(*show, history);
-        textamp::app::handlers::dispatch_queue::dispatch(
+        presa::app::handlers::dispatch_queue::dispatch(
             &tx,
             QueueAction::ShowHistory(*show),
             &mut state,
@@ -2061,7 +2220,7 @@ fn workspace_empty_library_keeps_the_queue_divider_in_each_theme() {
     let mut state = fixture();
     state.artist_nav.columns.clear();
     state.queue.tracks.clear();
-    for theme in textamp::app::theme::ThemeName::all() {
+    for theme in presa::app::theme::ThemeName::all() {
         state.theme = *theme;
         for open in [true, false] {
             state.docked_queue.set_visible(open);
@@ -2086,7 +2245,7 @@ fn workspace_empty_library_keeps_the_queue_divider_in_each_theme() {
 
 #[test]
 fn workspace_artwork_tick_requests_visible_grid_tiles_past_the_first_band() {
-    use textamp::app::{Event, action::SystemAction, dispatch::handle_core_event};
+    use presa::app::{Event, action::SystemAction, dispatch::handle_core_event};
     let mut state = fixture();
     state.album_grid = true;
     state.tui_sidebar_visible = false;
@@ -2126,4 +2285,78 @@ fn workspace_artwork_tick_requests_visible_grid_tiles_past_the_first_band() {
         Action::System(SystemAction::LoadAlbumArt(rows)) if rows.first().is_some_and(|(key, _)| key == &format!("album-{}", visible[5]))
     )));
     assert_eq!(state.artist_nav.columns[0].selected_index, 0);
+}
+
+#[test]
+fn view_options_opens_a_dedicated_window_with_an_artwork_slider() {
+    use presa::app::{action::SearchAction, view_options};
+    let mut state = fixture();
+    state.category_column_focused = false;
+    let mut column = BrowseColumn::new(
+        "Albums",
+        vec![BrowseItem::Album {
+            key: "album".into(),
+            title: "Album".into(),
+            artist: "Artist".into(),
+            year: None,
+            thumb: None,
+            is_placeholder: false,
+        }],
+    );
+    column.artwork_visible = true;
+    state.artist_nav.columns = vec![column];
+    assert!(matches!(
+        key(&mut state, KeyCode::F(6)).as_slice(),
+        [Action::Search(SearchAction::OpenSortPopup)]
+    ));
+    assert!(!state.palette.open);
+    state.popups.set_sort(view_options::for_column(&state, 0));
+    draw(&mut state, 80, 32);
+    let mut slider = state
+        .hit_regions
+        .sort_popup
+        .as_ref()
+        .unwrap()
+        .artwork_slider
+        .unwrap();
+    slider.x += 4;
+    assert!(matches!(
+        click(&mut state, slider).as_slice(),
+        [Action::Settings(SettingsAction::SetColumnArtworkSize {
+            size: 4,
+            ..
+        })]
+    ));
+    assert!(matches!(
+        key(&mut state, KeyCode::Right).as_slice(),
+        [Action::Settings(SettingsAction::SetColumnArtworkSize {
+            size: 1,
+            ..
+        })]
+    ));
+    assert!(state.popups.sort().is_some());
+}
+
+#[test]
+fn search_uses_the_view_options_anchor_with_combined_results_below_input() {
+    let mut state = fixture();
+    state
+        .popups
+        .set_sort(presa::app::view_options::for_column(&state, 0));
+    draw(&mut state, 120, 48);
+    let top = state.hit_regions.sort_popup.as_ref().unwrap().outer.y;
+    assert_eq!(top, 2);
+    state.popups.set_search_active(true);
+    draw(&mut state, 120, 48);
+    let empty = state.hit_regions.search_popup.as_ref().unwrap();
+    assert_eq!(empty.outer.y, top);
+    assert_eq!(empty.results_area.y, empty.input_area.bottom());
+    let empty_height = empty.outer.height;
+    state.search.query = "Beach".into();
+    draw(&mut state, 120, 48);
+    let queried = state.hit_regions.search_popup.as_ref().unwrap();
+    assert_eq!(queried.outer.y, top);
+    assert!(queried.outer.height > empty_height);
+    assert_eq!(queried.results_area.y, queried.input_area.bottom());
+    key(&mut state, KeyCode::Tab);
 }

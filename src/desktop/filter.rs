@@ -37,8 +37,28 @@ pub fn row(snapshot: &Snapshot, column: usize, display: usize) -> Option<usize> 
     }
 }
 
+/// Prefix rendered as compact controls before the uniformly sized artwork bands.
+pub fn compact_rows(snapshot: &Snapshot, index: usize) -> usize {
+    use super::browser::Kind;
+    let column = &snapshot.columns[index];
+    if column.artist_header.is_none()
+        && !(column.album_grid
+            || column.artwork_visible
+                && column
+                    .rows
+                    .last()
+                    .is_some_and(|row| matches!(row.kind, Kind::Album | Kind::Artist)))
+    {
+        return 0;
+    }
+    (0..column.rows.len())
+        .map_while(|pos| row(snapshot, index, pos))
+        .take_while(|&raw| matches!(column.rows[raw].kind, Kind::Folder | Kind::Info))
+        .count()
+}
+
 pub fn columns_for_width(width: f32) -> usize {
-    ((width / 136.) as usize).max(2)
+    crate::app::view_options::artwork_grid_columns(width, 0)
 }
 
 pub fn grid(

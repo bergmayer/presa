@@ -86,7 +86,7 @@ fn insert(items: &mut Vec<MenuItem>, path: &[String], item: MenuItem) {
 
 pub fn menus(commands: &[Command]) -> Vec<Menu> {
     let mut menus: Vec<_> = [
-        "Textamp", "File", "Edit", "View", "Playback", "Queue", "Discover", "Window", "Help",
+        "Presa", "File", "Edit", "View", "Playback", "Queue", "Discover", "Window", "Help",
     ]
     .into_iter()
     .map(|name| Menu {
@@ -137,7 +137,7 @@ pub fn menus(commands: &[Command]) -> Vec<Menu> {
         gpui_kit::SystemMenuType::Services,
     ));
     app.extend([
-        MenuItem::action("Hide Textamp", super::Hide),
+        MenuItem::action("Hide Presa", super::Hide),
         MenuItem::action("Hide Others", super::HideOthers),
         MenuItem::action("Show All", super::ShowAll),
     ]);

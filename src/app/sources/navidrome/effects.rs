@@ -197,15 +197,6 @@ pub fn intercept(
             };
             load_album(state, tx, session, rating_key.clone(), intent);
         }
-        Action::Queue(QueueAction::PlayArtistTracks { artist_key }) => {
-            state.queue_play_request_id = state.queue_play_request_id.wrapping_add(1);
-            let intent = QueueLoadIntent::ReplaceAndPlay {
-                shuffled: false,
-                request_id: state.queue_play_request_id,
-                label: None,
-            };
-            load_artist(state, tx, session, artist_key.clone(), intent);
-        }
         Action::Queue(QueueAction::EnqueueAlbum { rating_key, title }) => {
             load_album(
                 state,

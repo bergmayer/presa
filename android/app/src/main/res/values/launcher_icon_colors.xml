@@ -1,17 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="textamp_adaptive_background">#F2F2F7</color>
-    <color name="textamp_amber_adaptive_background">#0F0800</color>
-    <color name="textamp_black_and_white_adaptive_background">#FFFFFF</color>
-    <color name="textamp_brushed_aluminum_adaptive_background">#E7E9EB</color>
-    <color name="textamp_dark_adaptive_background">#181818</color>
-    <color name="textamp_dracula_adaptive_background">#282A36</color>
-    <color name="textamp_hot_dog_stand_adaptive_background">#FF3C08</color>
-    <color name="textamp_nord_adaptive_background">#2E3440</color>
-    <color name="textamp_norton_adaptive_background">#0000AA</color>
-    <color name="textamp_phosphor_green_adaptive_background">#000C00</color>
-    <color name="textamp_platinum_adaptive_background">#DDDDDD</color>
-    <color name="textamp_solarized_dark_adaptive_background">#002B36</color>
-    <color name="textamp_solarized_light_adaptive_background">#FDF6E3</color>
-    <color name="textamp_white_on_black_adaptive_background">#000000</color>
+    <color name="presa_adaptive_background">#f2f2f7</color>
+    <color name="presa_solarized_dark_adaptive_background">#002b36</color>
+    <color name="presa_solarized_light_adaptive_background">#fdf6e3</color>
+    <color name="presa_dark_adaptive_background">#181818</color>
+    <color name="presa_dracula_adaptive_background">#282a36</color>
+    <color name="presa_nord_adaptive_background">#2e3440</color>
+    <color name="presa_hot_dog_stand_adaptive_background">#ff3c08</color>
+    <color name="presa_norton_adaptive_background">#0000aa</color>
+    <color name="presa_platinum_adaptive_background">#dddddd</color>
+    <color name="presa_brushed_aluminum_adaptive_background">#ffffff</color>
+    <color name="presa_black_and_white_adaptive_background">#ffffff</color>
+    <color name="presa_white_on_black_adaptive_background">#000000</color>
+    <color name="presa_amber_adaptive_background">#0f0800</color>
+    <color name="presa_phosphor_green_adaptive_background">#000c00</color>
 </resources>

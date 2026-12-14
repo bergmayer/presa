@@ -1,25 +1,44 @@
 use super::*;
+
+pub(crate) mod streaming;
 use crate::library::catalog::{Album, Artist, Playlist};
 use crate::library::models::Genre;
 use crate::library::track::Track;
 
+pub type Catalog = CatalogSnapshot<Vec<Track>>;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Catalog {
+pub struct CatalogSnapshot<T> {
+    #[serde(default)]
+    separate_artist_credits: bool,
     #[serde(default)]
     pub(crate) observed_before: u64,
     artists: Vec<Artist>,
     pub(crate) albums: Vec<Album>,
-    tracks: Vec<Track>,
+    tracks: T,
     pub(crate) playlists: Vec<Playlist>,
     libraries: Vec<crate::navidrome::MusicFolder>,
     extensions: std::collections::HashSet<String>,
 }
 
+impl<T> CatalogSnapshot<T> {
+    fn with_tracks<U>(self, tracks: U) -> CatalogSnapshot<U> {
+        CatalogSnapshot {
+            separate_artist_credits: self.separate_artist_credits,
+            observed_before: self.observed_before,
+            artists: self.artists,
+            albums: self.albums,
+            tracks,
+            playlists: self.playlists,
+            libraries: self.libraries,
+            extensions: self.extensions,
+        }
+    }
+}
+
 /// Catalog and derived browsing data arrive together, under the same request guard.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PreparedCatalog {
-    #[serde(default)]
-    explicit_artist_credits: bool,
     catalog: Catalog,
     artists: crate::services::compilations::ArtistIndex,
     lookup: crate::services::catalog_lookup::TrackLookup,
@@ -30,8 +49,8 @@ pub struct PreparedCatalog {
 impl PreparedCatalog {
     fn browse(&self) -> Self {
         Self {
-            explicit_artist_credits: self.explicit_artist_credits,
             catalog: Catalog {
+                separate_artist_credits: self.catalog.separate_artist_credits,
                 observed_before: self.catalog.observed_before,
                 artists: self.catalog.artists.clone(),
                 albums: self.catalog.albums.clone(),
@@ -53,7 +72,40 @@ impl PreparedCatalog {
         let Some(ticket) = ticket else {
             return;
         };
-        if let Err(error) = ticket.write_at(&self.browse(), timestamp) {
+        // Serialize references so publishing the compact cache does not clone the artist index.
+        #[derive(serde::Serialize)]
+        struct BrowseMetadata<'a> {
+            separate_artist_credits: bool,
+            observed_before: u64,
+            artists: &'a [Artist],
+            albums: &'a [Album],
+            tracks: &'a [Track],
+            playlists: &'a [Playlist],
+            libraries: &'a [crate::navidrome::MusicFolder],
+            extensions: &'a std::collections::HashSet<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct BrowseSnapshot<'a> {
+            catalog: BrowseMetadata<'a>,
+            artists: &'a crate::services::compilations::ArtistIndex,
+            lookup: crate::services::catalog_lookup::TrackLookup,
+        }
+        let catalog = &self.catalog;
+        let snapshot = BrowseSnapshot {
+            catalog: BrowseMetadata {
+                separate_artist_credits: catalog.separate_artist_credits,
+                observed_before: catalog.observed_before,
+                artists: &catalog.artists,
+                albums: &catalog.albums,
+                tracks: &catalog.tracks[..catalog.tracks.len().min(500)],
+                playlists: &catalog.playlists,
+                libraries: &catalog.libraries,
+                extensions: &catalog.extensions,
+            },
+            artists: &self.artists,
+            lookup: Default::default(),
+        };
+        if let Err(error) = ticket.write_at(&snapshot, timestamp) {
             tracing::warn!(%error, "Save browse catalog cache");
         }
     }
@@ -64,19 +116,38 @@ fn read_browse_catalog(
     legacy: Option<(crate::library::cache::Ticket, String)>,
 ) -> anyhow::Result<Option<crate::library::cache::Hit<PreparedCatalog>>> {
     let ttl = crate::library::cache::REFRESH_INTERVAL;
-    if let Some(hit) = ticket
+    let mut hit = ticket
         .read::<PreparedCatalog>(ttl)?
-        .filter(|hit| hit.value.explicit_artist_credits)
+        .filter(|hit| hit.value.catalog.separate_artist_credits);
+    if hit.is_none()
+        && let Some((legacy, folder)) = legacy
     {
-        return Ok(Some(hit));
+        hit = legacy.read::<PreparedCatalog>(ttl)?.filter(|hit| {
+            hit.value.catalog.separate_artist_credits
+                && matches!(hit.value.catalog.libraries.as_slice(), [only] if only.id == folder)
+        });
     }
-    let Some((legacy, folder)) = legacy else {
-        return Ok(None);
-    };
-    Ok(legacy.read::<PreparedCatalog>(ttl)?.filter(|hit| {
-        hit.value.explicit_artist_credits
-            && matches!(hit.value.catalog.libraries.as_slice(), [only] if only.id == folder)
-    }))
+    if let Some(hit) = &mut hit {
+        // Older browse snapshots contain the complete album and guest indexes,
+        // even though they retain only the first 500 tracks.
+        let index = &mut hit.value.artists.compilations;
+        if index.guest_only_keys.is_empty() && !index.guest_albums.is_empty() {
+            index
+                .guest_only_keys
+                .extend(index.guest_albums.keys().cloned());
+            for album in &hit.value.catalog.albums {
+                if !album.is_compilation_candidate()
+                    && let Some(owner) = &album.parent_rating_key
+                {
+                    index.guest_only_keys.remove(owner);
+                }
+            }
+            for owner in index.single_artist.keys() {
+                index.guest_only_keys.remove(owner);
+            }
+        }
+    }
+    Ok(hit)
 }
 
 fn read_catalog(
@@ -149,40 +220,81 @@ fn read_folder_catalogs(
 }
 
 pub fn load(state: &mut AppState, tx: &mpsc::Sender<Event>) {
-    start(state, tx, true);
+    start(state, tx, true, None);
 }
 pub fn open(state: &mut AppState, tx: &mpsc::Sender<Event>) {
     let category = crate::app::state::RefreshCategory::Artists;
-    if state.sources.listing.is_some()
-        || state.cache_mgmt.failures.contains_key(&category)
-        || state
-            .cache_mgmt
-            .category_timestamps
-            .get(&category)
-            .is_some_and(|timestamp| {
-                !crate::library::cache::refresh_due(*timestamp, crate::library::cache::now())
-            })
+    if state.sources.listing.is_some() {
+        return;
+    }
+    if let Some(failure) = state.cache_mgmt.failures.get(&category) {
+        if failure
+            .retry_at
+            .is_none_or(|time| std::time::Instant::now() < time)
+        {
+            return;
+        }
+    } else if state
+        .cache_mgmt
+        .category_timestamps
+        .get(&category)
+        .is_some_and(|timestamp| {
+            !crate::library::cache::refresh_due(*timestamp, crate::library::cache::now())
+        })
     {
         return;
     }
-    start(state, tx, false);
+    // A warm refresh can skip decompressing and rebuilding the same disk catalog.
+    let ready = matches!(
+        state.library.catalog_loading,
+        crate::app::catalog_loading::State::Ready
+    ) && state.cache_mgmt.category_timestamps.contains_key(&category);
+    start(state, tx, ready, None);
 }
-pub fn check_staleness(state: &mut AppState, tx: &mpsc::Sender<Event>) {
-    let category = super::super::super::state::RefreshCategory::Artists;
-    if state.sources.listing.is_none()
-        && !state.cache_mgmt.failures.contains_key(&category)
-        && state
-            .cache_mgmt
-            .category_timestamps
-            .get(&category)
-            .is_none_or(|timestamp| {
-                crate::library::cache::refresh_due(*timestamp, crate::library::cache::now())
-            })
-    {
-        open(state, tx);
+pub(crate) fn reload_saved(state: &mut AppState, tx: &mpsc::Sender<Event>) {
+    // The complete replacement is on disk. Keep visible albums, detail rows and playback
+    // while the worker rebuilds the full track index without retaining its predecessor.
+    state.sources.nav_tasks.remove("search-index");
+    state.sources.nav_tasks.remove("catalog-observations");
+    state
+        .sources
+        .nav_tasks
+        .remove(super::super::audiomuse::SYNC_SLOT);
+    let search = std::mem::take(&mut state.library.search_cache);
+    let old = std::mem::take(&mut state.library.all_tracks);
+    for nav in [
+        &mut state.artist_nav,
+        &mut state.tag_nav,
+        &mut state.playlist_nav,
+    ] {
+        for column in &mut nav.columns {
+            column.release_catalog_tracks(&old);
+        }
     }
+    state.jump_history.release_catalog_tracks(&old);
+    let lookup = std::mem::take(&mut state.library.track_lookup);
+    let availability = std::mem::take(&mut state.library.radio_availability);
+    let release =
+        crate::app::tasks::spawn_blocking(move || drop((old, search, lookup, availability)));
+    if !matches!(
+        state.library.catalog_loading,
+        crate::app::catalog_loading::State::Browsing { .. }
+    ) {
+        state.library.catalog_loading =
+            crate::app::catalog_loading::State::Browsing { pending: None };
+    }
+    start(state, tx, false, Some(release));
 }
-fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
+
+pub fn check_staleness(state: &mut AppState, tx: &mpsc::Sender<Event>) {
+    open(state, tx);
+}
+fn start(
+    state: &mut AppState,
+    tx: &mpsc::Sender<Event>,
+    force: bool,
+    releasing: Option<tokio::task::JoinHandle<()>>,
+) {
     state.track_pane_similar.retain(|_, result| result.is_ok());
     let Some(mut session) = state.sources.active.navidrome().cloned() else {
         return;
@@ -192,10 +304,11 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
     {
         state.clear_error();
     }
-    let restore_browse = !matches!(
-        state.library.catalog_loading,
-        crate::app::catalog_loading::State::Ready
-    );
+    let restore_browse = releasing.is_none()
+        && !matches!(
+            state.library.catalog_loading,
+            crate::app::catalog_loading::State::Ready
+        );
     if restore_browse {
         state.library.catalog_preview_tracks = None;
         state.library.catalog_loading =
@@ -213,6 +326,10 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
     let browse_ticket = store.as_ref().ok().map(|s| s.ticket("browse-catalog-v1"));
     let playlists = store.as_ref().ok().map(|s| s.ticket("playlist-list"));
     let observation_store = store.as_ref().ok().cloned();
+    let refresh_failure = store
+        .as_ref()
+        .ok()
+        .map(|s| s.ticket("catalog-refresh-failure"));
     let ticket = store.map(|s| s.ticket("catalog"));
     // A sole legacy folder can supply the entire account catalog.
     let legacy_store = match session.source.libraries.as_slice() {
@@ -242,7 +359,11 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
         .map(|(store, folder)| (store.ticket("catalog"), folder.clone()));
     let legacy_browse =
         legacy_store.map(|(store, folder)| (store.ticket("browse-catalog-v1"), folder));
+    let reading_replacement = releasing.is_some();
     let task = crate::app::tasks::spawn(async move {
+        if let Some(releasing) = releasing {
+            let _ = releasing.await;
+        }
         let started = std::time::Instant::now();
         let mut browse = restore_browse.then(|| BrowseRequest {
             generation,
@@ -298,6 +419,7 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
             }
             if let Some(ticket) = ticket.clone() {
                 let browse_ticket = browse_ticket.clone();
+                let failure = refresh_failure.clone();
                 match crate::app::tasks::spawn_blocking(move || {
                     read_catalog(&ticket, legacy).map(|hit| {
                         hit.or_else(|| read_folder_catalogs(folder_catalogs))
@@ -316,17 +438,25 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                                 {
                                     value.save_browse(browse_ticket, hit.timestamp);
                                 }
-                                crate::library::cache::Hit {
-                                    value,
-                                    stale: hit.stale,
-                                    timestamp: hit.timestamp,
-                                }
+                                let refresh = !reading_replacement
+                                    && hit.stale
+                                    && !failure.as_ref().is_some_and(|ticket| {
+                                        recently_failed(ticket, hit.timestamp)
+                                    });
+                                (
+                                    crate::library::cache::Hit {
+                                        value,
+                                        stale: hit.stale,
+                                        timestamp: hit.timestamp,
+                                    },
+                                    refresh,
+                                )
                             })
                     })
                 })
                 .await
                 {
-                    Ok(Ok(Some(hit))) => {
+                    Ok(Ok(Some((hit, refreshing)))) => {
                         tracing::info!(
                             elapsed_ms = started.elapsed().as_millis(),
                             tracks = hit.value.catalog.tracks.len(),
@@ -334,11 +464,10 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                             "Navidrome full cache ready"
                         );
                         browse = None;
-                        let refreshing = hit.stale;
                         if tx
                             .send(Event::Effect(
                                 NavAction::Catalog {
-                                    from_cache: true,
+                                    from_cache: !reading_replacement,
                                     generation,
                                     request_id,
                                     refreshing,
@@ -370,51 +499,41 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
             elapsed_ms = started.elapsed().as_millis(),
             "Navidrome network refresh started"
         );
-        let result = fetch(&mut session, browse).await;
-        let timestamp = crate::library::cache::now();
-        // Transfer the catalog to the worker and back instead of cloning a
-        // potentially enormous library solely to serialize it.
-        let result = match (ticket, result) {
-            (ticket, Ok(catalog)) => {
-                match crate::app::tasks::spawn_blocking(move || {
-                    let prepared = catalog.prepare();
-                    let saved = ticket
-                        .map(|ticket| ticket.write_at(&prepared.catalog, timestamp))
-                        .transpose();
-                    if matches!(saved, Ok(Some(())))
-                        && let Some(store) = observation_store
-                    {
-                        super::observations::compact(&store, prepared.catalog.observed_before);
-                    }
-                    prepared.save_browse(browse_ticket, timestamp);
-                    (prepared, saved)
-                })
-                .await
-                {
-                    Ok((catalog, saved)) => {
-                        if let Err(error) = saved {
-                            tracing::warn!("Navidrome cache write: {error}");
-                            let _ = tx
-                                .send(Event::Effect(
-                                    crate::app::action::SystemAction::ShowError(format!(
-                                        "Save Navidrome cache: {error}"
-                                    ))
-                                    .into(),
-                                ))
-                                .await;
-                        }
-                        Ok(catalog)
-                    }
-                    Err(error) => Err(format!("Cache worker failed: {error}")),
-                }
+        let result = if reading_replacement {
+            Err(anyhow::anyhow!(
+                "The saved replacement catalog is unavailable"
+            ))
+        } else {
+            match ticket {
+                Some(ticket) => streaming::refresh(&mut session, ticket, browse, false).await,
+                None => Err(anyhow::anyhow!("The library cache is unavailable")),
             }
-            (_, Err(error)) => Err(error),
         };
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis(),
-            success = result.is_ok(),
-            "Navidrome catalog load finished"
-        );
+        let error = match result {
+            Ok(saved) => {
+                if let Some(store) = observation_store {
+                    let _ = crate::app::tasks::spawn_blocking(move || {
+                        super::observations::compact(&store, saved.catalog.observed_before);
+                    })
+                    .await;
+                }
+                let _ = tx
+                    .send(Event::Effect(
+                        NavAction::ReloadSavedCatalog {
+                            generation,
+                            request_id,
+                        }
+                        .into(),
+                    ))
+                    .await;
+                return;
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        if let Some(failure) = refresh_failure {
+            let _ = crate::app::tasks::spawn_blocking(move || failure.write(&())).await;
+        }
+        let timestamp = crate::library::cache::now();
         let _ = tx
             .send(Event::Effect(
                 NavAction::Catalog {
@@ -423,13 +542,36 @@ fn start(state: &mut AppState, tx: &mpsc::Sender<Event>, force: bool) {
                     request_id,
                     refreshing: false,
                     timestamp,
-                    result,
+                    result: Err(error),
                 }
                 .into(),
             ))
             .await;
     });
     state.sources.listing = Some(TaskLease::new(&task));
+}
+
+pub(super) const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub(super) fn schedule_retry(state: &mut AppState) {
+    use crate::app::state::{RefreshCategory, RefreshFailure};
+    let retry_at = std::time::Instant::now() + RETRY_INTERVAL;
+    state.cache_mgmt.failures.insert(
+        RefreshCategory::Artists,
+        RefreshFailure {
+            attempts: 1,
+            retry_at: Some(retry_at),
+        },
+    );
+    state.cache_mgmt.next_refresh_check = Some(retry_at);
+}
+
+fn recently_failed(ticket: &crate::library::cache::Ticket, catalog_time: u64) -> bool {
+    ticket
+        .read::<()>(RETRY_INTERVAL)
+        .ok()
+        .flatten()
+        .is_some_and(|failure| !failure.stale && failure.timestamp >= catalog_time)
 }
 
 /// The active catalog request may publish browsing metadata before all tracks arrive.
@@ -439,121 +581,38 @@ pub(crate) struct BrowseRequest {
     events: mpsc::Sender<Event>,
 }
 
-/// Fetch a complete catalog while optionally making its browsing roots available early.
-pub(crate) async fn fetch(
-    session: &mut Session,
-    browse: Option<BrowseRequest>,
-) -> Result<Catalog, String> {
-    let observed_before = super::observations::now();
-    let started = std::time::Instant::now();
-    // Individual requests have deadlines and pagination has a finite page limit.
-    // A large catalog may keep making progress for longer than five minutes.
-    async {
-        super::discover(session).await?;
-        let mut preview_request = browse.as_ref().map(|request| {
-            (
-                request.generation,
-                request.request_id,
-                request.events.clone(),
-            )
-        });
-        let track_session = session.clone();
-        let metadata = async {
-            let (artists, albums, playlists) = tokio::try_join!(
-                session.client.artists(),
-                session.client.albums("alphabeticalByName", &[]),
-                fetch_playlists(session)
-            )?;
-            tracing::info!(
-                elapsed_ms = started.elapsed().as_millis(),
-                artists = artists.len(),
-                albums = albums.len(),
-                "Navidrome browse metadata fetched"
-            );
-            let catalog = Catalog {
-                observed_before,
-                artists: artists.into_iter().map(|a| session.artist(a)).collect(),
-                albums: albums.into_iter().map(|a| session.album(a)).collect(),
-                tracks: vec![],
-                playlists,
-                libraries: session.source.libraries.clone(),
-                extensions: session.extensions.clone(),
-            };
-            if let Some(browse) = browse {
-                let (catalog, preview) = crate::app::tasks::spawn_blocking(move || {
-                    let prepared = catalog.prepare();
-                    let preview = prepared.browse();
-                    (prepared.catalog, preview)
-                })
-                .await?;
-                // Partial track data never replaces the persistent complete catalog.
-                let _ = browse
-                    .events
-                    .send(Event::Effect(
-                        NavAction::BrowseCatalog {
-                            generation: browse.generation,
-                            request_id: browse.request_id,
-                            catalog: preview,
-                        }
-                        .into(),
-                    ))
-                    .await;
-                Ok::<_, anyhow::Error>(catalog)
-            } else {
-                Ok(catalog)
-            }
-        };
-        let (mut catalog, mut tracks) = tokio::try_join!(
-            metadata,
-            session.client.song_pages("", move |page| {
-                let tracks: Vec<_> = page
-                    .into_iter()
-                    .map(|song| track_session.track(song))
-                    .collect();
-                if let Some((generation, request_id, events)) = preview_request.take() {
-                    let _ = events.try_send(Event::Effect(
-                        NavAction::TrackPreview {
-                            generation,
-                            request_id,
-                            tracks: tracks.clone(),
-                        }
-                        .into(),
-                    ));
-                }
-                tracks
-            })
-        )?;
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis(),
-            tracks = tracks.len(),
-            "Navidrome track catalog fetched"
-        );
-        let playlist_ticket = session
-            .cache_store()
-            .ok()
-            .map(|s| s.ticket("playlist-list"));
-        let catalog = crate::app::tasks::spawn_blocking(move || {
-            tracks.sort_by(|a, b| {
-                a.parent_rating_key
-                    .cmp(&b.parent_rating_key)
-                    .then_with(|| {
-                        a.parent_index
-                            .unwrap_or(1)
-                            .cmp(&b.parent_index.unwrap_or(1))
-                    })
-                    .then_with(|| a.index.unwrap_or(0).cmp(&b.index.unwrap_or(0)))
-                    .then_with(|| a.title.cmp(&b.title))
-            });
-            restore_playlists(playlist_ticket.as_ref(), &mut catalog.playlists);
-            catalog.tracks = tracks;
-            catalog
-        })
-        .await?;
-        Ok(catalog)
-    }
-    .await
-    .map_err(|e: anyhow::Error| format!("{e:#}"))
+async fn metadata(session: &Session, observed_before: u64) -> anyhow::Result<Catalog> {
+    let (artists, albums, playlists) = tokio::try_join!(
+        session.client.artists(),
+        session.client.albums("alphabeticalByName", &[]),
+        fetch_playlists(session)
+    )?;
+    Ok(Catalog {
+        separate_artist_credits: true,
+        observed_before,
+        artists: artists.into_iter().map(|a| session.artist(a)).collect(),
+        albums: albums.into_iter().map(|a| session.album(a)).collect(),
+        tracks: vec![],
+        playlists,
+        libraries: session.source.libraries.clone(),
+        extensions: session.extensions.clone(),
+    })
 }
+fn sort_tracks(tracks: &mut [Track]) {
+    tracks.sort_unstable_by(|a, b| {
+        a.parent_rating_key
+            .cmp(&b.parent_rating_key)
+            .then_with(|| {
+                a.parent_index
+                    .unwrap_or(1)
+                    .cmp(&b.parent_index.unwrap_or(1))
+            })
+            .then_with(|| a.index.unwrap_or(0).cmp(&b.index.unwrap_or(0)))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.rating_key.cmp(&b.rating_key))
+    });
+}
+
 fn index_music(
     catalog_artists: &mut Vec<Artist>,
     albums: &mut [Album],
@@ -564,6 +623,46 @@ fn index_music(
 ) {
     // Observations can rebuild from a previously prepared catalog. Recompute synthetic performers.
     catalog_artists.retain(|artist| !artist.rating_key.starts_with("track_artist:"));
+    // Some servers omit album-only artists from getArtists. Resolve the owner
+    // from the album record so its other performer credits use the same page.
+    let mut names = crate::services::artist_alias_service::build_artist_lookup(
+        catalog_artists,
+        &std::collections::HashMap::new(),
+    );
+    let mut ids: std::collections::HashSet<_> = names.values().cloned().collect();
+    for album in albums
+        .iter_mut()
+        .filter(|album| !album.is_compilation_candidate())
+    {
+        let Some(name) = album
+            .parent_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("Unknown Artist"))
+        else {
+            continue;
+        };
+        let normalized = crate::services::artist_alias_service::normalize_artist_name(name);
+        if let Some(id) = names.get(&normalized) {
+            if album.parent_rating_key.is_none() {
+                album.parent_rating_key = Some(id.clone());
+            }
+        } else {
+            let key = album
+                .parent_rating_key
+                .clone()
+                .filter(|id| !ids.contains(id))
+                .unwrap_or_else(|| crate::services::compilations::performer_key(name));
+            names.insert(normalized, key.clone());
+            ids.insert(key.clone());
+            album.parent_rating_key = Some(key.clone());
+            catalog_artists.push(Artist {
+                rating_key: key,
+                title: name.to_owned(),
+                ..Default::default()
+            });
+        }
+    }
     let artists =
         crate::services::compilations::ArtistIndex::build(catalog_artists, albums, tracks);
     catalog_artists.retain(|a| {
@@ -609,29 +708,42 @@ fn index_music(
 impl Catalog {
     /// Run on a blocking worker when loading either disk or server data.
     pub fn prepare(mut self) -> PreparedCatalog {
+        // Streamed snapshots arrive in server page order. The in-memory view uses album order.
+        sort_tracks(&mut self.tracks);
+        let owners: std::collections::HashMap<_, _> = self
+            .albums
+            .iter()
+            .filter_map(|album| Some((album.rating_key.as_str(), album.parent_title.as_deref()?)))
+            .collect();
+        for track in &mut self.tracks {
+            // Older caches used the track artist as a stand-in for an absent album credit.
+            let legacy_fallback =
+                !self.separate_artist_credits && track.grandparent_title == track.original_title;
+            if (track.grandparent_title.is_none() || legacy_fallback)
+                && let Some(owner) = track
+                    .parent_rating_key
+                    .as_deref()
+                    .and_then(|key| owners.get(key))
+                && Some(*owner) != track.grandparent_title.as_deref()
+            {
+                track.grandparent_title = Some((*owner).to_owned());
+            }
+        }
+        self.separate_artist_credits = true;
         let (artists, lookup) = index_music(&mut self.artists, &mut self.albums, &self.tracks);
         self.playlists
             .sort_by_cached_key(|a| helpers::sort_key(&a.title));
         PreparedCatalog {
-            explicit_artist_credits: true,
             availability: crate::services::radio::Availability::build(&self.tracks, &self.albums),
             lookup,
             catalog: self,
             artists,
         }
     }
-
-    pub(crate) fn track_ids(&self, session: &Session) -> std::collections::HashSet<String> {
-        self.tracks
-            .iter()
-            .filter_map(|track| session.id(&track.rating_key).ok())
-            .collect()
-    }
 }
 
 pub fn install(state: &mut AppState, prepared: PreparedCatalog) {
     let PreparedCatalog {
-        explicit_artist_credits: _,
         catalog,
         artists,
         lookup,
@@ -696,6 +808,43 @@ impl PreparedMusic {
     }
 }
 
+/// A refresh can finish after the user has navigated into a now-deleted release.
+pub(super) fn remove_obsolete_album_rows(
+    state: &mut AppState,
+    removed: &std::collections::HashSet<String>,
+) {
+    use crate::app::state::{BrowseItem, LibraryRoot, PlayAllRow};
+    if removed.is_empty() {
+        return;
+    }
+    state
+        .library
+        .visited_album_tracks
+        .retain(|key, _| !removed.contains(key));
+    if state.desktop_library_root == LibraryRoot::Downloads {
+        return;
+    }
+    let nav = &mut state.artist_nav;
+    if let Some(index) = nav.columns.iter().position(|column|
+        matches!(&column.play_all_row, Some(PlayAllRow::Album { rating_key, .. }) if removed.contains(rating_key))
+    ) {
+        nav.columns.truncate(index);
+        nav.focused_column = nav.focused_column.min(index.saturating_sub(1));
+    }
+    for column in &mut nav.columns {
+        let obsolete = |row: &BrowseItem| matches!(row, BrowseItem::Album { key, .. } if removed.contains(key));
+        if column.items.iter().any(obsolete) {
+            let items = column
+                .items
+                .iter()
+                .filter(|row| !obsolete(row))
+                .cloned()
+                .collect();
+            column.replace_content(items, column.tracks.clone());
+        }
+    }
+}
+
 pub(super) fn install_music(state: &mut AppState, music: PreparedMusic) {
     let PreparedMusic {
         catalog_artists,
@@ -736,6 +885,32 @@ pub(super) fn install_music(state: &mut AppState, music: PreparedMusic) {
         && state.desktop_library_root != crate::app::state::LibraryRoot::Downloads
     {
         state.artist_nav.update_root_items("artists", items);
+    }
+    if state.desktop_library_root != crate::app::state::LibraryRoot::Downloads {
+        use crate::app::state::{AllTracksScope, BrowseItem};
+        for index in 1..state.artist_nav.columns.len() {
+            let artist = state.artist_nav.columns[index]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    BrowseItem::AllTracks {
+                        scope:
+                            AllTracksScope::Artist {
+                                artist_key,
+                                artist_name,
+                            },
+                        ..
+                    } => Some((artist_key.clone(), artist_name.clone())),
+                    _ => None,
+                });
+            if let Some((key, name)) = artist {
+                let albums = super::effects::browse::artist_albums(state, &key);
+                let items = crate::app::handlers::dispatch_miller::artist_album_items(
+                    state, &key, &name, &albums,
+                );
+                state.artist_nav.columns[index].replace_content(items, vec![]);
+            }
+        }
     }
     // An aggregate destination may have been opened before cached metadata arrived.
     for column in state.artist_nav.columns.iter_mut().skip(1) {
@@ -842,6 +1017,78 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn recent_refresh_failure_delays_automatic_retry_for_saved_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = crate::library::cache::Store::at(dir.path().into(), "test")
+            .unwrap()
+            .ticket("catalog-refresh-failure");
+        let now = crate::library::cache::now();
+        assert!(!recently_failed(&ticket, 1));
+        ticket.write_at(&(), now - 901).unwrap();
+        assert!(!recently_failed(&ticket, 1));
+        ticket.write_at(&(), now - 2).unwrap();
+        assert!(recently_failed(&ticket, 1));
+        assert!(!recently_failed(&ticket, now));
+    }
+
+    #[test]
+    fn album_only_owner_is_reused_for_compilation_credits_after_cache_restore() {
+        for owner_id in [Some("rdj".to_owned()), None] {
+            let mut catalog: Catalog = serde_json::from_value(serde_json::json!({
+                "artists":[],"albums":[],"tracks":[],"playlists":[],"libraries":[],"extensions":[]
+            }))
+            .unwrap();
+            catalog.albums = vec![
+                Album {
+                    rating_key: "solo".into(),
+                    parent_title: Some("Richard D. James".into()),
+                    parent_rating_key: owner_id.clone(),
+                    ..Default::default()
+                },
+                Album {
+                    rating_key: "mix".into(),
+                    parent_title: Some("Various Artists".into()),
+                    ..Default::default()
+                },
+            ];
+            catalog.tracks = vec![
+                Track {
+                    rating_key: "s".into(),
+                    parent_rating_key: Some("solo".into()),
+                    original_title: Some("AFX".into()),
+                    ..Default::default()
+                },
+                Track {
+                    rating_key: "m".into(),
+                    parent_rating_key: Some("mix".into()),
+                    original_title: Some("Polygon Window; Richard D. James".into()),
+                    ..Default::default()
+                },
+            ];
+            let prepared = catalog.prepare().catalog.prepare();
+            let key = owner_id
+                .as_deref()
+                .unwrap_or("track_artist:richard d. james");
+            assert_eq!(
+                prepared
+                    .catalog
+                    .artists
+                    .iter()
+                    .filter(|a| a.title == "Richard D. James")
+                    .count(),
+                1
+            );
+            assert_eq!(prepared.artists.compilations.artist_map[key], ["mix"]);
+            assert!(!prepared.artists.compilations.artist_keys.contains(key));
+            assert_eq!(prepared.lookup.artists[key], [0, 1]);
+            assert_eq!(
+                prepared.catalog.tracks[0].grandparent_title.as_deref(),
+                Some("Richard D. James")
+            );
+        }
+    }
+
+    #[test]
     fn james_guest_credits_link_the_complete_release_and_only_the_credited_recordings() {
         let mut artists = vec![Artist {
             title: "Richard D. James".into(),
@@ -934,6 +1181,7 @@ mod cache_tests {
             ..Default::default()
         });
         let catalog = Catalog {
+            separate_artist_credits: true,
             observed_before: 0,
             artists: vec![Artist {
                 rating_key: "artist".into(),
@@ -955,11 +1203,14 @@ mod cache_tests {
         .prepare();
         let timestamp =
             crate::library::cache::now() - crate::library::cache::REFRESH_INTERVAL.as_secs() - 1;
-        catalog.save_browse(Some(ticket.clone()), timestamp);
-        let hit = ticket
-            .read::<PreparedCatalog>(crate::library::cache::REFRESH_INTERVAL)
+        // Simulate a snapshot written before guest-only visibility was indexed.
+        let mut compact = serde_json::to_value(catalog.browse()).unwrap();
+        compact["artists"]["compilations"]
+            .as_object_mut()
             .unwrap()
-            .unwrap();
+            .remove("guest_only_keys");
+        ticket.write_at(&compact, timestamp).unwrap();
+        let hit = read_browse_catalog(&ticket, None).unwrap().unwrap();
         assert_eq!(hit.timestamp, timestamp);
         assert!(hit.stale);
         let restored = hit.value;
@@ -976,6 +1227,19 @@ mod cache_tests {
                 .iter()
                 .any(|item| item.key() == "artist")
         );
+        assert!(
+            !state
+                .build_artist_root_items()
+                .iter()
+                .any(|item| item.key() == "track_artist:guest")
+        );
+        state.set_compilation_artists_visible(true);
+        assert!(
+            state
+                .build_artist_root_items()
+                .iter()
+                .any(|item| item.key() == "track_artist:guest")
+        );
         install(&mut state, catalog);
         assert_eq!(state.library.all_tracks.len(), 501);
     }
@@ -990,6 +1254,7 @@ mod cache_tests {
             .unwrap()
             .ticket("browse-catalog-v1");
         let compact = Catalog {
+            separate_artist_credits: true,
             observed_before: 0,
             artists: vec![],
             albums: vec![],
@@ -1028,6 +1293,7 @@ mod cache_tests {
             .unwrap()
             .ticket("catalog");
         let mut catalog = Catalog {
+            separate_artist_credits: true,
             observed_before: 0,
             artists: vec![],
             albums: vec![],
@@ -1087,6 +1353,7 @@ mod startup_navigation_tests {
                 }],
             ));
         let catalog = Catalog {
+            separate_artist_credits: true,
             observed_before: 0,
             albums: vec![Album {
                 rating_key: "album".into(),

@@ -1,4 +1,4 @@
-//! System dispatch handlers: Quit, ShowError, ClearError, SetStatus, ClearStatus,
+//! System dispatch handlers: Quit, ShowError, ClearError, SetStatus,
 //! RefreshCategory, CycleTheme, LoadArtwork, LoadWaveform.
 
 use crate::app::action::SystemAction;
@@ -8,6 +8,51 @@ use crate::app::{Action, AppState, Event};
 use crate::app::analysis_download::{ANALYSIS_DOWNLOAD_TIMEOUT, prepare_analysis_audio};
 use anyhow::Result;
 use tokio::sync::mpsc;
+
+/// Prefer the file that playback already prepared or is downloading.
+async fn analysis_audio(
+    file: Option<crate::library::MediaFile>,
+    playback: Option<crate::audio::player::AnalysisInput>,
+    stream: Result<String, String>,
+    client: reqwest::Client,
+    sender: &LibraryEventSender,
+    key: &str,
+) -> Result<crate::media::analysis::AnalysisAudio, String> {
+    let file = match (file, playback) {
+        (None, Some(input)) => Some(input.wait().await?),
+        (file, _) => file,
+    };
+    let url = if file.is_none() {
+        stream?
+    } else {
+        String::new()
+    };
+    prepare_analysis_audio(
+        file,
+        &url,
+        client,
+        ANALYSIS_DOWNLOAD_TIMEOUT,
+        Some((sender, key)),
+    )
+    .await
+}
+
+fn analysis_stream_url(state: &AppState, key: &str) -> Result<String, String> {
+    let session = state
+        .sources
+        .active
+        .navidrome()
+        .ok_or_else(|| "stream URL unavailable: No playable library selected".to_owned())?;
+    session
+        .id(key)
+        .and_then(|id| {
+            session
+                .client
+                .url("stream", &[("id", id), ("format", "raw".into())])
+        })
+        .map(|url| url.to_string())
+        .map_err(|error| format!("stream URL unavailable: {error}"))
+}
 
 /// Publish independent visualizer jobs as each finishes, sharing one audio download.
 async fn publish_analysis(
@@ -136,9 +181,6 @@ pub async fn dispatch(
         SystemAction::SetStatus(msg) => {
             state.set_status(msg);
         }
-        SystemAction::ClearStatus => {
-            state.clear_status();
-        }
 
         SystemAction::PrefetchNextWaveform => {
             crate::app::sources::navidrome::prefetch_waveform(state, event_tx)
@@ -182,38 +224,11 @@ pub async fn dispatch(
                     let prepared_file = state.sources.media.file().cloned();
 
                     let navidrome = state.sources.active.navidrome();
-                    let stream_url = match if prepared_file.is_some() {
-                        Ok(String::new())
-                    } else if let Some(session) = navidrome {
-                        session
-                            .id(&track.rating_key)
-                            .and_then(|id| {
-                                session
-                                    .client
-                                    .url("stream", &[("id", id), ("format", "raw".into())])
-                            })
-                            .map(|u| u.to_string())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Err("No playable library selected".to_string())
-                    } {
-                        Ok(url) => url,
-                        Err(e) => {
-                            let err_msg = format!("stream URL unavailable: {}", e);
-                            let track_key_err = track_key.clone();
-                            let event_tx_err = event_tx.clone();
-                            let also_sg = also_generate_spectrogram;
-                            crate::app::tasks::spawn(async move {
-                                fail_analysis(&event_tx_err, &track_key_err, also_sg, err_msg)
-                                    .await;
-                            });
-                            return Ok(vec![]);
-                        }
-                    };
+                    let stream_url = analysis_stream_url(state, &track_key);
 
                     let http_client = navidrome.map(|s| s.client.http()).unwrap_or_default();
                     let task = crate::app::tasks::spawn(async move {
-                        let cache_root = crate::config::XdgPaths::new("textamp").cache_dir;
+                        let cache_root = crate::config::XdgPaths::new("presa").cache_dir;
                         let waveform_cache_dir = cache_root.join("waveforms");
                         let spectrogram_cache_dir = cache_root.join("spectrograms");
                         let cache_track_key = track_key.clone();
@@ -283,31 +298,13 @@ pub async fn dispatch(
                         let generate_spectrogram =
                             also_generate_spectrogram && spectrogram_cached.is_none();
 
-                        let prepared_file = if prepared_file.is_some() {
-                            prepared_file
-                        } else if let Some(input) = playback_input {
-                            match input.wait().await {
-                                Ok(file) => Some(file),
-                                Err(error) => {
-                                    fail_analysis(
-                                        &event_tx,
-                                        &track_key,
-                                        generate_spectrogram,
-                                        error,
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let audio_data = match prepare_analysis_audio(
+                        let audio_data = match analysis_audio(
                             prepared_file,
-                            &stream_url,
+                            playback_input,
+                            stream_url,
                             http_client,
-                            ANALYSIS_DOWNLOAD_TIMEOUT,
-                            Some((&event_tx, &track_key)),
+                            &event_tx,
+                            &track_key,
                         )
                         .await
                         {
@@ -391,11 +388,9 @@ pub async fn dispatch(
                     if state.waveform.data().is_none() && !state.waveform.generating() {
                         // Neither waveform nor spectrogram — trigger LoadWaveform to co-compute
                         return Ok(vec![SystemAction::LoadWaveform.into()]);
-                    } else if state.waveform.generating() {
-                        // Waveform is being generated right now — it will co-compute spectrogram
-                        state.spectrogram.start();
                     } else {
-                        // Waveform already loaded but no spectrogram — download independently
+                        // A combined job already marked the spectrogram running. This
+                        // request needs its own worker even when waveform-only work is active.
                         state.spectrogram.start();
                         let track_key = track.rating_key.clone();
                         let duration_ms = track.duration_ms();
@@ -403,51 +398,16 @@ pub async fn dispatch(
                             LibraryEventSender::new(event_tx.clone(), state.library_generation);
                         let cache_scope = state.media_cache_scope();
 
-                        // Same defensive failure path as `LoadWaveform`:
-                        // if get_stream_url fails synchronously we
-                        // MUST emit `SpectrogramFailed`, otherwise
-                        // `generating` stays true and the panel is
+                        // Every failure below must emit `SpectrogramFailed`.
+                        // Otherwise `generating` stays true and the panel is
                         // stuck on "Generating spectrogram…".
                         let prepared_file = state.sources.media.file().cloned();
                         let navidrome = state.sources.active.navidrome();
-                        let stream_url = match if prepared_file.is_some() {
-                            Ok(String::new())
-                        } else if let Some(session) = navidrome {
-                            session
-                                .id(&track.rating_key)
-                                .and_then(|id| {
-                                    session
-                                        .client
-                                        .url("stream", &[("id", id), ("format", "raw".into())])
-                                })
-                                .map(|u| u.to_string())
-                                .map_err(|e| e.to_string())
-                        } else {
-                            Err("No playable library selected".to_string())
-                        } {
-                            Ok(url) => url,
-                            Err(e) => {
-                                let err_msg = format!("stream URL unavailable: {}", e);
-                                let track_key_err = track_key.clone();
-                                let event_tx_err = event_tx.clone();
-                                crate::app::tasks::spawn(async move {
-                                    let _ = event_tx_err
-                                        .send(
-                                            VisualizerEvent::SpectrogramFailed {
-                                                track_key: track_key_err,
-                                                error: err_msg,
-                                            }
-                                            .into(),
-                                        )
-                                        .await;
-                                });
-                                return Ok(vec![]);
-                            }
-                        };
+                        let stream_url = analysis_stream_url(state, &track_key);
 
                         let http_client = navidrome.map(|s| s.client.http()).unwrap_or_default();
                         let task = crate::app::tasks::spawn(async move {
-                            let cache_dir = crate::config::XdgPaths::new("textamp")
+                            let cache_dir = crate::config::XdgPaths::new("presa")
                                 .cache_dir
                                 .join("spectrograms");
                             let read_dir = cache_dir.clone();
@@ -486,12 +446,13 @@ pub async fn dispatch(
                                 }
                             }
 
-                            let audio_data = match prepare_analysis_audio(
+                            let audio_data = match analysis_audio(
                                 prepared_file,
-                                &stream_url,
+                                playback_input,
+                                stream_url,
                                 http_client,
-                                ANALYSIS_DOWNLOAD_TIMEOUT,
-                                Some((&event_tx, &track_key)),
+                                &event_tx,
+                                &track_key,
                             )
                             .await
                             {
@@ -577,6 +538,31 @@ mod analysis_download_tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn opening_spectrogram_during_waveform_only_work_gets_a_completion() {
+        let mut state = AppState::new();
+        state.queue.tracks.push(crate::library::models::Track {
+            rating_key: "unpaired-waveform".into(),
+            ..Default::default()
+        });
+        state.playback_mode = crate::app::state::PlaybackMode::Queue;
+        state.queue.index = Some(0);
+        state.waveform.track_key = Some("unpaired-waveform".into());
+        state.waveform.start();
+        let (tx, mut rx) = mpsc::channel(8);
+        dispatch(&tx, SystemAction::LoadSpectrogram, &mut state, None)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, Event::LibraryResult { event, .. } if matches!(*event,
+            Event::Visualizer(VisualizerEvent::SpectrogramFailed { .. })))
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_playback_input_completes_both_analysis_requests() {

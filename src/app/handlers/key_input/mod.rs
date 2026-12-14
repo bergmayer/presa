@@ -32,9 +32,7 @@ use crossterm::event::{self, KeyCode, KeyModifiers};
 use super::helpers;
 use crate::app::Action;
 use crate::app::AppState;
-use crate::app::state::{
-    BrowseCategory, BrowseItem, BrowseNavigationState, Focus, PlaybackMode, RightPanelMode, View,
-};
+use crate::app::state::{BrowseCategory, BrowseItem, BrowseNavigationState, Focus, View};
 use crate::library::models::Track;
 
 /// Both shortcut entry points select the same station used by the radio palette.
@@ -285,6 +283,11 @@ pub fn handle_key(
     ) && !key.modifiers.contains(KeyModifiers::SHIFT)
         && !key.modifiers.contains(KeyModifiers::CONTROL);
     state.terminal_text_selection = None;
+    if (!preserve_pin || matches!(key.code, KeyCode::Left | KeyCode::Right))
+        && let Some(col) = state.browse_nav_mut().and_then(|nav| nav.focused_mut())
+    {
+        col.grid_scroll_line = None;
+    }
     if !preserve_pin {
         state.presentation_anchors = None;
         state.scroll.browse = None;
@@ -1117,7 +1120,7 @@ pub fn handle_key(
                 ),
                 (
                     View::Settings,
-                    SettingsSection::Textamp,
+                    SettingsSection::Presa,
                     SettingsFocus::Content
                 )
             ) {
@@ -1234,7 +1237,7 @@ pub fn handle_key(
             return vec![QueueAction::PromptSavePlaylist.into()];
         }
         (KeyModifiers::CONTROL, KeyCode::Char('v')) | (KeyModifiers::NONE, KeyCode::F(6)) => {
-            return crate::app::view_options::open_for_input(state);
+            return crate::app::view_options::open_for_input();
         }
         // Ctrl+W = Close current Miller column. Drops the focused
         // column + any cols to its right and moves focus one left.
@@ -1580,12 +1583,8 @@ fn handle_artist_bio_popup_keys(key: event::KeyEvent, state: &mut AppState) -> V
 /// Reset right panel state when switching categories.
 /// Clears album/track selections and resets focus to left panel.
 fn reset_right_panel(state: &mut AppState) {
-    state.library.right_panel_mode = RightPanelMode::Empty;
     state.focus = Focus::Left;
-    state.library.selected_artist_albums.clear();
-    state.library.selected_album_tracks.clear();
     state.library.tag_albums.clear();
-    state.library.tag_albums_index = 0;
     state.library.selected_artist_name.clear();
     state.library.selected_album_title.clear();
 }
@@ -1780,79 +1779,16 @@ fn find_artist_name_in_nav(nav: &BrowseNavigationState, state: &AppState) -> Str
 
 /// Get the currently selected/highlighted track based on context.
 /// Returns the track the user is highlighting in any view where tracks are visible.
-fn get_selected_track(state: &AppState) -> Option<Track> {
+fn get_selected_track(state: &AppState) -> Option<&Track> {
     match state.view {
-        // Search popup - get track from search results
-        View::Search => {
-            let idx = state.list_state.search_item_index;
-            if let Some(ref results) = state.search.results {
-                match state.search.tab {
-                    crate::app::state::SearchTab::Tracks => {
-                        return results.tracks.get(idx).cloned();
-                    }
-                    crate::app::state::SearchTab::Global => {
-                        let (tab, local) =
-                            crate::app::handlers::dispatch_search::resolve_global_index(
-                                results, idx,
-                            );
-                        if tab == crate::app::state::SearchTab::Tracks {
-                            return results.tracks.get(local).cloned();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
+        View::Search | View::Similar => {
+            let (tracks, index) = crate::app::result_details::track_list(state)?;
+            tracks.get(index)
         }
-
-        // Now Playing / Queue views - get highlighted track from queue or radio
-        View::NowPlaying | View::Queue => {
-            let idx = state.list_state.queue_index;
-            match state.playback_mode {
-                PlaybackMode::Queue | PlaybackMode::None => state.queue.tracks.get(idx).cloned(),
-                PlaybackMode::Radio => state.radio.tracks.get(idx).cloned(),
-            }
-        }
-
-        // Explicit detail selections take precedence over their parent list.
+        View::Queue | View::NowPlaying => state.playback_tracks().get(state.list_state.queue_index),
         View::Browse => {
-            if let Some(track) = crate::app::sonic_details::selected_track(state) {
-                return Some(track.clone());
-            }
-            // Miller column Track item → get full Track from column's tracks vec
-            if let Some(nav) = state.browse_nav()
-                && let Some(col) = nav.columns.get(nav.focused_column)
-                && let Some(BrowseItem::Track { .. }) = col.items.get(col.selected_index)
-                && let Some(track) = col.tracks.get(col.selected_index)
-            {
-                return Some(track.clone());
-            }
-            // Right-panel tracks
-            match state.library.right_panel_mode {
-                RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => state
-                    .library
-                    .selected_album_tracks
-                    .get(state.list_state.tracks_index)
-                    .cloned(),
-                _ => None,
-            }
+            crate::app::sonic_details::selected_track(state).or_else(|| state.focused_track())
         }
-
-        // Similar view - return highlighted track when in Tracks mode
-        View::Similar => {
-            use crate::app::state::SimilarMode;
-            if state.similar.mode == SimilarMode::Tracks {
-                state
-                    .similar
-                    .tracks
-                    .get(state.list_state.similar_index)
-                    .cloned()
-            } else {
-                None
-            }
-        }
-
-        // Other views don't show selectable tracks
         _ => None,
     }
 }
@@ -1899,42 +1835,6 @@ fn jump_to_letter(state: &mut AppState, letter: char) {
                 }
             }
             _ => {}
-        }
-    } else {
-        // Jump in right panel
-        match state.library.right_panel_mode {
-            RightPanelMode::ArtistAlbums => {
-                // +1 offset for "All Tracks" at index 0
-                if let Some(idx) = state
-                    .library
-                    .selected_artist_albums
-                    .iter()
-                    .position(|a| starts_with(&a.title))
-                {
-                    state.list_state.right_albums_index = idx + 1;
-                }
-            }
-            RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => {
-                if let Some(idx) = state
-                    .library
-                    .selected_album_tracks
-                    .iter()
-                    .position(|t| starts_with(&t.title))
-                {
-                    state.list_state.tracks_index = idx;
-                }
-            }
-            RightPanelMode::CategoryAlbums => {
-                if let Some(idx) = state
-                    .library
-                    .tag_albums
-                    .iter()
-                    .position(|a| starts_with(&a.title))
-                {
-                    state.library.tag_albums_index = idx;
-                }
-            }
-            RightPanelMode::Empty => {}
         }
     }
 }

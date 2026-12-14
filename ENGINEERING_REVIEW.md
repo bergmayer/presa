@@ -189,7 +189,7 @@ Current final-source verification:
   retry succeeded. These checks send no playback/scrobble/remote commands.
 - Local audio: the silent WAV smoke test passes on CoreAudio, including play,
   pause, resume, buffered seek, and natural completion.
-- `cargo build --release --bin textamp`: passes with zero warnings; a cached
+- `cargo build --release --bin presa`: passes with zero warnings; a cached
   recheck confirms the final source builds successfully.
 - Actual release-executable pseudo-terminal checks: login renders, Ctrl+C and
   SIGTERM each exit successfully, and terminal attributes are restored exactly.
@@ -204,7 +204,7 @@ scroll-pin behavior. Headless rendering covers principal views at small and
 normal terminal sizes.
 
 Raw evidence and both working-tree snapshots:
-`/tmp/textamp-review.WOhBBE/` and `/tmp/textamp-followup.DB30J4/`.
+`/tmp/presa-review.WOhBBE/` and `/tmp/presa-followup.DB30J4/`.
 Deleted source is recoverable from Git or these snapshots.
 
 ## Deliberately retained design and verification limits
@@ -243,7 +243,7 @@ extends the claims of, the earlier audio smoke test and complexity snapshot.
 
 After this correction: 185 unit/integration tests and eight doctests pass;
 strict all-targets Clippy, formatting, and diff checks pass; the optimized
-`textamp` release build completes with zero warnings.
+`presa` release build completes with zero warnings.
 
 ## Related routing fixes after the targeted audit
 
@@ -379,7 +379,7 @@ endpoint was intentionally skipped.
 Native audio verification did **not** pass in this environment. Debug and
 release smoke tests opened CoreAudio and exercised play/pause/seek, but the
 device position never advanced beyond the seek offset (200 ms), with zero PCM
-underruns. A direct Rodio decoder/sink, bypassing Textamp's buffering/decoder
+underruns. A direct Rodio decoder/sink, bypassing Presa's buffering/decoder
 pipeline, also stalled at zero. The smoke tool now has useful failure diagnostics
 and a silent `--direct` isolation mode. This is an unresolved native-output
 verification limitation, not evidence that the radio fixes caused it; no
@@ -398,7 +398,7 @@ rendered the login screen and exited successfully on both Ctrl+C and SIGTERM,
 restoring terminal attributes exactly. The native-audio smoke failures above
 remain explicitly excluded from the passing gate.
 
-Installed atomically to `/Users/bergmayer/Applications/textamp`, without an
+Installed atomically to `/Users/bergmayer/Applications/presa`, without an
 old-build backup. Installed/release SHA-256:
 `fb5f038b343a00d63b40b70bd9471763d16aad016eed8fde603ac1546c82cbde`.
 No commits or publication were performed. A running old process must be quit
@@ -447,7 +447,7 @@ agent availability were not live-tested. Offline Navidrome catalog persistence
 and administrative/video APIs are outside this music-player integration.
 
 Installed atomically without an executable backup at
-`/Users/bergmayer/Applications/textamp`; release and installed SHA-256 match:
+`/Users/bergmayer/Applications/presa`; release and installed SHA-256 match:
 `c7a5b42168b5bc3164a83b749e1b3f3cee0839c212ea5abc8dbf8591875b4090`.
 The visualizer source rollback patch still reverse-checks successfully.
 No commit or publication was performed.
@@ -488,11 +488,11 @@ showed active analysis workers; a direct lookup returned no indexed matches for
 the sample track, while the corresponding Navidrome sonic lookup returned API 0.
 Sonic results are not certified during this incomplete analysis. No AudioMuse
 settings or jobs were changed, and its credentials/session were not saved by
-Textamp. The separate AudioMuse URL is not required by Textamp's existing
+Presa. The separate AudioMuse URL is not required by Presa's existing
 Navidrome sonic integration.
 
 Final release build succeeded without warnings, and the exact executable passed
 the isolated folder PTY/navigation/shutdown regression. Installed atomically at
-`/Users/bergmayer/Applications/textamp` without an old-build backup. Installed and
+`/Users/bergmayer/Applications/presa` without an old-build backup. Installed and
 release SHA-256: `6cec1236329e21ec90c4b9173a14afade0b55d83c548f7fe46d9fd262964c4fd`.
 Formatting, diff checks, and the visualizer rollback reverse-check also passed.

@@ -3,7 +3,7 @@
 //! Shows artists related to the selected artist, with their albums
 //! grouped by artist, rendered as a centered popup over the previous view.
 
-use crate::app::state::{RelatedArtistGroup, RelatedSource};
+use crate::app::state::RelatedArtistGroup;
 use crate::services::NavigationService;
 use crate::ui::RenderState as AppState;
 use crate::ui::layout::centered_rect;
@@ -97,12 +97,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
         // Artist header
         if flat_idx >= scroll_offset && items.len() < visible_item_count {
             let is_selected = flat_idx == selected_idx;
-            let alias_suffix = match group.source {
-                RelatedSource::Alias => " (alias)",
-                RelatedSource::SimilarTag => " (similar)",
-                RelatedSource::Navidrome => "",
-            };
-            let header_text = format!("  {}{}", group.artist.title, alias_suffix);
+            let header_text = format!("  {}", group.artist.title);
             let header_display = truncate_middle(&header_text, max_text_width);
             crate::ui::artist_links::text(
                 state,

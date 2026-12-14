@@ -26,9 +26,7 @@ pub(super) async fn prepare_analysis_audio(
         .send()
         .await
         .map_err(|e| format!("Analysis request failed: {}", e.without_url()))?;
-    if !response.status().is_success() {
-        return Err(format!("Server returned HTTP {}", response.status()));
-    }
+    crate::util::check_media_response(&response).map_err(|e| e.to_string())?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_ANALYSIS_AUDIO_BYTES as u64)
@@ -46,10 +44,10 @@ pub(super) async fn prepare_analysis_audio(
     )
     .await;
     let mut reported = std::time::Instant::now();
-    let temporary = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    let mut output = tokio::io::BufWriter::new(tokio::fs::File::from_std(
-        temporary.reopen().map_err(|error| error.to_string())?,
-    ));
+    let (temporary, output) = crate::util::temporary_media()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut output = tokio::io::BufWriter::new(output);
     let mut received = 0usize;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
@@ -58,6 +56,9 @@ pub(super) async fn prepare_analysis_audio(
     {
         let chunk =
             chunk.map_err(|error| format!("Analysis download failed: {}", error.without_url()))?;
+        if received == 0 && crate::util::media_document(&chunk) {
+            return Err("Invalid analysis audio".into());
+        }
         if chunk.len() > MAX_ANALYSIS_AUDIO_BYTES - received {
             return Err(format!(
                 "Audio exceeds analysis limit of {} MiB",

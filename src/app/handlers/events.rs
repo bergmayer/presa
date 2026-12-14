@@ -15,10 +15,8 @@ use tokio::sync::mpsc;
 /// Large collections are dropped on a blocking worker so an account switch
 /// cannot freeze either the TUI reducer or the async runtime worker running it.
 pub(crate) fn reset_account_scoped_state(state: &mut AppState) {
-    let library_sub_mode = state.library.library_sub_mode;
     let artwork_generation = state.artwork.grid_generation.wrapping_add(1);
     let old_library = std::mem::take(&mut state.library);
-    state.library.library_sub_mode = library_sub_mode;
 
     let old_folder_state = std::mem::take(&mut state.folder_state);
     let old_artist_nav = std::mem::replace(
@@ -227,13 +225,12 @@ pub fn handle_app_event(
             // (still in the channel) from triggering another Next action.
             state.playback.status = PlayStatus::Stopped;
 
-            // Report stop to server when track ends naturally
-            // continuing=true because we're about to play the next track
-            if let Some(track) = state.current_track().cloned() {
-                if state.playback.scrobble == crate::app::state::ScrobbleState::Pending {
-                    state.playback.scrobble = crate::app::state::ScrobbleState::Queued;
-                    crate::app::sources::navidrome::scrobble(state, event_tx, &track);
-                }
+            state.consecutive_playback_errors = 0;
+            if state.playback.scrobble == crate::app::state::ScrobbleState::Pending
+                && let Some(track) = state.current_track().cloned()
+            {
+                state.playback.scrobble = crate::app::state::ScrobbleState::Queued;
+                crate::app::sources::navidrome::scrobble(state, event_tx, &track);
             }
             if state
                 .station_starting
@@ -277,10 +274,10 @@ pub fn handle_app_event(
             if state.playback.paused_buffering_attempt.take() == Some(state.playback.request_id) {
                 state.playback.status = PlayStatus::Stopped;
                 state.set_error(msg);
-                return vec![];
+                return vec![PlaybackAction::Stop.into()];
             }
             state.playback.status = PlayStatus::Stopped;
-            state.consecutive_playback_errors += 1;
+            state.consecutive_playback_errors = state.consecutive_playback_errors.saturating_add(1);
 
             let track_info = state
                 .current_track()
@@ -288,8 +285,14 @@ pub fn handle_app_event(
                 .unwrap_or_else(|| "unknown".to_string());
             let qi = state.queue.index.unwrap_or(9999);
 
-            // First 5 errors: retry the SAME track with increasing delays
-            // (handles cold-start / remote relay warm-up)
+            if ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"]
+                .iter()
+                .any(|code| msg.contains(code))
+            {
+                state.consecutive_playback_errors = 0;
+                state.set_error(msg);
+                return vec![PlaybackAction::Stop.into()];
+            }
             if state.consecutive_playback_errors <= 5 {
                 let delays_ms = [500, 1000, 1500, 2000, 2500];
                 let delay = delays_ms
@@ -313,7 +316,6 @@ pub fn handle_app_event(
                 return vec![];
             }
 
-            // Errors 6-8: auto-skip to next track
             if state.consecutive_playback_errors <= 8 {
                 tracing::warn!(
                     "Playback error (skipping queue[{}] '{}', attempt {}/8): {}",
@@ -325,7 +327,6 @@ pub fn handle_app_event(
                 return vec![PlaybackAction::Next.into()];
             }
 
-            // After 8 consecutive failures, show error to user
             state.consecutive_playback_errors = 0;
             if msg.contains("404") || msg.to_lowercase().contains("not found") {
                 state.popups.close_all();
@@ -340,7 +341,7 @@ pub fn handle_app_event(
             } else {
                 state.set_error("Playback stopped after multiple consecutive errors".to_string());
             }
-            vec![]
+            vec![PlaybackAction::Stop.into()]
         }
         Event::Playback(PlaybackEvent::RetryAfterDelay { playback_id }) => {
             if playback_id == state.playback.request_id
@@ -460,7 +461,6 @@ pub fn handle_app_event(
                 state.clear_status();
             }
 
-            // Periodic playback progress report to server (~10 seconds)
             if state.playback.status == PlayStatus::Playing {
                 if !state.play_recorded
                     && state.playback.position_ms > 0
@@ -546,15 +546,7 @@ pub fn handle_app_event(
                 }
             }
 
-            // Album art loading: lazy-load for visible items across
-            // EVERY column with `artwork_visible`, not just the
-            // focused one. The user expects album artwork to start
-            // populating the moment they pause on an artist row —
-            // before they've drilled into the album column itself —
-            // so the artist's albums column (focused +1) and any
-            // already-open art columns to its right all get a turn.
-            // Cap concurrent in-flight requests to avoid overwhelming
-            // the server transcoder.
+            // Request visible artwork from each artwork-enabled column under a shared limit.
             if (state.view == crate::app::state::View::Browse
                 || (state.view == crate::app::state::View::Queue
                     && state.tui_queue_workspace == crate::app::state::TuiWorkspace::Library))
@@ -763,7 +755,6 @@ pub fn handle_app_event(
                 || (state.visualizers_available
                     && (matches!(state.view, View::NowPlaying | View::Queue)
                         || state.desktop_player_visible
-                        || state.desktop_visualizer_window
                         || (state.fullscreen.is_open() && !state.fullscreen.is_artwork()))))
                 && let Some(track) = state.current_track().cloned()
             {
@@ -928,6 +919,7 @@ pub fn handle_app_event(
                 return vec![];
             }
             let mut result = Some(result);
+            let mut completed = None;
             let mut picture = None;
             'owners: for nav in [
                 &mut state.artist_nav,
@@ -959,7 +951,7 @@ pub fn handle_app_event(
                             &state.library,
                             &mut info.document,
                         );
-                        state.artist_bios.insert(&info.artist_key, &info.document);
+                        completed = Some(info.document.clone());
                         picture = info
                             .document
                             .images
@@ -971,6 +963,9 @@ pub fn handle_app_event(
                         break 'owners;
                     }
                 }
+            }
+            if let Some(document) = completed {
+                helpers::biography::publish(state, &artist_key, document);
             }
             if let Some((key, data)) = picture
                 && !state.artwork.grid_cache.contains_key(&key)
@@ -999,8 +994,10 @@ pub fn handle_app_event(
                     &state.library,
                     &mut popup.document,
                 );
-                state.artist_bios.insert(&popup.artist_key, &popup.document);
                 popup.scroll = 0;
+                let key = popup.artist_key.clone();
+                let document = popup.document.clone();
+                helpers::biography::publish(state, &key, document);
             }
             vec![]
         }

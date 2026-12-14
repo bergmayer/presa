@@ -149,7 +149,36 @@ fn load_album(
     let session = session.clone();
     spawn(state, tx, "album-browse", async move {
         let store = session.cache_store()?;
-        let cached = session.cached_album_listing(&store, &key).await;
+        let read_cache = session.cached_album_listing(&store, &key);
+        if refresh && !offline {
+            let result = if tracks.is_empty() {
+                tokio::pin!(read_cache);
+                match futures::future::select(
+                    Box::pin(session.browse_album_tracks(&key, known_member)),
+                    read_cache,
+                )
+                .await
+                {
+                    futures::future::Either::Left((Ok(rows), _)) => Ok(rows),
+                    futures::future::Either::Left((Err(error), cache)) => {
+                        cache.await.map(|hit| hit.value).ok_or(error)
+                    }
+                    futures::future::Either::Right((cached, request)) => request
+                        .await
+                        .or_else(|error| cached.map(|hit| hit.value).ok_or(error)),
+                }
+            } else {
+                session
+                    .browse_album_tracks(&key, known_member)
+                    .await
+                    .or(Ok(tracks))
+            };
+            return Ok(vec![
+                NavAction::ReconcileObservations.into(),
+                completion(result.map_err(failure)),
+            ]);
+        }
+        let cached = read_cache.await;
         if offline
             || (!refresh
                 && cached
@@ -178,6 +207,37 @@ fn load_album(
     });
 }
 
+pub(crate) fn artist_albums(
+    state: &AppState,
+    artist_key: &str,
+) -> Vec<crate::library::models::Album> {
+    let compilations = &state.library.compilations;
+    let appearances = compilations.guest_albums.get(artist_key);
+    let separate: std::collections::HashSet<_> = compilations
+        .albums
+        .iter()
+        .chain(
+            compilations
+                .single_artist
+                .iter()
+                .filter(|(owner, _)| owner.as_str() != artist_key)
+                .flat_map(|(_, albums)| albums),
+        )
+        .map(|album| album.rating_key.as_str())
+        .collect();
+    state
+        .library
+        .albums
+        .iter()
+        .filter(|album| {
+            album.parent_rating_key.as_deref() == Some(artist_key)
+                && !separate.contains(album.rating_key.as_str())
+                && !appearances.is_some_and(|keys| keys.contains(&album.rating_key))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn intercept(
     action: &Action,
     state: &mut AppState,
@@ -202,41 +262,11 @@ pub fn intercept(
                 .find(|a| &a.rating_key == artist_key)
                 .map(|a| a.title.clone())
                 .unwrap_or_default();
-            let tracks = artist_track_refs(state, artist_key);
-            let keys: std::collections::HashSet<_> = tracks
-                .iter()
-                .filter_map(|t| t.parent_rating_key.as_deref())
-                .collect();
+            let albums = artist_albums(state, artist_key);
             let compilations = &state.library.compilations;
-            let separate: std::collections::HashSet<_> = compilations
-                .albums
-                .iter()
-                .chain(
-                    compilations
-                        .single_artist
-                        .iter()
-                        .filter(|(owner, _)| *owner != artist_key)
-                        .flat_map(|(_, albums)| albums),
-                )
-                .map(|a| a.rating_key.as_str())
-                .collect();
-            let albums: Vec<_> = state
-                .library
-                .albums
-                .iter()
-                .filter(|a| {
-                    !separate.contains(a.rating_key.as_str())
-                        && (a.parent_rating_key.as_deref() == Some(artist_key)
-                            || keys.contains(a.rating_key.as_str()))
-                        || compilations
-                            .guest_albums
-                            .get(artist_key)
-                            .is_some_and(|albums| albums.contains(&a.rating_key))
-                })
-                .cloned()
-                .collect();
+            let appearances = compilations.guest_albums.get(artist_key);
             let request_id = state.artist_nav_request_id;
-            let catalog_artist = !tracks.is_empty()
+            let catalog_artist = appearances.is_some()
                 || compilations.artist_map.contains_key(artist_key)
                 || compilations.single_artist.contains_key(artist_key);
             let fetch_key = artist_key.clone();
@@ -431,39 +461,6 @@ pub fn intercept(
                 follow.push(
                     MillerAction::LoadArtistAlbumsForMiller {
                         artist_key: artist.rating_key.clone(),
-                        replace_child: false,
-                    }
-                    .into(),
-                );
-            }
-        }
-        Action::Data(DataAction::LoadArtistAllTracks) => {
-            if let Some(artist) = state.library.artists.get(state.list_state.artists_index) {
-                follow.push(
-                    MillerAction::LoadArtistAllTracksForMiller {
-                        artist_key: artist.rating_key.clone(),
-                        replace_child: false,
-                    }
-                    .into(),
-                );
-            }
-        }
-        Action::Data(DataAction::LoadAlbumTracks { rating_key }) => follow.push(
-            MillerAction::LoadAlbumTracksForMiller {
-                album_key: rating_key.clone(),
-                replace_child: false,
-            }
-            .into(),
-        ),
-        Action::Data(DataAction::LoadSelectedAlbumTracks) => {
-            if let Some(album) = state
-                .library
-                .selected_artist_albums
-                .get(state.list_state.right_albums_index.saturating_sub(1))
-            {
-                follow.push(
-                    MillerAction::LoadAlbumTracksForMiller {
-                        album_key: album.rating_key.clone(),
                         replace_child: false,
                     }
                     .into(),

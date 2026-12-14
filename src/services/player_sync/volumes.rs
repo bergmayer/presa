@@ -273,8 +273,8 @@ mod tests {
             serde_json::json!({"volume_uuid":uuid}).to_string(),
         )
         .unwrap();
-        let album = storage.join("Textamp fixture/Artist/Album");
-        let untouched = storage.join("Textamp fixture/Artist/Untouched");
+        let album = storage.join("Presa fixture/Artist/Album");
+        let untouched = storage.join("Presa fixture/Artist/Untouched");
         std::fs::create_dir_all(&album).unwrap();
         std::fs::create_dir_all(&untouched).unwrap();
         std::fs::write(untouched.join("other.mp3"), b"untouched audio").unwrap();
@@ -348,7 +348,7 @@ for line in sys.stdin:
         let listed = dir.path().join("listed");
         assert_eq!(
             std::fs::read_to_string(&listed).unwrap(),
-            ".\n.\nTextamp fixture\n"
+            ".\n.\nPresa fixture\n"
         );
         let mut target = Target::open(session.work.path()).await.unwrap();
         target.mtp = Some(std::sync::Arc::new(MtpTarget {
@@ -357,7 +357,7 @@ for line in sys.stdin:
             source: Some("fixture".into()),
             incremental: true,
         }));
-        let destination = target.path.join("Textamp fixture/Artist/Album/track.mp3");
+        let destination = target.path.join("Presa fixture/Artist/Album/track.mp3");
         let input = dir.path().join("input");
         std::fs::write(&input, b"complete audio").unwrap();
         target.publish(&input, &destination).await.unwrap();

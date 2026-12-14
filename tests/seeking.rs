@@ -1,9 +1,9 @@
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use presa::app::action::PlaybackAction;
+use presa::app::handlers::mouse_input::handle_mouse;
+use presa::app::state::{PlayStatus, View, VisualizerTab};
+use presa::app::{Action, AppState};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
-use textamp::app::action::PlaybackAction;
-use textamp::app::handlers::mouse_input::handle_mouse;
-use textamp::app::state::{PlayStatus, View, VisualizerTab};
-use textamp::app::{Action, AppState};
 
 fn render(state: &mut AppState) {
     state.terminal_width = 120;
@@ -11,7 +11,7 @@ fn render(state: &mut AppState) {
     let mut terminal = Terminal::new(TestBackend::new(120, 42)).unwrap();
     terminal
         .draw(|frame| {
-            state.hit_regions = textamp::ui::render(frame, state).hit_regions;
+            state.hit_regions = presa::ui::render(frame, state).hit_regions;
         })
         .unwrap();
 }
@@ -104,7 +104,7 @@ fn visible_waveform_seeks_regardless_of_keyboard_focus() {
     for view in [View::Queue, View::NowPlaying] {
         let mut state = AppState::new();
         state.view = view;
-        state.tui_queue_workspace = textamp::app::state::TuiWorkspace::NowPlaying;
+        state.tui_queue_workspace = presa::app::state::TuiWorkspace::NowPlaying;
         state.visualizer_tab = VisualizerTab::Waveform;
         state.playback.duration_ms = 60_000;
         state.playback.status = PlayStatus::Playing;
@@ -132,7 +132,7 @@ fn long_track_scrubber_hitbox_matches_the_rendered_bar() {
             state.playback.position_ms = position;
             let mut terminal = Terminal::new(TestBackend::new(160, 42)).unwrap();
             terminal
-                .draw(|frame| state.hit_regions = textamp::ui::render(frame, &state).hit_regions)
+                .draw(|frame| state.hit_regions = presa::ui::render(frame, &state).hit_regions)
                 .unwrap();
             let area = state.hit_regions.transport.as_ref().unwrap().seekbar;
             let buffer = terminal.backend().buffer();
@@ -193,14 +193,14 @@ fn spectrogram_leaves_text_and_a_blank_row_above_its_canvas_untouched() {
         state.playback.position_ms = 30_000;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| state.hit_regions = textamp::ui::render(frame, &state).hit_regions)
+            .draw(|frame| state.hit_regions = presa::ui::render(frame, &state).hit_regions)
             .unwrap();
         let before = terminal.backend().buffer().clone();
         let regions = state.hit_regions.now_playing_content.as_ref().unwrap();
         let canvas = regions.visualizer_content_area;
         let tabs = regions.visualizer_tab_area;
         assert_eq!(canvas.y, tabs.bottom() + 1);
-        state.spectrogram.succeed(textamp::media::SpectrogramData {
+        state.spectrogram.succeed(presa::media::SpectrogramData {
             track_key: "fixture".into(),
             duration_ms: 60_000,
             bins_per_frame: 48,
@@ -213,7 +213,7 @@ fn spectrogram_leaves_text_and_a_blank_row_above_its_canvas_untouched() {
         });
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let after = terminal.backend().buffer();
@@ -233,14 +233,14 @@ fn spectrogram_leaves_text_and_a_blank_row_above_its_canvas_untouched() {
 
 #[tokio::test]
 async fn rejected_seek_is_visible_without_moving_position_or_stopping_playback() {
-    use textamp::app::dispatch::{dispatch_action, handle_core_event};
-    use textamp::app::event::PlaybackEvent;
+    use presa::app::dispatch::{dispatch_action, handle_core_event};
+    use presa::app::event::PlaybackEvent;
     let mut state = AppState::new();
     state.playback.status = PlayStatus::Playing;
     state.playback.duration_ms = 60_000;
     state.playback.position_ms = 10_000;
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-    let mut config = textamp::config::Config::default();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
+    let mut config = presa::config::Config::default();
 
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     dispatch_action(

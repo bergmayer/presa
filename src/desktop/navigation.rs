@@ -77,9 +77,17 @@ pub(super) struct Presentation {
     pub artwork: Option<std::sync::Arc<Vec<u8>>>,
 }
 
+impl Presentation {
+    pub fn shows_album_after(&self, column: usize) -> bool {
+        self.columns
+            .get(column + 1)
+            .is_some_and(|child| child.album_page.is_some())
+    }
+}
+
 pub(super) enum PendingInspection {
     Actions(Vec<Action>),
-    AlbumGrid,
+    Album,
 }
 
 #[derive(Default)]
@@ -116,13 +124,8 @@ impl Inspection {
         self.wait(state, PendingInspection::Actions(actions), now, retained);
     }
 
-    pub fn schedule_album_grid(
-        &mut self,
-        state: &mut AppState,
-        now: Instant,
-        retained: Presentation,
-    ) {
-        self.wait(state, PendingInspection::AlbumGrid, now, retained);
+    pub fn schedule_album(&mut self, state: &mut AppState, now: Instant, retained: Presentation) {
+        self.wait(state, PendingInspection::Album, now, retained);
     }
 
     fn wait(
@@ -155,7 +158,7 @@ impl Inspection {
         let loading = state.browse_nav().is_some_and(|nav| nav.loading)
             || (state.browse_category == BrowseCategory::Folders
                 && state.folder_state.as_ref().is_some_and(|nav| nav.loading))
-            || state.sources.listing.is_some()
+            || (state.sources.active.folder().is_some() && state.sources.listing.is_some())
             || [
                 "artist-browse",
                 "album-browse",
@@ -233,7 +236,7 @@ impl Inspection {
         };
         Some(match pending {
             PendingInspection::Actions(actions) => actions,
-            PendingInspection::AlbumGrid => {
+            PendingInspection::Album => {
                 let column_index = state.browse_nav()?.focused_column;
                 let item_index = state.browse_nav()?.focused()?.selected_index;
                 let actions = crate::app::browse_drill::plan_drill(
@@ -257,8 +260,10 @@ fn cancel_listings(state: &mut AppState) {
     state.artist_nav_request_id = state.artist_nav_request_id.wrapping_add(1);
     state.tag_nav_request_id = state.tag_nav_request_id.wrapping_add(1);
     state.playlist_nav_request_id = state.playlist_nav_request_id.wrapping_add(1);
-    state.sources.list_id = state.sources.list_id.wrapping_add(1);
-    state.sources.listing = None;
+    if state.sources.active.folder().is_some() {
+        state.sources.list_id = state.sources.list_id.wrapping_add(1);
+        state.sources.listing = None;
+    }
     if state.browse_category == BrowseCategory::Folders {
         if let Some(nav) = state.folder_state.as_mut() {
             nav.loading = false;
@@ -383,9 +388,9 @@ mod tests {
         let mut inspection = Inspection::default();
         state.artist_nav.columns.truncate(1);
         state.artist_nav.columns[0].selected_index = 1;
-        inspection.schedule_album_grid(&mut state, now, retained.clone());
+        inspection.schedule_album(&mut state, now, retained.clone());
         state.artist_nav.columns[0].selected_index = 2;
-        inspection.schedule_album_grid(&mut state, now + PAUSE / 2, retained);
+        inspection.schedule_album(&mut state, now + PAUSE / 2, retained);
         assert!(inspection.take(&mut state, now + PAUSE, false).is_none());
         assert_eq!(
             inspection

@@ -11,7 +11,7 @@ pub const PLAYER_DURATION: Duration = Duration::from_millis(360);
 pub const TRANSPORT_HEIGHT: f32 = 72.;
 pub const FOOTER_HEIGHT: f32 = 20.;
 const GRID_RESIZE_SETTLE: Duration = Duration::from_millis(60);
-const GRID_REFLOW: Duration = Duration::from_millis(220);
+const GRID_REFLOW: Duration = Duration::from_millis(88);
 
 pub(super) struct GridLayout {
     pub width: Pixels,

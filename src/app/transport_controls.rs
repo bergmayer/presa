@@ -14,6 +14,9 @@ pub enum TransportControl {
     Album,
     Seek,
     Menu,
+    Favorite,
+    Info,
+    Similar,
     Lyrics,
     Mute,
     Volume,
@@ -23,6 +26,13 @@ pub enum TransportControl {
 impl TransportControl {
     pub fn enabled(self, state: &AppState) -> bool {
         match self {
+            Self::Favorite => favorite(state).is_some(),
+            Self::Info => state.current_track().is_some(),
+            Self::Similar => {
+                state.current_track().is_some()
+                    && !state.downloads.is_offline()
+                    && super::sources::navidrome::recommendations::available(state)
+            }
             Self::Lyrics => super::lyrics::available(state),
             Self::Track | Self::Menu => state.current_track().is_some(),
             Self::Seek => {
@@ -47,7 +57,10 @@ impl TransportControl {
         Self::Album,
         Self::Seek,
         Self::Menu,
+        Self::Favorite,
         Self::Lyrics,
+        Self::Info,
+        Self::Similar,
         Self::Mute,
         Self::Volume,
         Self::Clear,
@@ -68,6 +81,9 @@ impl TransportControl {
             Self::Album => "Show Album Details",
             Self::Seek => "Track position: Left / Right",
             Self::Menu => "Track commands",
+            Self::Favorite => "Toggle Track Favorite",
+            Self::Info => "Track Info",
+            Self::Similar => "Show Similar Tracks",
             Self::Lyrics => "Lyrics",
             Self::Clear => "Clear current queue tab",
             Self::Mute => "Mute",
@@ -75,6 +91,22 @@ impl TransportControl {
             Self::Player => "Library / Now Playing",
         }
     }
+}
+
+pub(crate) fn favorite(state: &AppState) -> Option<bool> {
+    state
+        .current_track()
+        .filter(|_| {
+            !state.downloads.is_offline() && !state.sources.nav_tasks.contains_key("metadata-write")
+        })
+        .and_then(|t| {
+            crate::app::sources::navidrome::commands::favorite_status(
+                state,
+                &crate::app::sources::navidrome::commands::FavoriteItem::Track(
+                    t.rating_key.clone(),
+                ),
+            )
+        })
 }
 
 /// Activate the same music operation used by either frontend's transport.
@@ -101,7 +133,30 @@ pub fn activate(state: &mut AppState, control: TransportControl) -> Vec<Action> 
             state.palette.player_context = true;
             super::command_palette::open(state)
         }
-        Track | Artist | Album => state
+        Favorite => favorite(state)
+            .map(|starred| {
+                super::sources::navidrome::NavAction::Command(
+                    super::sources::navidrome::commands::Command::StarPlaying {
+                        media_id: state.playback.preparation_id,
+                        starred: !starred,
+                    },
+                )
+                .into()
+            })
+            .into_iter()
+            .collect(),
+        Similar => state
+            .current_track()
+            .map(|track| {
+                DataAction::LoadSimilarTracks {
+                    rating_key: track.rating_key.clone(),
+                    title: track.title.clone(),
+                }
+                .into()
+            })
+            .into_iter()
+            .collect(),
+        Track | Info | Artist | Album => state
             .current_track()
             .map(|track| {
                 BrowseAction::OpenDetailsInLibrary {

@@ -1,13 +1,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use presa::app::action::{FolderAction, PlaybackAction, SearchAction};
+use presa::app::handlers::key_input;
+use presa::app::sources::{self, FileAction, LibraryChoice};
+use presa::app::state::{BrowseCategory, InputDialog, InputDialogAction, PlayStatus};
+use presa::app::{Action, AppState};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::{FolderLocation, FolderSource, filename_cmp, track::Track};
 use std::time::Duration;
-use textamp::app::action::{FolderAction, PlaybackAction, SearchAction};
-use textamp::app::handlers::key_input;
-use textamp::app::sources::{self, FileAction, LibraryChoice};
-use textamp::app::state::{BrowseCategory, InputDialog, InputDialogAction, PlayStatus};
-use textamp::app::{Action, AppState};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::{FolderLocation, FolderSource, filename_cmp, track::Track};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -22,7 +22,7 @@ fn local(path: &std::path::Path) -> FolderSource {
 
 #[test]
 fn file_libraries_reject_all_server_queue_loads_but_keep_local_queue_edits() {
-    use textamp::app::action::QueueAction;
+    use presa::app::action::QueueAction;
     let mut state = AppState::default();
     state.sources.active = sources::ActiveSource::Folder("fixture".into());
     for action in [
@@ -129,13 +129,13 @@ fn source_identity_is_not_a_name_filename_or_plex_key() {
     assert_eq!(a.file_name(), Some("1.flac"));
     assert!(matches!(
         a.origin,
-        textamp::library::track::TrackOrigin::Folder { .. }
+        presa::library::track::TrackOrigin::Folder { .. }
     ));
     let old: Track =
         serde_json::from_str(r#"{"ratingKey":"1","title":"Existing Plex track"}"#).unwrap();
     assert!(matches!(
         old.origin,
-        textamp::library::track::TrackOrigin::Unavailable
+        presa::library::track::TrackOrigin::Unavailable
     ));
     assert_eq!(
         serde_json::from_str::<Track>(&serde_json::to_string(&a).unwrap())
@@ -164,7 +164,7 @@ fn add_source_parsing_rejects_url_passwords_and_preserves_encoded_names() {
 }
 
 #[test]
-fn library_manager_is_available_without_plex_and_path_entry_keeps_slashes() {
+fn library_manager_is_available_without_a_server_and_path_entry_keeps_slashes() {
     let mut state = AppState::new();
     let actions = key_input::handle_key(
         KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
@@ -175,7 +175,7 @@ fn library_manager_is_available_without_plex_and_path_entry_keeps_slashes() {
         actions.as_slice(),
         [Action::Search(SearchAction::OpenLibraryPicker)]
     ));
-    state.view = textamp::app::state::View::Browse;
+    state.view = presa::app::state::View::Browse;
     state.popups.set_input_dialog(Some(InputDialog {
         title: "Location".into(),
         input: "https:".into(),
@@ -229,7 +229,7 @@ async fn cancelling_password_entry_does_not_change_library_credentials() {
 #[tokio::test]
 async fn stale_folder_and_media_completions_do_not_change_state() {
     let mut state = AppState::new();
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("one".into());
+    state.sources.active = presa::app::sources::ActiveSource::Folder("one".into());
     state.library_generation = 9;
     state.sources.list_id = 3;
     state.library_loading = true;
@@ -277,11 +277,17 @@ async fn stale_folder_and_media_completions_do_not_change_state() {
 #[tokio::test]
 async fn backing_out_discards_a_pending_folder_load() {
     let mut state = AppState::new();
-    state.view = textamp::app::state::View::Browse;
+    state.view = presa::app::state::View::Browse;
     state.browse_category = BrowseCategory::Folders;
     state.category_column_focused = false;
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("fixture".into());
-    state.library_loading = true;
+    let dir = tempfile::tempdir().unwrap();
+    let source = local(dir.path());
+    state.sources.active = sources::ActiveSource::Folder(source.id.clone());
+    state.sources.folders.push(source);
+    let (tx, _rx) = mpsc::channel(8);
+    let mut audio = AudioPlayer::new_without_audio();
+    sources::folders(FolderAction::LoadFolderRoot, &mut state, &mut audio, &tx);
+    assert!(state.library_loading);
     let old_id = state.sources.list_id;
     let mut config = Config::default();
     key_input::handle_key(
@@ -292,7 +298,6 @@ async fn backing_out_discards_a_pending_folder_load() {
     assert!(state.category_column_focused);
     assert!(!state.library_loading);
     assert_ne!(state.sources.list_id, old_id);
-    let (tx, _rx) = mpsc::channel(8);
     sources::dispatch(
         FileAction::Listed {
             generation: state.library_generation,
@@ -304,7 +309,7 @@ async fn backing_out_discards_a_pending_folder_load() {
         }
         .into(),
         &mut state,
-        &mut AudioPlayer::new_without_audio(),
+        &mut audio,
         &mut config,
         &tx,
     )
@@ -316,12 +321,12 @@ async fn backing_out_discards_a_pending_folder_load() {
 
 #[tokio::test]
 async fn folder_refresh_preserves_selection_and_mixed_directory_play_index() {
-    use textamp::library::FolderEntry;
+    use presa::library::FolderEntry;
     let root = tempfile::tempdir().unwrap();
     let source = local(root.path());
     let mut state = AppState::new();
     state.sources.folders = vec![source.clone()];
-    state.sources.active = textamp::app::sources::ActiveSource::Folder(source.id.clone());
+    state.sources.active = presa::app::sources::ActiveSource::Folder(source.id.clone());
     state.browse_category = BrowseCategory::Folders;
     let (tx, _rx) = mpsc::channel(16);
     let mut audio = AudioPlayer::new_without_audio();
@@ -364,7 +369,7 @@ async fn folder_refresh_preserves_selection_and_mixed_directory_play_index() {
     assert_eq!(state.queue.tracks.len(), 2);
     assert_eq!(state.queue.index, Some(1));
     assert_eq!(state.current_track().unwrap().file_name(), Some("2.flac"));
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         PlaybackAction::Stop.into(),
         &mut state,
         &mut audio,
@@ -476,7 +481,7 @@ fn folder_sources_share_one_manager_and_expose_folders_and_downloads() {
             },
         })
         .collect();
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("20".into());
+    state.sources.active = presa::app::sources::ActiveSource::Folder("20".into());
     let choices = sources::choices(&state);
     assert_eq!(choices.len(), 31); // Saved libraries plus Add library.
     assert_eq!(
@@ -487,10 +492,10 @@ fn folder_sources_share_one_manager_and_expose_folders_and_downloads() {
     assert_eq!(
         state.category_rows(),
         vec![
-            textamp::app::state::CategoryRow::Category(
-                textamp::app::state::BrowseCategory::Folders
-            ),
-            textamp::app::state::CategoryRow::Root(textamp::app::state::LibraryRoot::Downloads),
+            presa::app::state::CategoryRow::Category(presa::app::state::BrowseCategory::Folders),
+            presa::app::state::CategoryRow::Root(presa::app::state::LibraryRoot::Downloads),
+            #[cfg(target_os = "macos")]
+            presa::app::state::CategoryRow::Root(presa::app::state::LibraryRoot::Mp3Players),
         ]
     );
     state.popups.library_picker_index = 20;

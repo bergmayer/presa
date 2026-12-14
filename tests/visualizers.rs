@@ -1,17 +1,17 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use std::time::Instant;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::{
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::{
     AppState,
     state::{PlayStatus, View, VisualizerTab},
 };
-use textamp::media::SpectrogramData;
+use presa::media::SpectrogramData;
+use ratatui::{Terminal, backend::TestBackend};
+use std::time::Instant;
 
 #[test]
 fn all_six_visualizers_render_identically_for_each_library_provider() {
-    use textamp::app::sources::{ActiveSource, navidrome::Session};
-    use textamp::navidrome::{Client, Source};
+    use presa::app::sources::{ActiveSource, navidrome::Session};
+    use presa::navidrome::{Client, Source};
     let source = Source {
         id: "render".into(),
         name: "render".into(),
@@ -28,7 +28,7 @@ fn all_six_visualizers_render_identically_for_each_library_provider() {
         let mut state = fixture(tab);
         state
             .waveform
-            .succeed(textamp::media::generate_waveform_from_pcm(
+            .succeed(presa::media::generate_waveform_from_pcm(
                 "fixture".into(),
                 60000,
                 &[0.1, 0.5, 0.3, 1.0],
@@ -127,7 +127,7 @@ fn render(state: &mut AppState, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut feedback = None;
     terminal
-        .draw(|frame| feedback = Some(textamp::ui::render(frame, state)))
+        .draw(|frame| feedback = Some(presa::ui::render(frame, state)))
         .unwrap();
     state.hit_regions = feedback.unwrap().hit_regions;
     let buffer = terminal.backend().buffer();
@@ -178,7 +178,7 @@ fn new_modes_render_with_data_without_mutating_meter_history() {
                     assert!(output.contains('█'));
                     assert!(output.contains('┼'));
                 }
-                if std::env::var_os("TEXTAMP_VISUALIZER_PREVIEW").is_some() {
+                if std::env::var_os("PRESA_VISUALIZER_PREVIEW").is_some() {
                     println!("{tab:?}\n{output}");
                 }
             }
@@ -199,14 +199,14 @@ fn keyboard_cycles_all_six_modes_and_mouse_hits_rendered_tabs() {
         key_input::handle_key(
             KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
             &mut state,
-            &textamp::config::Config::default(),
+            &presa::config::Config::default(),
         );
         assert_eq!(state.visualizer_tab, expected);
     }
     for view in [View::Queue, View::NowPlaying] {
         for selected in VisualizerTab::ALL {
             for width in [40, 60, 120] {
-                state.view = view;
+                state.set_view(view);
                 state.visualizer_tab = selected;
                 render(&mut state, width, 42);
                 let area = state
@@ -242,7 +242,7 @@ fn analysis_canvases_do_not_seek_and_missing_data_is_blank() {
     for tab in [VisualizerTab::Landscape, VisualizerTab::Meters] {
         let mut state = fixture(tab);
         for view in [View::Queue, View::NowPlaying] {
-            state.view = view;
+            state.set_view(view);
             render(&mut state, 120, 42);
             let area = state
                 .hit_regions
@@ -262,7 +262,7 @@ fn analysis_canvases_do_not_seek_and_missing_data_is_blank() {
             assert!(actions.is_empty(), "{view:?} {tab:?}: {actions:?}");
             assert!(state.seek_drag.is_none());
         }
-        state.spectrogram.phase = textamp::app::state::AnalysisPhase::Idle;
+        state.spectrogram.phase = presa::app::state::AnalysisPhase::Idle;
         state.studio_meters = Default::default();
         let output = render(&mut state, 120, 42);
         assert!(!output.contains("No spectral data"));
@@ -280,9 +280,9 @@ fn individual_new_renderers_handle_tiny_canvases() {
             terminal
                 .draw(|frame| {
                     if tab == VisualizerTab::Landscape {
-                        textamp::ui::screens::visualizers::landscape(frame, &state, frame.area());
+                        presa::ui::screens::visualizers::landscape(frame, &state, frame.area());
                     } else {
-                        textamp::ui::screens::visualizers::meters(frame, &state, frame.area());
+                        presa::ui::screens::visualizers::meters(frame, &state, frame.area());
                     }
                 })
                 .unwrap();

@@ -1,11 +1,11 @@
-use textamp::app::sources::{
+use presa::app::sources::{
     self, SourceAction,
     dialogs::{Dialog, WebdavForm},
     navidrome::NavAction,
 };
-use textamp::app::{AppState, Event};
-use textamp::config::Config;
-use textamp::library::{FolderLocation, FolderSource};
+use presa::app::{AppState, Event};
+use presa::config::Config;
+use presa::library::{FolderLocation, FolderSource};
 
 fn webdav(id: &str, url: &str, username: Option<&str>) -> FolderSource {
     FolderSource {
@@ -54,7 +54,7 @@ async fn dispatch(
     sources::dispatch(
         action,
         state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
         config,
         tx,
     )
@@ -174,15 +174,15 @@ async fn local_add_rejects_resolved_duplicate_paths() {
 
 #[tokio::test]
 async fn navidrome_rejects_duplicate_account_before_connecting_and_on_completion() {
-    use textamp::app::sources::navidrome::Session;
-    let saved = textamp::navidrome::Source {
+    use presa::app::sources::navidrome::Session;
+    let saved = presa::navidrome::Source {
         id: "saved".into(),
         name: "Music".into(),
         url: "http://EXAMPLE.test:80/music/".into(),
         username: "listener".into(),
         libraries: vec![],
     };
-    let candidate = textamp::navidrome::Source {
+    let candidate = presa::navidrome::Source {
         id: "new".into(),
         name: "Renamed".into(),
         url: "http://example.test/music".into(),
@@ -207,7 +207,7 @@ async fn navidrome_rejects_duplicate_account_before_connecting_and_on_completion
                 password: None,
                 generation: state.connection_generation,
                 result: Ok(Session {
-                    client: textamp::navidrome::Client::new(&candidate, "fixture".into(), None)
+                    client: presa::navidrome::Client::new(&candidate, "fixture".into(), None)
                         .unwrap(),
                     source: candidate.clone(),
                     extensions: Default::default(),

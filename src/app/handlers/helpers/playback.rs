@@ -32,7 +32,7 @@ pub fn play_current_track(
     audio: &mut AudioPlayer,
 ) {
     state.play_recorded = false;
-    if crate::app::downloads::play(state, audio) {
+    if crate::app::downloads::play(state, audio, event_tx) {
         crate::app::queue_modes::prefetch(state, event_tx);
         return;
     }
@@ -100,8 +100,7 @@ pub fn play_track(
     state.queue.tracks.insert(0, track);
     state.queue.index = Some(0);
     state.queue.selected.clear();
-    state.queue.original.clear();
-    state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
     state.set_playback_mode(PlaybackMode::Queue);
 
     // Scroll queue view to top
@@ -141,8 +140,7 @@ pub fn queue_and_play(
     state.queue.tracks = tracks;
     state.queue.index = Some(play_idx);
     state.queue.selected.clear();
-    state.queue.original.clear();
-    state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
     state.set_playback_mode(PlaybackMode::Queue);
     state.list_state.queue_index = play_idx;
     state.show_library_playback(Some(View::Queue));
@@ -163,8 +161,7 @@ pub fn insert_tracks_next(state: &mut AppState, tracks: Vec<Track>) -> usize {
     }
     state.docked_queue = crate::app::state::DockedQueue::Next;
     crate::app::queue_edit::record(state, "Insert tracks next");
-    state.queue.original.clear();
-    state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
+    state.queue.shuffle = crate::app::state::QueueShuffle::Original;
 
     let (buffer, playing) = state.playback_buffer_mut();
     let insert_pos = playing.map(|idx| idx + 1).unwrap_or(0).min(buffer.len());

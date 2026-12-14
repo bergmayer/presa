@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use presa::app::action::SearchAction;
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::state::{BrowseCategory, InputDialog, InputDialogAction, NowPlayingFocus, View};
+use presa::app::{Action, AppState};
+use presa::config::Config;
 use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::action::SearchAction;
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::state::{BrowseCategory, InputDialog, InputDialogAction, NowPlayingFocus, View};
-use textamp::app::{Action, AppState};
-use textamp::config::Config;
 
 fn key(state: &mut AppState, code: KeyCode) -> Vec<Action> {
     key_input::handle_key(
@@ -19,7 +19,7 @@ fn render(state: &mut AppState) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(120, 42)).unwrap();
     terminal
         .draw(|f| {
-            state.hit_regions = textamp::ui::render(f, state).hit_regions;
+            state.hit_regions = presa::ui::render(f, state).hit_regions;
         })
         .unwrap();
     terminal
@@ -40,7 +40,7 @@ fn queue_state(view: View) -> AppState {
     state.view = view;
     state.docked_queue.set_visible(true);
     state.queue.tracks = (0..10)
-        .map(|i| textamp::library::models::Track {
+        .map(|i| presa::library::models::Track {
             title: format!("Track {i}"),
             rating_key: i.to_string(),
             ..Default::default()
@@ -94,7 +94,7 @@ fn opening_now_playing_preserves_the_library_sidebar_width() {
 
 #[test]
 fn now_playing_back_steps_up_without_dismissing_the_sheet() {
-    use textamp::app::state::{BrowseColumn, BrowseItem};
+    use presa::app::state::{BrowseColumn, BrowseItem};
     let mut state = queue_state(View::Browse);
     let item = BrowseItem::Artist {
         key: "a".into(),
@@ -113,27 +113,15 @@ fn now_playing_back_steps_up_without_dismissing_the_sheet() {
         state.hit_regions.miller_columns.as_ref().unwrap().columns[0].col_idx,
         1
     );
-    let back = state.hit_regions.sidebar_back.unwrap();
-    assert!(matches!(
-        mouse(
-            &mut state,
-            MouseEventKind::Down(MouseButton::Left),
-            back.x + 1,
-            back.y
-        )
-        .as_slice(),
-        [Action::Navigation(
-            textamp::app::action::NavigationAction::Back
-        )]
-    ));
-    textamp::app::tui_navigation::sheet_back(&mut state);
+    assert!(state.hit_regions.sidebar_back.is_none());
+    presa::app::tui_navigation::sheet_back(&mut state);
     render(&mut state);
     assert!(state.tui_player_raised());
     assert_eq!(
         state.hit_regions.miller_columns.as_ref().unwrap().columns[0].col_idx,
         0
     );
-    textamp::app::tui_navigation::sheet_back(&mut state);
+    presa::app::tui_navigation::sheet_back(&mut state);
     render(&mut state);
     assert!(
         state.hit_regions.category_column.is_some()
@@ -143,7 +131,7 @@ fn now_playing_back_steps_up_without_dismissing_the_sheet() {
 
 #[test]
 fn closing_the_single_library_column_shows_the_root_beside_the_player() {
-    use textamp::app::state::{BrowseColumn, BrowseItem};
+    use presa::app::state::{BrowseColumn, BrowseItem};
     let mut state = queue_state(View::NowPlaying);
     state.category_column_focused = false;
     let artist = BrowseItem::Artist {
@@ -174,7 +162,7 @@ fn closing_the_single_library_column_shows_the_root_beside_the_player() {
 
 #[test]
 fn unavailable_transport_and_queue_buttons_are_dim_and_inert() {
-    use textamp::app::transport_controls::TransportControl;
+    use presa::app::transport_controls::TransportControl;
     let mut state = AppState::new();
     state.docked_queue.set_visible(true);
     let terminal = render(&mut state);
@@ -216,8 +204,8 @@ fn unavailable_transport_and_queue_buttons_are_dim_and_inert() {
 #[cfg(target_os = "macos")]
 #[test]
 fn collapsed_sidebar_opens_library_destinations_from_now_playing() {
-    use textamp::app::action::NavigationAction;
-    use textamp::app::state::{CategoryRow, LibraryRoot};
+    use presa::app::action::NavigationAction;
+    use presa::app::state::{CategoryRow, LibraryRoot};
     let mut state = queue_state(View::NowPlaying);
     state.tui_sidebar_visible = false;
     render(&mut state);
@@ -265,7 +253,7 @@ fn clicking_queue_in_now_playing_routes_following_arrow_keys_to_tracks() {
 #[test]
 fn clicking_artwork_never_selects_or_plays_a_queue_row() {
     let mut state = queue_state(View::Queue);
-    state.tui_queue_workspace = textamp::app::state::TuiWorkspace::NowPlaying;
+    state.tui_queue_workspace = presa::app::state::TuiWorkspace::NowPlaying;
     render(&mut state);
     let rect = state.hit_regions.player_artwork.unwrap();
     let actions = mouse(
@@ -282,7 +270,7 @@ fn clicking_artwork_never_selects_or_plays_a_queue_row() {
 #[test]
 fn clicking_visualizer_tabs_moves_keyboard_focus_out_of_queue() {
     let mut state = queue_state(View::Queue);
-    state.tui_queue_workspace = textamp::app::state::TuiWorkspace::NowPlaying;
+    state.tui_queue_workspace = presa::app::state::TuiWorkspace::NowPlaying;
     render(&mut state);
     let rect = state
         .hit_regions
@@ -330,7 +318,7 @@ async fn search_owns_punctuation_and_function_keys_instead_of_global_commands() 
         let [Action::Search(action @ SearchAction::SetSearchQuery(_))] = actions.as_slice() else {
             panic!("{c}: {actions:?}");
         };
-        textamp::app::handlers::dispatch_search::dispatch(&tx, action.clone(), &mut state).unwrap();
+        presa::app::handlers::dispatch_search::dispatch(&tx, action.clone(), &mut state).unwrap();
         assert!(state.search.query.ends_with(c));
         assert!(!state.palette.open);
     }
@@ -390,7 +378,7 @@ fn right_click_uses_two_row_queue_geometry_and_preserves_viewport() {
 
 #[test]
 fn browse_album_row_boundaries_match_mouse_targets() {
-    use textamp::app::state::{BrowseColumn, BrowseItem};
+    use presa::app::state::{BrowseColumn, BrowseItem};
     for grouped in [false, true] {
         for category in [BrowseCategory::Library, BrowseCategory::AlbumGenres] {
             for row in 0..4 {
@@ -413,7 +401,7 @@ fn browse_album_row_boundaries_match_mouse_targets() {
                 );
                 if grouped {
                     column.tracks = (0..8)
-                        .map(|i| textamp::library::models::Track {
+                        .map(|i| presa::library::models::Track {
                             rating_key: format!("track-{i}"),
                             parent_rating_key: Some(i.to_string()),
                             parent_title: Some(format!("Album {i}")),
@@ -459,7 +447,7 @@ fn library_switcher_remains_usable_from_authentication_screen() {
     state
         .sources
         .folders
-        .push(textamp::app::sources::source_from_location("/fixture").unwrap());
+        .push(presa::app::sources::source_from_location("/fixture").unwrap());
     assert!(matches!(
         key(&mut state, KeyCode::Enter).as_slice(),
         [Action::Source(_)]
@@ -471,7 +459,7 @@ fn authentication_and_inline_filter_capture_layout_punctuation() {
     let mut state = AppState::new();
     state.view = View::Browse;
     let (tx, _) = tokio::sync::mpsc::channel(8);
-    textamp::app::handlers::dispatch_search::dispatch(
+    presa::app::handlers::dispatch_search::dispatch(
         &tx,
         SearchAction::ActivateListFilter,
         &mut state,
@@ -492,13 +480,15 @@ fn quit_is_available_while_any_input_owner_is_active() {
         match owner {
             0 => state.popups.set_search_active(true),
             1 => {
-                textamp::app::command_palette::open(&mut state);
+                presa::app::command_palette::open(&mut state);
             }
-            2 => state.popups.set_library_dialog(Some(
-                textamp::app::sources::dialogs::Dialog::Webdav(
-                    textamp::app::sources::dialogs::WebdavForm::new(None),
-                ),
-            )),
+            2 => {
+                state
+                    .popups
+                    .set_library_dialog(Some(presa::app::sources::dialogs::Dialog::Webdav(
+                        presa::app::sources::dialogs::WebdavForm::new(None),
+                    )))
+            }
             3 => state.popups.set_input_dialog(Some(InputDialog {
                 title: "Input".into(),
                 input: "".into(),
@@ -514,7 +504,7 @@ fn quit_is_available_while_any_input_owner_is_active() {
         );
         assert!(matches!(
             actions.as_slice(),
-            [Action::System(textamp::app::action::SystemAction::Quit)]
+            [Action::System(presa::app::action::SystemAction::Quit)]
         ));
     }
 }
@@ -528,11 +518,11 @@ fn help_end_reaches_wrapped_bottom_and_scrolling_is_bounded() {
     let mut terminal = Terminal::new(TestBackend::new(55, 30)).unwrap();
     terminal
         .draw(|f| {
-            state.hit_regions = textamp::ui::render(f, &state).hit_regions;
+            state.hit_regions = presa::ui::render(f, &state).hit_regions;
         })
         .unwrap();
     let region = state.hit_regions.help.clone().unwrap();
-    assert!(region.lines > textamp::util::help_text::total_lines());
+    assert!(region.lines > presa::util::help_text::total_lines());
     key(&mut state, KeyCode::End);
     assert_eq!(state.help_scroll, region.max_scroll());
     key(&mut state, KeyCode::Down);

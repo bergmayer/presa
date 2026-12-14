@@ -1,4 +1,4 @@
-//! textamp — keyboard-driven music player (terminal front-end).
+//! presa — keyboard-driven music player (terminal front-end).
 //!
 //! A process lock in the platform state directory prevents multiple instances
 //! from writing the same caches.
@@ -23,13 +23,13 @@ pub fn run(arguments: &crate::app::launch::Arguments) -> Result<()> {
     let verbose = arguments.verbose;
 
     // Acquire the cross-platform process lock before doing anything else.
-    // If another textamp (TUI or GUI) is running, bail out with a clear
+    // If another presa (TUI or GUI) is running, bail out with a clear
     // message rather than racing it for cache files.
     let _lock = match ProcessLock::acquire() {
         Ok(lock) => lock,
         Err(LockError::AlreadyRunning(path)) => {
             eprintln!(
-                "textamp is already running (lock held at {}).\n\
+                "presa is already running (lock held at {}).\n\
                  Quit the other instance before starting a new one.",
                 path.display()
             );
@@ -57,7 +57,7 @@ async fn run_tui_mode(no_audio: bool) -> Result<()> {
     // Load configuration
     let config = config::load_config()?;
 
-    tracing::info!("Starting textamp v{}", env!("CARGO_PKG_VERSION"));
+    tracing::info!("Starting presa v{}", env!("CARGO_PKG_VERSION"));
 
     // Complete filesystem/client/audio initialization before entering raw
     // mode. A slow credential volume or a wedged CoreAudio device must not
@@ -134,7 +134,7 @@ async fn run_tui_mode(no_audio: bool) -> Result<()> {
     // Display exit logo (clear screen, show ANSI art)
     display_exit_logo();
 
-    tracing::info!("textamp shutdown complete");
+    tracing::info!("presa shutdown complete");
     // Preserve an event-loop failure as the process exit status.
     result
 }
@@ -144,7 +144,7 @@ fn display_exit_logo() {
     use std::io::{self, Write};
     let mut output = io::stdout().lock();
     let _ = output.write_all(b"\x1b[2J\x1b[H");
-    let _ = output.write_all(include_bytes!("../assets/artwork/textamp.ansi"));
-    let _ = writeln!(output, "\x1b[0mTextamp {}", env!("CARGO_PKG_VERSION"));
+    let _ = output.write_all(include_bytes!("../assets/artwork/presa.ansi"));
+    let _ = writeln!(output, "\x1b[0mPresa {}", env!("CARGO_PKG_VERSION"));
     let _ = output.flush();
 }

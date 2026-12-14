@@ -8,7 +8,7 @@ pub fn normalize(input: &str) -> Result<reqwest::Url> {
     let value = if input.contains("://") {
         input.to_owned()
     } else {
-        format!("http://{input}")
+        format!("https://{input}")
     };
     let url = reqwest::Url::parse(&value).context("Invalid server address")?;
     ensure!(
@@ -34,11 +34,14 @@ pub async fn resolve(input: &str, endpoint: &str) -> Result<String> {
                 return attempt.error("Too many server redirects");
             }
             let url = attempt.url();
-            let downgrade = attempt
-                .previous()
-                .last()
-                .is_some_and(|previous| previous.scheme() == "https" && url.scheme() != "https");
-            if downgrade
+            let changed_origin = attempt.previous().last().is_some_and(|prior| {
+                prior.origin() != url.origin()
+                    && !(prior.host() == url.host()
+                        && prior.scheme() == "http"
+                        && url.scheme() == "https"
+                        && prior.port() == url.port())
+            });
+            if changed_origin
                 || !matches!(url.scheme(), "http" | "https")
                 || !url.username().is_empty()
                 || url.password().is_some()

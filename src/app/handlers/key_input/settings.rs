@@ -108,7 +108,7 @@ pub(super) fn handle_settings_keys(
             | KeyCode::PageUp
             | KeyCode::PageDown
     ) {
-        state.scroll.settings_textamp = None;
+        state.scroll.settings_presa = None;
         state.sources.picker_scroll_pin = None;
     }
     if focus == Focus::Sections {
@@ -130,7 +130,7 @@ pub(super) fn handle_settings_keys(
         };
         if next != index {
             state.settings_state.select_category(next);
-            state.scroll.settings_textamp = None;
+            state.scroll.settings_presa = None;
         }
         return vec![];
     }
@@ -175,12 +175,12 @@ pub(super) fn handle_settings_keys(
     let count = if state.settings_state.page == crate::app::state::SettingsPage::Caches {
         crate::app::sources::library_choices(state).len()
     } else {
-        state.textamp_settings().len()
+        state.presa_settings().len()
     };
     let last = count.saturating_sub(1);
     let visible = state
         .hit_regions
-        .settings_textamp
+        .settings_presa
         .as_ref()
         .map_or(10, |r| r.inner.height.max(1) as usize);
     let index = &mut state.settings_state.item_index;

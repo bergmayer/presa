@@ -1,8 +1,8 @@
 //! Cross-platform process lock.
 //!
-//! Ensures that only one Textamp instance is running
+//! Ensures that only one Presa instance is running
 //! against the shared on-disk caches / auth / config at a time. The lock file
-//! lives in the platform state directory (e.g. `~/.local/state/textamp/textamp.lock`).
+//! lives in the platform state directory (e.g. `~/.local/state/presa/presa.lock`).
 //!
 //! The lock is an OS-level advisory exclusive lock acquired via `fs4`:
 //! - Released automatically when the process exits (even on panic or kill).
@@ -20,8 +20,8 @@ use thiserror::Error;
 /// Errors returned when attempting to acquire the process lock.
 #[derive(Debug, Error)]
 pub enum LockError {
-    /// Another textamp instance holds the lock.
-    #[error("another textamp instance is already running (lock held at {0})")]
+    /// Another presa instance holds the lock.
+    #[error("another presa instance is already running (lock held at {0})")]
     AlreadyRunning(PathBuf),
 
     /// OS-level I/O error (permissions, missing directory, etc.).
@@ -44,18 +44,22 @@ pub struct ProcessLock {
 }
 
 impl ProcessLock {
-    /// Try to acquire the exclusive lock at `<state_dir>/textamp.lock`.
+    /// Try to acquire the exclusive lock at `<state_dir>/presa.lock`.
     ///
     /// Returns `Err(LockError::AlreadyRunning)` if another instance holds it.
     pub fn acquire() -> Result<Self, LockError> {
-        let state_dir = XdgPaths::new("textamp").state_dir.clone();
+        let state_dir = XdgPaths::new("presa").state_dir.clone();
         if let Err(e) = std::fs::create_dir_all(&state_dir) {
             return Err(LockError::Io {
                 path: state_dir,
                 source: e,
             });
         }
-        let path = state_dir.join("textamp.lock");
+        let path = state_dir.join(if state_dir.ends_with("textamp") {
+            "textamp.lock"
+        } else {
+            "presa.lock"
+        });
 
         let mut file = OpenOptions::new()
             .create(true)

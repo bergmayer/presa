@@ -12,15 +12,16 @@ use crate::app::alphabet::THRESHOLD as ALPHABET_INDEX_THRESHOLD;
 /// Queue and history keep independent identity through mailbox coalescing.
 pub(super) struct Model {
     pub(super) body: Value,
-    pub(super) queue: Arc<Value>,
+    pub(super) queue: Arc<Vec<Arc<Value>>>,
     pub(super) history: Arc<Value>,
 }
 
 #[derive(Default)]
 struct QueueProjection {
+    artwork_revision: u64,
     generation: u64,
     playing: Option<usize>,
-    rows: Arc<Value>,
+    rows: Arc<Vec<Arc<Value>>>,
     artwork_keys: Vec<String>,
     tokens: Vec<u64>,
 }
@@ -37,12 +38,18 @@ impl QueueProjection {
             PlaybackMode::Radio => state.radio.track_index,
             _ => state.queue.index,
         };
-        if reuse && self.generation == state.library_generation && self.rows.is_array() {
+        if reuse
+            && self.generation == state.library_generation
+            && self.rows.len() == state.playback_tracks().len()
+        {
             adapter.retain_tokens(&self.tokens);
-            for (index, key) in self.artwork_keys.iter().enumerate() {
-                let id = assets.artwork(state, key, "album");
-                if self.rows[index]["artwork"].as_str() != Some(&id) {
-                    Arc::make_mut(&mut self.rows)[index]["artwork"] = json!(id);
+            if self.artwork_revision != state.artwork.grid_revision {
+                for (index, key) in self.artwork_keys.iter().enumerate() {
+                    let id = assets.artwork(state, key, "album");
+                    if self.rows[index]["artwork"].as_str() != Some(&id) {
+                        Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[index])["artwork"] =
+                            json!(id);
+                    }
                 }
             }
             if self.playing != playing {
@@ -50,7 +57,8 @@ impl QueueProjection {
                     if let Some(index) = index
                         && index < self.artwork_keys.len()
                     {
-                        Arc::make_mut(&mut self.rows)[index]["selected"] = json!(selected);
+                        Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[index])["selected"] =
+                            json!(selected);
                     }
                 }
             }
@@ -81,17 +89,20 @@ impl QueueProjection {
                     );
                     self.tokens
                         .push(details["token"].as_u64().expect("button has a token"));
-                    json!({"id":id,"key":track.rating_key,"index":index,"title":track.title,
+                    Arc::new(
+                        json!({"id":id,"key":track.rating_key,"index":index,"title":track.title,
                     "subtitle":format!("{} · {}",track.artist_name(),track.album_name()),
                     "kind":"track","year":null,"artwork":assets.artwork(state,key,"album"),
-                    "selected":playing==Some(index),"details":details})
+                    "selected":playing==Some(index),"details":details}),
+                    )
                 })
                 .collect();
-            let rows = Value::Array(rows);
+
             if *self.rows != rows {
                 self.rows = Arc::new(rows);
             }
         }
+        self.artwork_revision = state.artwork.grid_revision;
         self.playing = playing;
     }
 }
@@ -278,10 +289,25 @@ fn actions(
 ) -> Vec<Value> {
     let mut primary = vec![];
     for control in controls {
+        let identity = match control.actions.as_slice() {
+            [
+                Action::Browse(BrowseAction::OpenInLibrary {
+                    artist_key,
+                    album_key,
+                    ..
+                }),
+            ] => {
+                format!(
+                    "{owner}:library:{artist_key}:{}",
+                    album_key.as_deref().unwrap_or_default()
+                )
+            }
+            _ => format!("{owner}:{}", control.label),
+        };
         let mut primary_button = button(
             state,
             adapter,
-            &format!("{owner}:{}", control.label),
+            &identity,
             &control.label,
             Binding::Actions(control.actions.as_ref().clone()),
         );
@@ -291,7 +317,11 @@ fn actions(
                 QueueAction::PlayTrack(_)
                 | QueueAction::PlayAlbumNow { .. }
                 | QueueAction::PlayPlaylistNow { .. }
-                | QueueAction::PlayTracksNow(_),
+                | QueueAction::PlayTracksNow(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Now,
+                    ..
+                },
             )
             | Action::Folders(
                 FolderAction::PlayFolderTrack { .. } | FolderAction::PlayFolderTracks,
@@ -316,10 +346,19 @@ fn actions(
                 "chevron.right"
             }),
             Action::Queue(
-                QueueAction::EnqueueAlbumNext { .. } | QueueAction::EnqueueTracksNext(_),
+                QueueAction::EnqueueAlbumNext { .. }
+                | QueueAction::EnqueueTracksNext(_)
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::Next,
+                    ..
+                },
             ) => Some("text.line.first.and.arrowtriangle.forward"),
             Action::Queue(
                 QueueAction::EnqueueAlbum { .. }
+                | QueueAction::UseTrackSelection {
+                    placement: crate::app::playback_controls::QueuePlacement::End,
+                    ..
+                }
                 | QueueAction::TracksLoaded {
                     intent: QueueLoadIntent::Append { .. },
                     ..
@@ -483,21 +522,50 @@ fn detail_json(
                     }
                 }
             }
-            for (label, destination) in [
-                (
-                    track.artist_name(),
-                    app::library_details::Destination::Artist,
-                ),
-                (track.album_name(), app::library_details::Destination::Album),
-            ] {
-                if !label.is_empty() {
-                    links.push(button(
+            for (section, value) in rows.iter().filter(|(section, _)| {
+                matches!(section.as_str(), "Artist" | "Album Artist" | "Album")
+            }) {
+                if section == "Album" {
+                    let mut link = button(
                         state,
                         adapter,
-                        &format!("{identity}:link:{label}"),
-                        label,
-                        jump(track.clone(), destination),
-                    ));
+                        &format!("{identity}:link:album"),
+                        value,
+                        jump(track.clone(), app::library_details::Destination::Album),
+                    );
+                    link["section"] = json!(section);
+                    links.push(link);
+                    continue;
+                }
+                let normalized =
+                    crate::services::artist_alias_service::normalize_artist_name(value);
+                if let Some(artist) = state
+                    .library
+                    .artists
+                    .iter()
+                    .chain(&state.library.track_artists)
+                    .find(|artist| {
+                        crate::services::artist_alias_service::normalize_artist_name(&artist.title)
+                            == normalized
+                    })
+                {
+                    let mut link = button(
+                        state,
+                        adapter,
+                        &format!("{identity}:{section}:{}", artist.rating_key),
+                        value,
+                        Binding::Actions(vec![
+                            app::action::BrowseAction::OpenInLibrary {
+                                artist_key: artist.rating_key.clone(),
+                                artist_name: artist.title.clone(),
+                                album_key: None,
+                                album_title: None,
+                            }
+                            .into(),
+                        ]),
+                    );
+                    link["section"] = json!(section);
+                    links.push(link);
                 }
             }
         }
@@ -545,6 +613,13 @@ fn detail_json(
                             },
                         ),
                     );
+                    if !similar.albums {
+                        item["trackTitle"] = json!(track.title);
+                        item["subtitle"] = json!(app::presentation::track_subtitle(
+                            Some(track.track_artist()),
+                            track.duration_ms(),
+                        ));
+                    }
                     if similar.albums
                         && let Some(key) = &track.parent_rating_key
                     {
@@ -596,6 +671,17 @@ fn view_options(state: &AppState, adapter: &mut Adapter, popup: &SortPopupState)
         if !enabled {
             command["disabled"] = json!("Artwork size limit reached");
         }
+        controls.push(command);
+    }
+    if let Some(action) = app::view_options::artist_refresh(state, popup.column_idx) {
+        let mut command = button(
+            state,
+            adapter,
+            &format!("{owner}:refresh-artist"),
+            app::view_options::REFRESH_ARTIST_LABEL,
+            Binding::Actions(vec![action]),
+        );
+        command["menuGroup"] = json!(app::view_options::Group::View.label());
         controls.push(command);
     }
     controls
@@ -704,10 +790,9 @@ fn dialog(state: &AppState, adapter: &mut Adapter) -> Option<Value> {
             bio.document.text.clone(),
             bio.task.is_some(),
         )
-    } else if let Some(popup) = state.popups.text() {
-        (popup.title.clone(), popup.text.clone(), false)
     } else {
-        return None;
+        let popup = state.popups.text()?;
+        (popup.title.clone(), popup.text.clone(), false)
     };
     Some(
         json!({"selected":selected,"search":search,"title":title,"text":text,"loading":loading,"choices":choices,"actions":actions,"query":query}),
@@ -745,7 +830,7 @@ fn project_columns(
 ) -> Value {
     let model = project(state, adapter, assets, unchanged_items);
     let mut body = model.body;
-    body["queue"] = (*model.queue).clone();
+    body["queue"] = Value::Array(model.queue.iter().map(|row| (**row).clone()).collect());
     body["history"] = (*model.history).clone();
     body
 }
@@ -1045,9 +1130,9 @@ pub(super) fn project(
         })
         .collect::<Vec<_>>();
     let mut settings=SettingsPage::ALL.into_iter().flat_map(|page|app::preferences::page(state,page).into_iter().filter_map(move |preference| {
-        if matches!(preference.id,TextampSetting::Presentation(_)) {return None;}
+        if matches!(preference.id,PresaSetting::Presentation(_)) {return None;}
         Some((page,preference))
-    })).map(|(page,preference)| { let (kind, bounds) = match &preference.value { app::preferences::Value::Toggle{..} => ("toggle", None), app::preferences::Value::Choice{..} => ("choice", None), app::preferences::Value::Count{current,min,max,..} => ("count", Some([*current,*min,*max])), app::preferences::Value::Text{..} => ("text", None) }; json!({"kind":kind,"bounds":bounds,"token":adapter.bind(state,&format!("preference:{:?}",preference.id),Binding::Actions(vec![SettingsAction::ActivatePreference(preference.id).into()])),"label":preference.label,"section":match page { SettingsPage::Sidebar => "Library", SettingsPage::Behavior if matches!(preference.id, TextampSetting::ExternalSearch(_) | TextampSetting::WebSearch(_)) => "Search", SettingsPage::Behavior => "Audio", _ => page.name() },"group":preference.group,"description":preference.description,"checked":preference.value.checked(),"value":preference.value.display(),"choices":if preference.id == TextampSetting::Transcode {
+    })).map(|(page,preference)| { let (kind, bounds) = match &preference.value { app::preferences::Value::Toggle{..} => ("toggle", None), app::preferences::Value::Choice{..} => ("choice", None), app::preferences::Value::Count{current,min,max,..} => ("count", Some([*current,*min,*max])), app::preferences::Value::Text{..} => ("text", None) }; json!({"kind":kind,"bounds":bounds,"token":adapter.bind(state,&format!("preference:{:?}",preference.id),Binding::Actions(vec![SettingsAction::ActivatePreference(preference.id).into()])),"label":preference.label,"section":match page { SettingsPage::Sidebar => "Library", SettingsPage::Behavior if matches!(preference.id, PresaSetting::ExternalSearch(_) | PresaSetting::WebSearch(_)) => "Search", SettingsPage::Behavior => "Audio", _ => page.name() },"group":preference.group,"description":preference.description,"checked":preference.value.checked(),"value":preference.value.display(),"choices":if preference.id == PresaSetting::Transcode {
             Some(app::preferences::TRANSCODE_BITRATES.into_iter().map(|bitrate| {
                 let label = if bitrate == 0 { "Original audio".into() } else { format!("Up to {bitrate} kbps") };
                 let mut choice = button(state, adapter, &format!("transcode:{bitrate}"), &label,
@@ -1300,12 +1385,12 @@ pub(super) fn project(
     let confirmation = state
         .popups
         .confirm_dialog()
-        .map(|dialog| json!({"instance":state.popups.confirmation_instance(),"title":dialog.title,"text":dialog.message}));
+        .map(|dialog| json!({"instance":state.popups.confirmation_instance(),"title":dialog.title,"text":dialog.message,"submit":dialog.on_confirm.label(),"destructive":dialog.on_confirm.destructive()}));
     let mut model = json!({"libraryNavigationId":format!("{}:{:?}:{:?}",state.library_generation,state.desktop_library_root,state.jump_history.head()),"tab":adapter.tab,"sheet":adapter.sheet,"settingsOpen":state.view == View::Settings,"libraryLoading":opening,"roots":roots,"sidebarGroups":sidebar_groups,"columns":columns,"detail":details(state,adapter,assets),"trackDetail":state.track_pane_open,"canReturn":state.jump_history.head().is_some(),
         "queueMode":app::queue_modes::label(state),"queueModes":queue_modes,"externalSearches":external_searches,"tools":tools,"settings":settings,"libraries":libraries,"caches":caches,"search":search,"searchQuery":state.search.query,"searchPending":app::handlers::dispatch_search::search_pending(state),"palette":palette,"palettePath":state.palette.path,"paletteBack":palette_back,"connection":connection,
         "theme":theme(state.theme),"artworkMode":state.artwork.mode.name(),"loading":app::activity::message(state),
         "notice":notice,"activityAction":app::activity::target(state).map(|_|adapter.bind(state,"download-activity",Binding::Actions(vec![app::downloads::Command::Open.into()]))),"offline":state.downloads.is_offline(),
-        "lyricsView":app::lyrics::view(state),"lyrics":state.popups.text().map(|popup|popup.text.clone()),"downloads":downloads,"journey":journey,"input":input,"confirmation":confirmation,"dialog":dialog(state,adapter)});
+        "lyricsView":app::lyrics::view(state),"lyrics":state.popups.text().map(|popup|popup.text.clone()),"downloads":downloads,"downloadsActive":state.downloads.has_active_transfers(),"journey":journey,"input":input,"confirmation":confirmation,"dialog":dialog(state,adapter)});
     model["libraryGeneration"] = json!(state.library_generation);
     model["navigationOwner"] = json!(super::commands::navigation_owner(state));
     model["viewResetGeneration"] = json!(state.view_reset_generation);
@@ -1553,17 +1638,24 @@ fn title_sections<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Vec<Val
 
 fn search(state: &AppState, adapter: &mut Adapter) -> Vec<Value> {
     if state.search.query.is_empty() {
-        return state.search.recent.iter().enumerate().map(|(index,result)| {
-            let id = format!("recent-result:{index}:{}", result.key);
-            json!({"token":adapter.bind(state,&id,Binding::RecentSearch(result.clone())),"label":result.label,"subtitle":result.kind_label(),"section":"Recently Chosen"})
+        return state.search.recent.iter().map(|result| {
+            let kind = result.kind_label();
+            let id = format!("recent-result:{kind}:{}", result.key);
+            let token = adapter.bind(state, &id, Binding::RecentSearch(result.clone()));
+            let remove = adapter.bind(
+                state,
+                &format!("remove-{id}"),
+                Binding::RemoveRecentSearch(result.clone()),
+            );
+            json!({"token":token,"label":result.label,"subtitle":kind,"removeRecentToken":remove})
         }).collect();
     }
     let Some(results) = &state.search.results else {
         return vec![];
     };
     let query = &state.search.query;
-    (0..results.total_count()).map(|row| {
-        let (tab, index) = app::handlers::dispatch_search::resolve_global_index(results, row);
+    (0..results.total_count()).filter_map(|row| {
+        let (tab, index) = app::handlers::dispatch_search::resolve_global_index(results, row)?;
         let (title, subtitle) = match tab {
             SearchTab::Artists => (results.artists[index].title.as_str(), ""),
             SearchTab::Albums => (results.albums[index].title.as_str(), results.albums[index].artist_name()),
@@ -1574,7 +1666,8 @@ fn search(state: &AppState, adapter: &mut Adapter) -> Vec<Value> {
         };
         let kind = tab.result_kind();
         let subtitle = if subtitle.is_empty() { kind.into() } else { format!("{kind} · {subtitle}") };
-        json!({"token":adapter.bind(state,&format!("search:{query}:{}:{index}",tab.name()),Binding::Search(tab,index,query.clone())),"label":title,"subtitle":subtitle,"section":tab.name()})
+        let hit = app::library_details::SearchHit::at(state,row)?;
+        Some(json!({"token":adapter.bind(state,&format!("search:{}:{query}:{}:{}",query.len(),hit.kind,hit.key),Binding::Search(hit)),"label":title,"subtitle":subtitle,"section":tab.name()}))
     }).collect()
 }
 fn palette_supported(command: &PaletteCommandKind) -> bool {
@@ -1691,6 +1784,26 @@ pub(super) fn player(state: &AppState, assets: &mut Assets) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn collection_enqueue_has_an_icon_and_keeps_its_accessible_label() {
+        let state = AppState::new();
+        let mut adapter = Adapter::default();
+        let mut column = app::state::BrowseColumn::new("Tracks", vec![]);
+        column.tracks = std::sync::Arc::new(vec![Default::default()]);
+        let controls = app::playback_controls::for_column(
+            &app::state::PlayAllRow::AllTracks {
+                label: "Play".into(),
+            },
+            &column,
+        );
+        let buttons = actions(&state, &mut adapter, "tracks", controls);
+        let enqueue = buttons
+            .iter()
+            .find(|action| action["label"] == "Add to Queue")
+            .unwrap();
+        assert_eq!(enqueue["symbol"], "text.badge.plus");
+    }
+
     use super::super::commands::Command;
     use super::*;
 
@@ -1704,7 +1817,7 @@ mod tests {
         let second = BrowseItem::Description {
             query: "Bright strings".into(),
         };
-        let col = BrowseColumn::new_with_tracks("Description history", vec![first, second], vec![]);
+        let col = BrowseColumn::new_with_tracks("Describe Music", vec![first, second], vec![]);
         let menu = row_context(&state, &mut adapter, "history", &col, 1, &col.items[1]);
         let remove = menu
             .iter()
@@ -1723,6 +1836,34 @@ mod tests {
     }
 
     #[test]
+    fn search_tap_uses_the_displayed_key_after_results_reorder() {
+        let mut state = AppState::new();
+        state.search.query = "same".into();
+        let mut adapter = Adapter::default();
+        state.search.results = Some(crate::library::models::SearchResults {
+            tracks: ["first", "second"]
+                .map(|key| crate::library::models::Track {
+                    title: "same".into(),
+                    rating_key: key.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        let token = search(&state, &mut adapter)[0]["token"].as_u64().unwrap();
+        state.search.results.as_mut().unwrap().tracks.reverse();
+        search(&state, &mut adapter);
+        let actions = adapter.handle(Command::Invoke { token }, &mut state);
+        assert!(actions.iter().any(|a|matches!(a,Action::Settings(crate::app::action::SettingsAction::RememberSearchResult(r)) if r.key=="first")));
+        state.search.results.as_mut().unwrap().tracks.pop();
+        assert!(
+            adapter
+                .handle(Command::Invoke { token }, &mut state)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn search_labels_the_result_and_its_recent_entry() {
         let mut state = AppState::new();
         let mut adapter = Adapter::default();
@@ -1736,6 +1877,7 @@ mod tests {
         });
         let rows = search(&state, &mut adapter);
         assert_eq!(rows[0]["label"], "Example");
+        assert!(rows[0]["removeRecentToken"].is_null());
         assert!(rows[0]["subtitle"].as_str().unwrap().starts_with("Track"));
         state.search.query.clear();
         state
@@ -1749,6 +1891,18 @@ mod tests {
         let rows = search(&state, &mut adapter);
         assert_eq!(rows[0]["label"], "Example playlist");
         assert_eq!(rows[0]["subtitle"], "Playlist");
+        assert!(rows[0]["section"].is_null());
+        let actions = adapter.handle(
+            Command::Invoke {
+                token: rows[0]["removeRecentToken"].as_u64().unwrap(),
+            },
+            &mut state,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Settings(crate::app::action::SettingsAction::RemoveRecentSearchResult(result))]
+                if result.key == "playlist"
+        ));
     }
 
     #[tokio::test]
@@ -2023,6 +2177,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn track_detail_links_each_performer_and_the_album_owner() {
+        let mut state = AppState::new();
+        state.library.artists = Arc::new(
+            ["Host", "Richard D. James", "Aphex Twin"]
+                .map(|name| crate::library::models::Artist {
+                    title: name.into(),
+                    rating_key: name.into(),
+                    ..Default::default()
+                })
+                .into(),
+        );
+        let track = crate::library::models::Track {
+            original_title: Some("Richard D. James; Aphex Twin".into()),
+            grandparent_title: Some("Host".into()),
+            ..Default::default()
+        };
+        let document = app::details::Document {
+            rows: app::details::track_rows(&track, track.track_artist()),
+            track: Some(track),
+            ..Default::default()
+        };
+        let mut adapter = Adapter::default();
+        let json = detail_json(&state, &mut adapter, &mut Assets::default(), document, "");
+        for (field, name) in [
+            ("Artist", "Richard D. James"),
+            ("Artist", "Aphex Twin"),
+            ("Album Artist", "Host"),
+        ] {
+            assert!(
+                json["rows"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!([field, name]))
+            );
+            let link = json["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|link| link["section"] == field && link["label"] == name)
+                .unwrap();
+            let actions = adapter.handle(
+                Command::Invoke {
+                    token: link["token"].as_u64().unwrap(),
+                },
+                &mut state,
+            );
+            assert!(
+                matches!(&actions[..], [app::Action::Browse(app::action::BrowseAction::OpenInLibrary{artist_key,..})] if artist_key == name)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn pending_download_notification_opens_list_and_cancel_token_removes_only_job() {
         let directory = tempfile::tempdir().unwrap();
@@ -2051,6 +2258,7 @@ mod tests {
         let mut config = crate::config::Config::default();
         let mut audio = crate::audio::AudioPlayer::new_without_audio();
         let document = model(&state, &mut adapter, &mut Assets::default());
+        assert_eq!(document["downloadsActive"], true);
         let token = document["notice"]["action"].as_u64().unwrap();
         for action in adapter.handle(Command::Invoke { token }, &mut state) {
             app::dispatch::dispatch_action(action, &mut state, &mut audio, &mut config, &tx)
@@ -2073,6 +2281,10 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert_eq!(
+            model(&state, &mut adapter, &mut Assets::default())["downloadsActive"],
+            false
+        );
         assert!(state.downloads.jobs.is_empty());
         assert!(state.artist_nav.columns[0].items.is_empty());
     }
@@ -2562,7 +2774,7 @@ mod tests {
     }
 
     #[test]
-    fn artist_grid_projects_only_tiles_and_reaches_both_artwork_size_limits() {
+    fn artist_grid_ignores_saved_album_artwork_sizes() {
         let mut state = AppState::new();
         state.library_navigation = super::super::commands::LibraryNavigation::Columns(None);
         state.artist_grid = true;
@@ -2590,30 +2802,13 @@ mod tests {
                 column["gridRanges"],
                 json!([{"start":1,"end":3},{"start":4,"end":5}])
             );
-            assert_eq!(column["artworkSize"], size);
-            let options = column["options"].as_array().unwrap();
-            let larger = options
-                .iter()
-                .find(|option| option["label"] == "Increase Artwork Size")
-                .unwrap();
-            let smaller = options
-                .iter()
-                .find(|option| option["label"] == "Decrease Artwork Size")
-                .unwrap();
-            let (enabled, disabled, target) = if size == 0 {
-                (larger, smaller, 1)
-            } else {
-                (smaller, larger, size - 1)
-            };
-            assert!(disabled["disabled"].is_string());
-            let actions = adapter.handle(
-                Command::Invoke {
-                    token: enabled["token"].as_u64().unwrap(),
-                },
-                &mut state,
-            );
+            assert_eq!(column["artworkSize"], 0);
             assert!(
-                matches!(actions.as_slice(), [Action::Settings(SettingsAction::SetColumnArtworkSize { size, kind: SortColumnType::Artist })] if *size == target)
+                !column["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["label"] == "Increase Artwork Size")
             );
         }
         state.artist_nav.columns[0].artwork_visible = false;
@@ -2853,7 +3048,7 @@ mod tests {
         assert!(Arc::ptr_eq(&initial.history, &updated.history));
         state.queue.tracks.clear();
         let changed = project(&state, &mut adapter, &mut assets, false);
-        assert_eq!(*changed.queue, json!([]));
+        assert!(changed.queue.is_empty());
         assert!(
             adapter
                 .handle(Command::Invoke { token }, &mut state)

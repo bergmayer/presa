@@ -64,7 +64,6 @@ pub enum SystemAction {
     ShowError(String),
     ClearError,
     SetStatus(String),
-    ClearStatus,
     RefreshCategory(crate::app::state::RefreshCategory),
     CheckStaleness(crate::app::state::RefreshCategory),
     LoadArtwork,
@@ -96,8 +95,6 @@ pub enum NavigationAction {
     FullscreenArtwork,
     DesktopFullscreen(super::state::DesktopFullscreenView),
     SetView(View),
-    NextView,
-    PrevView,
     /// Switch the active browse category. `preserve_sections_focus`
     /// is true when the user is sweeping through the leftmost
     /// sections column with arrow keys — the dispatcher updates the
@@ -129,13 +126,7 @@ pub enum DataAction {
     LoadPlaylists,
     PlaylistsLoaded(Vec<crate::library::models::Playlist>),
     LoadArtistAlbums,
-    LoadArtistAllTracks,
-    LoadSelectedAlbumTracks,
-    LoadAlbumTracks {
-        rating_key: String,
-    },
     LoadCategoryTracks,
-    GoBackInRightPanel,
     LoadSimilarAlbums {
         rating_key: String,
         title: String,
@@ -263,6 +254,10 @@ pub enum MillerAction {
     LoadCompilationsForMiller {
         replace_child: bool,
     },
+    LoadAppearancesForMiller {
+        artist_key: String,
+        replace_child: bool,
+    },
     LoadCompilationAlbumsForMiller {
         artist_key: String,
         artist_name: String,
@@ -283,6 +278,13 @@ pub enum MillerAction {
 
 #[derive(Debug, Clone)]
 pub enum PlaybackAction {
+    DownloadPrepared {
+        preparation: u64,
+        library: u64,
+        id: String,
+        valid: bool,
+        artwork: Option<Vec<u8>>,
+    },
     OutputInterrupted,
     TogglePlayPause,
     Play,
@@ -347,12 +349,8 @@ pub enum QueueAction {
     },
     SetRepeat(super::state::RepeatMode),
     PlayTrack(Box<Track>),
-    PlayTrackFromCategory(usize),
     PlayAlbum {
         rating_key: String,
-    },
-    PlayArtistTracks {
-        artist_key: String,
     },
     PlayTracksNow(Vec<Track>),
 
@@ -389,6 +387,10 @@ pub enum QueueAction {
         artist_name: String,
     },
     EnqueueTracksNext(Vec<Track>),
+    UseTrackSelection {
+        selection: super::playback_controls::TrackSelection,
+        placement: super::playback_controls::QueuePlacement,
+    },
     TracksLoaded {
         intent: QueueLoadIntent,
         result: Result<Vec<Track>, AsyncError>,
@@ -438,12 +440,6 @@ pub enum QueueAction {
     UndoLastRemix,
     MoveQueueTrackUp,
     MoveQueueTrackDown,
-    /// Drag-and-drop reorder: pull the track at `from` and insert it at
-    /// `to` (with `to` interpreted in the post-removal index space).
-    MoveQueueTrack {
-        from: usize,
-        to: usize,
-    },
     MoveSelectedTracksUp,
     MoveSelectedTracksDown,
     RemoveSelectedFromQueue,
@@ -481,23 +477,20 @@ pub enum SearchAction {
     CloseSearchPopup,
     /// Replace the search query and schedule matching against the current library.
     SetSearchQuery(String),
-    /// Switch the active result-category tab in the global search
-    /// popup (Global / Artists / Albums / Tracks / Playlists / Genres).
-    SetSearchTab(crate::app::state::SearchTab),
     OpenAdventureLauncher,
     OpenTrackRadioPicker,
     OpenStayCloseRadioPicker,
     StartPickedTrackRadio,
-    /// Open the Journey launcher with a pre-selected start
-    /// track — skips the start-track search step and goes straight to
-    /// "enter track count". Used by the track context menu and the
-    /// Now Playing "Adventure" action when the source already
-    /// identifies a specific track.
+    /// Open Journey with the start track selected and focus the end-track search.
     OpenAdventureLauncherWithStart {
         start_track: Box<crate::library::models::Track>,
     },
     CloseAdventureLauncher,
-    AdventureLauncherSearch,
+    AdventureLauncherResults {
+        generation: u64,
+        request_id: u64,
+        results: crate::library::models::SearchResults,
+    },
     AdventureLauncherDrillArtist {
         key: String,
         name: String,
@@ -617,7 +610,6 @@ pub enum BrowseAction {
         track_key: String,
     },
     /// GUI: close the track-details pane.
-    CloseTrackDetails,
     /// "Open in Library": switch to the Library category, drill into
     /// the given artist, and (when `album_key` is `Some`) auto-select
     /// the album underneath. Used by the right-click "Open in Library"
@@ -700,12 +692,13 @@ pub enum SettingsAction {
     },
     ResetViewPreferences,
     RememberSearchResult(Box<super::library_details::RecentResult>),
+    RemoveRecentSearchResult(Box<super::library_details::RecentResult>),
     SetSinglesTrackLimit(u32),
     SetTranscodeBitrate(u32),
     SettingsSelect,
     ReadActivityHistory,
     ActivityHistoryLoaded(std::sync::Arc<str>),
-    ActivatePreference(crate::app::state::TextampSetting),
+    ActivatePreference(crate::app::state::PresaSetting),
 
     SaveSettings,
     ClearSourceCache(crate::app::sources::LibraryChoice),
@@ -742,7 +735,6 @@ pub enum SettingsAction {
         request_id: u64,
         result: Result<Vec<Track>, AsyncError>,
     },
-    ArtistRadioComplete(AsyncBatchOutcome<Vec<Track>>),
     /// Toggle whether the named external-search service is offered in
     /// the palette / context menu / menu bar. Mirrors `UiConfig`'s
     /// per-service flag onto `AppState::external_search` and persists

@@ -62,6 +62,7 @@ impl Phase {
 pub struct State {
     mtp_players: Vec<String>,
     pub(super) history: BTreeMap<String, crate::config::DeviceSync>,
+    clearing_history: Option<u64>,
     approval: Option<tokio::sync::oneshot::Sender<()>>,
     pub(crate) report_group: Option<String>,
     pub(crate) report_query: String,
@@ -175,6 +176,10 @@ pub enum Failure {
 #[derive(Clone, Debug)]
 pub enum Command {
     ClearSyncHistory,
+    SyncHistoryClearFinished {
+        revision: u64,
+        result: Result<(), (String, BTreeMap<String, crate::config::DeviceSync>)>,
+    },
     ReviewReady {
         operation: u64,
         title: String,
@@ -659,7 +664,7 @@ fn review_request(
     sync.approval = manual.then_some(send);
     let operation = sync.operation;
     let events = events.clone();
-    tracing::info!(target: "textamp::activity", "Player sync started · {}", title.escape_debug());
+    tracing::info!(target: "presa::activity", "Player sync started · {}", title.escape_debug());
     move |rows| {
         Box::pin(async move {
             if manual {
@@ -944,12 +949,42 @@ fn dispatch_command(
 ) -> anyhow::Result<Vec<Action>> {
     match command {
         Command::ClearSyncHistory => {
-            let previous = std::mem::take(&mut config.player_sync_history);
-            if let Err(error) = crate::config::save_config(config) {
-                config.player_sync_history = previous;
-                return Err(error);
+            if config.player_sync_history.is_empty() {
+                return Ok(vec![]);
             }
+            let previous = std::mem::take(&mut config.player_sync_history);
             state.player_sync.history.clear();
+            let revision = crate::config::next_save_revision();
+            state.player_sync.clearing_history = Some(revision);
+            let snapshot = config.clone();
+            let events = events.clone();
+            super::tasks::spawn_blocking(move || {
+                let result = crate::config::save_config_revision(&snapshot, revision)
+                    .map_err(|error| (error.to_string(), previous));
+                let _ = events.blocking_send(Event::Effect(
+                    Command::SyncHistoryClearFinished { revision, result }.into(),
+                ));
+            });
+        }
+        Command::SyncHistoryClearFinished { revision, result } => {
+            if state.player_sync.clearing_history == Some(revision) {
+                state.player_sync.clearing_history = None;
+                if let Err((error, previous)) = result {
+                    if config.player_sync_history.is_empty() {
+                        config.player_sync_history = previous;
+                        state
+                            .player_sync
+                            .history
+                            .clone_from(&config.player_sync_history);
+                        super::handlers::dispatch_settings::save_config_in_background(
+                            events,
+                            config,
+                            "Restore player sync history",
+                        );
+                    }
+                    state.set_error(format!("Could not clear player sync history: {error}"));
+                }
+            }
         }
         Command::ReviewReady {
             operation,
@@ -1724,13 +1759,13 @@ fn dispatch_command(
             let mut actions: Vec<_> = refresh.into_iter().collect();
             match &sync.phase {
                 Phase::Complete(summary) => {
-                    tracing::info!(target: "textamp::activity", "Player sync completed · {}", summary.activity_description())
+                    tracing::info!(target: "presa::activity", "Player sync completed · {}", summary.activity_description())
                 }
                 Phase::Cancelled => {
-                    tracing::info!(target: "textamp::activity", "Player sync cancelled")
+                    tracing::info!(target: "presa::activity", "Player sync cancelled")
                 }
                 Phase::Failed(_) => {
-                    tracing::info!(target: "textamp::activity", "Player sync failed")
+                    tracing::info!(target: "presa::activity", "Player sync failed")
                 }
                 _ => {}
             }
@@ -1748,15 +1783,12 @@ fn dispatch_command(
                     .player_sync_history
                     .insert(volume.uuid.clone(), record);
                 sync.history.clone_from(&config.player_sync_history);
-                if let Err(error) = crate::config::save_config(config) {
-                    tracing::warn!("Could not save player sync history: {error}");
-                    actions.push(
-                        super::action::SystemAction::SetStatus(format!(
-                            "Sync completed, but its history could not be saved: {error}"
-                        ))
-                        .into(),
-                    );
-                }
+                sync.clearing_history = None;
+                super::handlers::dispatch_settings::save_config_in_background(
+                    events,
+                    config,
+                    "Save player sync history",
+                );
             }
             if let Some(player) = player(sync)
                 && state
@@ -2363,7 +2395,7 @@ pub(crate) fn column_rows(state: &AppState) -> Vec<(String, Option<Command>)> {
 pub(crate) fn connection(sync: &State) -> String {
     if !sync.mtp_players.is_empty() {
         format!(
-            "{} connected via MTP. No Textamp player profile found.",
+            "{} connected via MTP. No Presa player profile found.",
             sync.mtp_players.join(", ")
         )
     } else if sync.volumes.is_empty() {
@@ -2884,8 +2916,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn device_history_survives_disconnect_and_clears_independently() {
+    #[tokio::test]
+    async fn device_history_survives_disconnect_and_clears_independently() {
         let mut state = AppState::new();
         let mut config = Config::default();
         state.player_sync.volumes = vec![volume("portable")];
@@ -2909,6 +2941,7 @@ mod tests {
             .unwrap();
             assert_eq!(config.player_sync_history.len(), usize::from(!cancelled));
         }
+        assert!(crate::app::tasks::finish_blocking(std::time::Duration::from_secs(2)).await);
         state.player_sync.volumes.clear();
         state.player_sync.selected = None;
         assert_eq!(
@@ -2931,6 +2964,7 @@ mod tests {
             &events(),
         )
         .unwrap();
+        assert!(crate::app::tasks::finish_blocking(std::time::Duration::from_secs(2)).await);
         assert!(project(&state).history.is_empty());
         assert!(
             crate::config::load_config()

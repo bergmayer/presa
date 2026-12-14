@@ -1,4 +1,4 @@
-use textamp::library::{radio::FolderRadio, track::Track};
+use presa::library::{radio::FolderRadio, track::Track};
 
 #[test]
 fn folder_station_counts_album_credits_and_excludes_previous_albums() {
@@ -16,17 +16,17 @@ fn folder_station_counts_album_credits_and_excludes_previous_albums() {
     assert_eq!(selected.len(), 21);
     let excluded = selected
         .iter()
-        .filter_map(textamp::library::radio::album_key)
+        .filter_map(presa::library::radio::album_key)
         .collect();
     assert!(radio.select(&excluded, None).unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn prepared_metadata_updates_radio_even_when_audio_output_is_unavailable() {
-    use textamp::app::sources::{self, FileAction};
-    use textamp::app::state::PlaybackMode;
-    use textamp::library::{MediaFile, track::Track};
-    let mut state = textamp::app::AppState::new();
+    use presa::app::sources::{self, FileAction};
+    use presa::app::state::PlaybackMode;
+    use presa::library::{MediaFile, track::Track};
+    let mut state = presa::app::AppState::new();
     state.queue.tracks = vec![Track::from_folder("fixture", "inactive.flac")];
     state.queue.index = Some(0);
     state.radio.tracks = vec![Track::from_folder("fixture", "Album/song.flac")];
@@ -47,8 +47,8 @@ async fn prepared_metadata_updates_radio_even_when_audio_output_is_unavailable()
     sources::dispatch(
         action.into(),
         &mut state,
-        &mut textamp::audio::AudioPlayer::new_without_audio(),
-        &mut textamp::config::Config::default(),
+        &mut presa::audio::AudioPlayer::new_without_audio(),
+        &mut presa::config::Config::default(),
         &tx,
     )
     .await
@@ -61,22 +61,22 @@ async fn prepared_metadata_updates_radio_even_when_audio_output_is_unavailable()
 
 #[tokio::test]
 async fn shared_station_lifecycle_commits_folder_tracks_and_cancels_obsolete_work() {
+    use presa::app::action::{PlaybackAction, RadioAction};
+    use presa::app::dispatch::{dispatch_action, handle_core_event};
+    use presa::app::state::{PlaybackMode, RadioRefill};
+    use presa::app::{Action, AppState, Event};
     use std::time::Duration;
-    use textamp::app::action::{PlaybackAction, RadioAction};
-    use textamp::app::dispatch::{dispatch_action, handle_core_event};
-    use textamp::app::state::{PlaybackMode, RadioRefill};
-    use textamp::app::{Action, AppState, Event};
     let mut state = AppState::new();
-    state.sources.active = textamp::app::sources::ActiveSource::Folder("fixture".into());
+    state.sources.active = presa::app::sources::ActiveSource::Folder("fixture".into());
     for i in 0..140 {
         let mut track = Track::from_folder("fixture", &format!("album-{i}/song.flac"));
         track.grandparent_title = Some(format!("artist-{i}"));
         state.library.folder_radio.observe(track);
     }
-    textamp::app::sources::radio::load_folder_stations(&mut state);
+    presa::app::sources::radio::load_folder_stations(&mut state);
 
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
-    let mut config = textamp::config::Config::default();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
+    let mut config = presa::config::Config::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(16);
     let action = RadioAction::PlayStation("folder-radio/randomAlbum".into());
     dispatch_action(
@@ -101,7 +101,7 @@ async fn shared_station_lifecycle_commits_folder_tracks_and_cancels_obsolete_wor
     assert_eq!(state.playback_mode, PlaybackMode::Radio);
     assert_eq!(state.radio.tracks.len(), 100);
     assert!(state.radio_task.is_none());
-    textamp::app::sources::radio::refill(&tx, &mut state);
+    presa::app::sources::radio::refill(&tx, &mut state);
     assert_eq!(state.radio.refill, RadioRefill::Prefetching);
     let result = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await

@@ -5,8 +5,8 @@ use jni::{
     objects::{JIntArray, JObject, JString, JValue},
     sys::{jboolean, jbyteArray, jint},
 };
+use presa::mobile::{Client, Options};
 use std::sync::{Arc, Mutex};
-use textamp::mobile::{Client, Options};
 
 static SESSION: Mutex<Option<Arc<Client>>> = Mutex::new(None);
 
@@ -15,25 +15,27 @@ fn with_client<T>(operation: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Session lock poisoned"))?
         .clone()
-        .context("Textamp is not running")?;
+        .context("Presa is not running")?;
     operation(&client)
 }
 
 fn report<T: Default>(env: &mut JNIEnv, result: Result<T>) -> T {
     result.unwrap_or_else(|error| {
-        let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+        if !env.exception_check().unwrap_or(true) {
+            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+        }
         T::default()
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_start(
+pub extern "system" fn Java_org_presa_mobile_Core_start(
     mut env: JNIEnv,
     core: JObject,
     context: JObject,
     silent: jboolean,
 ) {
-    let result = (|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut session = SESSION
             .lock()
             .map_err(|_| anyhow::anyhow!("Session lock poisoned"))?;
@@ -84,88 +86,99 @@ pub extern "system" fn Java_org_textamp_mobile_Core_start(
             )?));
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_send(
+pub extern "system" fn Java_org_presa_mobile_Core_send(
     mut env: JNIEnv,
     _: JObject,
     command: JString,
 ) {
-    let result = (|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let command: String = env.get_string(&command)?.into();
         with_client(|client| client.send(&command))
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_drain(
-    mut env: JNIEnv,
-    _: JObject,
-) -> jbyteArray {
-    let result = with_client(|client| {
-        let update = client.drain();
-        if update.is_null() {
-            return Ok(std::ptr::null_mut());
-        }
-        Ok(env
-            .byte_array_from_slice(&serde_json::to_vec(&update)?)?
-            .into_raw())
-    });
+pub extern "system" fn Java_org_presa_mobile_Core_drain(mut env: JNIEnv, _: JObject) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_client(|client| {
+            let update = client.drain();
+            if update.is_null() {
+                return Ok(std::ptr::null_mut());
+            }
+            Ok(env
+                .byte_array_from_slice(&serde_json::to_vec(&update)?)?
+                .into_raw())
+        })
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_asset(
+pub extern "system" fn Java_org_presa_mobile_Core_asset(
     mut env: JNIEnv,
     _: JObject,
     id: JString,
 ) -> jbyteArray {
-    let result = (|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let id: String = env.get_string(&id)?.into();
         with_client(|client| match client.asset(&id) {
             Some(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
             None => Ok(std::ptr::null_mut()),
         })
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_resync(mut env: JNIEnv, _: JObject) {
-    let result = with_client(|client| {
-        client.resync();
-        Ok(())
-    });
+pub extern "system" fn Java_org_presa_mobile_Core_resync(mut env: JNIEnv, _: JObject) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_client(|client| {
+            client.resync();
+            Ok(())
+        })
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_stop(mut env: JNIEnv, _: JObject) {
-    let result = SESSION
-        .lock()
-        .map(|mut session| session.take())
-        .map_err(|_| anyhow::anyhow!("Session lock poisoned"));
+pub extern "system" fn Java_org_presa_mobile_Core_stop(mut env: JNIEnv, _: JObject) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        SESSION
+            .lock()
+            .map(|mut session| session.take())
+            .map_err(|_| anyhow::anyhow!("Session lock poisoned"))
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     drop(report(&mut env, result));
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_activityHistory(
+pub extern "system" fn Java_org_presa_mobile_Core_activityHistory(
     mut env: JNIEnv,
     _: JObject,
 ) -> jbyteArray {
-    let result = env
-        .byte_array_from_slice(textamp::util::activity_history_text().as_bytes())
-        .map(|array| array.into_raw())
-        .map_err(Into::into);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.byte_array_from_slice(presa::util::activity_history_text().as_bytes())
+            .map(|array| array.into_raw())
+            .map_err(Into::into)
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_textamp_mobile_Core_characterArt(
+pub extern "system" fn Java_org_presa_mobile_Core_characterArt(
     mut env: JNIEnv,
     _: JObject,
     source: JIntArray,
@@ -173,7 +186,7 @@ pub extern "system" fn Java_org_textamp_mobile_Core_characterArt(
     height: jint,
     mode: JString,
 ) -> jbyteArray {
-    let result = (|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let count = env.get_array_length(&source)?;
         anyhow::ensure!(
             width > 0 && height > 0 && width.checked_mul(height) == Some(count),
@@ -187,13 +200,14 @@ pub extern "system" fn Java_org_textamp_mobile_Core_characterArt(
             .flat_map(|argb| argb.rotate_left(8).to_be_bytes())
             .collect();
         let Some(cells) =
-            textamp::mobile::character_art_rgba(width as u32, height as u32, rgba, &mode)
+            presa::mobile::character_art_rgba(width as u32, height as u32, rgba, &mode)
         else {
             return Ok(std::ptr::null_mut());
         };
         Ok(env
             .byte_array_from_slice(&serde_json::to_vec(&cells)?)?
             .into_raw())
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Presa core failed")));
     report(&mut env, result)
 }

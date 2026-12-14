@@ -91,11 +91,7 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
             content_area,
         );
     } else {
-        match state.similar.mode {
-            SimilarMode::Albums => render_albums(frame, state, content_area, popup_area),
-            SimilarMode::Tracks => render_tracks(frame, state, content_area, list_outer),
-            SimilarMode::Artists => render_artists(frame, state, content_area, popup_area),
-        }
+        render_results(frame, state, content_area, popup_area, mode_label);
     }
 
     // Footer with dynamic Tab hint
@@ -179,345 +175,125 @@ pub fn render(frame: &mut Frame, state: &AppState, area: Rect) {
     }
 }
 
-fn render_albums(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: Rect) {
+fn render_results(frame: &mut Frame, state: &AppState, inner: Rect, outer: Rect, kind: &str) {
+    use unicode_width::UnicodeWidthStr;
     let t = theme();
-
-    if state.similar.albums.is_empty() {
-        let empty = Paragraph::new("No similar albums found")
-            .style(Style::default().fg(t.colors.fg_muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(empty, inner);
-        return;
-    }
-
-    let selected_idx = state.list_state.similar_index;
-    let rows_per_item = 2usize;
-    let visible_item_count = inner.height as usize / rows_per_item;
-    let total = state.similar.albums.len();
-
-    let scroll_offset = match state.scroll.similar {
-        Some(pinned) => pinned,
-        None => NavigationService::calc_scroll_offset(selected_idx, visible_item_count, total),
-    };
-
-    let max_text_width = inner.width.saturating_sub(4) as usize;
-
-    let items: Vec<ListItem> = state
-        .similar
-        .albums
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_item_count)
-        .map(|(i, album)| {
-            let is_selected = i == selected_idx;
-
-            let title = &album.title;
-            let year_str = album.year.map(|y| format!("({})", y)).unwrap_or_default();
-            let artist = album.artist_name();
-
-            // Line 1: title + right-aligned year
-            let title_width = if !year_str.is_empty() {
-                max_text_width.saturating_sub(year_str.len() + 1)
-            } else {
-                max_text_width
-            };
-            let title_display = truncate_middle(title, title_width);
-
-            // Line 2: indented artist
-            let subtitle_width = max_text_width.saturating_sub(5);
-            let artist_display = truncate_middle(artist, subtitle_width);
-            crate::ui::artist_links::text(
-                state,
-                Rect::new(
-                    inner.x + 5,
-                    inner.y + ((i - scroll_offset) * 2 + 1) as u16,
-                    inner.width.saturating_sub(5),
-                    1,
-                ),
-                &artist_display,
-                artist,
-                album.parent_rating_key.as_deref(),
-            );
-
-            let (line1_fg, line2_fg, item_bg) = if is_selected {
-                (
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().bg(t.colors.selection_bar_bg),
-                )
-            } else {
-                (
-                    Style::default().fg(t.colors.fg_primary),
-                    Style::default().fg(t.colors.fg_muted),
-                    Style::default(),
-                )
-            };
-
-            let line1 = if !year_str.is_empty() {
-                let title_chars = title_display.chars().count();
-                let pad = title_width.saturating_sub(title_chars);
-                Line::from(Span::styled(
-                    format!(" {}{}{} {}", title_display, " ".repeat(pad), "", year_str),
-                    line1_fg,
-                ))
-            } else {
-                Line::from(Span::styled(format!(" {}", title_display), line1_fg))
-            };
-            let line2 = Line::from(Span::styled(format!("     {}", artist_display), line2_fg));
-
-            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
-        })
-        .collect();
-
-    let list = List::new(items);
-    frame.render_widget(list, inner);
-
-    // Scrollbar + position indicator
-    if total > visible_item_count {
-        crate::ui::widgets::render_scrollbar(
-            frame,
-            popup_area,
-            total,
-            visible_item_count,
-            scroll_offset,
-            None,
-        );
-
-        let footer = format!("{}/{}", selected_idx + 1, total);
-        let footer_area = Rect::new(
-            popup_area.x + popup_area.width.saturating_sub(footer.len() as u16 + 2),
-            popup_area.y + popup_area.height.saturating_sub(1),
-            footer.len() as u16 + 1,
-            1,
-        );
+    let total = state.similar.item_count();
+    if total == 0 {
         frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(t.colors.fg_muted)),
-            footer_area,
+            Paragraph::new(format!("No similar {kind} found"))
+                .style(Style::default().fg(t.colors.fg_muted))
+                .alignment(Alignment::Center),
+            inner,
         );
-    }
-}
-
-fn render_tracks(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: Rect) {
-    let t = theme();
-
-    if state.similar.tracks.is_empty() {
-        let empty = Paragraph::new("No similar tracks found")
-            .style(Style::default().fg(t.colors.fg_muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(empty, inner);
         return;
     }
-
-    let selected_idx = state.list_state.similar_index;
-    let rows_per_item = 2usize;
-    let visible_item_count = inner.height as usize / rows_per_item;
-    let total = state.similar.tracks.len();
-
-    let scroll_offset = match state.scroll.similar {
-        Some(pinned) => pinned,
-        None => NavigationService::calc_scroll_offset(selected_idx, visible_item_count, total),
-    };
-
-    let max_text_width = inner.width.saturating_sub(4) as usize;
-
-    let items: Vec<ListItem> = state
+    let selected = state.list_state.similar_index;
+    let visible = usize::from(inner.height) / 2;
+    let offset = state
+        .scroll
         .similar
-        .tracks
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_item_count)
-        .map(|(i, track)| {
-            let is_selected = i == selected_idx;
-
-            let title = &track.title;
-            let artist = track.track_artist();
-            let album = track.album_name();
-            let dur_str = format_duration(track.duration_ms());
-
-            // Line 1: title + right-aligned duration
-            let title_width = max_text_width.saturating_sub(dur_str.len() + 1);
-            let title_display = truncate_middle(title, title_width);
-
-            // Line 2: indented artist — album
-            let subtitle = format!("{} \u{2014} {}", artist, album);
-            let subtitle_width = max_text_width.saturating_sub(5);
-            let subtitle_display = truncate_middle(&subtitle, subtitle_width);
-            crate::ui::artist_links::text(
-                state,
-                Rect::new(
-                    inner.x + 5,
-                    inner.y + ((i - scroll_offset) * 2 + 1) as u16,
-                    inner.width.saturating_sub(5),
-                    1,
-                ),
-                &subtitle_display,
-                artist,
-                track.grandparent_rating_key.as_deref(),
-            );
-
-            let (line1_fg, line2_fg, item_bg) = if is_selected {
+        .unwrap_or_else(|| NavigationService::calc_scroll_offset(selected, visible, total));
+    let width = usize::from(inner.width.saturating_sub(4));
+    let rows = (offset..total).take(visible).map(|index| {
+        let (title, suffix, subtitle, artist, artist_key) = match state.similar.mode {
+            SimilarMode::Albums => {
+                let album = &state.similar.albums[index];
+                let artist = album.artist_name();
                 (
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().bg(t.colors.selection_bar_bg),
+                    album.title.as_str(),
+                    album
+                        .year
+                        .map(|year| format!("({year})"))
+                        .unwrap_or_default(),
+                    artist.to_owned(),
+                    artist,
+                    album.parent_rating_key.as_deref(),
                 )
-            } else {
+            }
+            SimilarMode::Tracks => {
+                let track = &state.similar.tracks[index];
+                let artist = track.track_artist();
                 (
-                    Style::default().fg(t.colors.fg_primary),
-                    Style::default().fg(t.colors.fg_muted),
-                    Style::default(),
+                    track.title.as_str(),
+                    format_duration(track.duration_ms()),
+                    format!("{artist} — {}", track.album_name()),
+                    artist,
+                    track.grandparent_rating_key.as_deref(),
                 )
-            };
-
-            let title_chars = title_display.chars().count();
-            let pad = title_width.saturating_sub(title_chars);
-            let line1 = Line::from(Span::styled(
-                format!(" {}{} {}", title_display, " ".repeat(pad), dur_str),
-                line1_fg,
-            ));
-            let line2 = Line::from(Span::styled(format!("     {}", subtitle_display), line2_fg));
-
-            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
-        })
-        .collect();
-
-    let list = List::new(items);
-    frame.render_widget(list, inner);
-
-    // Scrollbar + position indicator
-    if total > visible_item_count {
-        crate::ui::widgets::render_scrollbar(
-            frame,
-            popup_area,
-            total,
-            visible_item_count,
-            scroll_offset,
-            None,
-        );
-
-        let footer = format!("{}/{}", selected_idx + 1, total);
-        let footer_area = Rect::new(
-            popup_area.x + popup_area.width.saturating_sub(footer.len() as u16 + 2),
-            popup_area.y + popup_area.height.saturating_sub(1),
-            footer.len() as u16 + 1,
-            1,
-        );
-        frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(t.colors.fg_muted)),
-            footer_area,
-        );
-    }
-}
-
-fn render_artists(frame: &mut Frame, state: &AppState, inner: Rect, popup_area: Rect) {
-    let t = theme();
-
-    if state.similar.artists.is_empty() {
-        let empty = Paragraph::new("No similar artists found")
-            .style(Style::default().fg(t.colors.fg_muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(empty, inner);
-        return;
-    }
-
-    let selected_idx = state.list_state.similar_index;
-    let rows_per_item = 2usize;
-    let visible_item_count = inner.height as usize / rows_per_item;
-    let total = state.similar.artists.len();
-
-    let scroll_offset = match state.scroll.similar {
-        Some(pinned) => pinned,
-        None => NavigationService::calc_scroll_offset(selected_idx, visible_item_count, total),
-    };
-
-    let max_text_width = inner.width.saturating_sub(4) as usize;
-
-    let items: Vec<ListItem> = state
-        .similar
-        .artists
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_item_count)
-        .map(|(i, artist)| {
-            let is_selected = i == selected_idx;
-
-            // Line 1: artist title
-            let title_display = truncate_middle(&artist.title, max_text_width);
-            crate::ui::artist_links::text(
-                state,
-                Rect::new(
-                    inner.x + 1,
-                    inner.y + ((i - scroll_offset) * 2) as u16,
-                    inner.width.saturating_sub(1),
-                    1,
-                ),
-                &title_display,
-                &artist.title,
-                Some(&artist.rating_key),
-            );
-
-            // Line 2: genre tags
-            let genres: String = if artist.genre.is_empty() {
-                String::new()
-            } else {
-                artist
+            }
+            SimilarMode::Artists => {
+                let artist = &state.similar.artists[index];
+                let genres = artist
                     .genre
                     .iter()
                     .map(|g| g.tag.as_str())
                     .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let subtitle_width = max_text_width.saturating_sub(5);
-            let genre_display = truncate_middle(&genres, subtitle_width);
-
-            let (line1_fg, line2_fg, item_bg) = if is_selected {
+                    .join(", ");
                 (
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().fg(t.colors.selection_text),
-                    Style::default().bg(t.colors.selection_bar_bg),
+                    artist.title.as_str(),
+                    String::new(),
+                    genres,
+                    artist.title.as_str(),
+                    Some(artist.rating_key.as_str()),
                 )
-            } else {
-                (
-                    Style::default().fg(t.colors.fg_primary),
-                    Style::default().fg(t.colors.fg_muted),
-                    Style::default(),
-                )
-            };
-
-            let line1 = Line::from(Span::styled(format!(" {}", title_display), line1_fg));
-            let line2 = Line::from(Span::styled(format!("     {}", genre_display), line2_fg));
-
-            ListItem::new(Text::from(vec![line1, line2])).style(t.library_row(i).patch(item_bg))
-        })
-        .collect();
-
-    let list = List::new(items);
-    frame.render_widget(list, inner);
-
-    // Scrollbar + position indicator
-    if total > visible_item_count {
-        crate::ui::widgets::render_scrollbar(
-            frame,
-            popup_area,
-            total,
-            visible_item_count,
-            scroll_offset,
-            None,
+            }
+        };
+        let title_width = width.saturating_sub(suffix.width() + usize::from(!suffix.is_empty()));
+        let title = truncate_middle(title, title_width);
+        let subtitle = truncate_middle(&subtitle, width.saturating_sub(5));
+        let y = inner.y + ((index - offset) * 2) as u16;
+        let (indent, link_y, text) = if state.similar.mode == SimilarMode::Artists {
+            (1, y, &title)
+        } else {
+            (5, y + 1, &subtitle)
+        };
+        crate::ui::artist_links::text(
+            state,
+            Rect::new(
+                inner.x + indent,
+                link_y,
+                inner.width.saturating_sub(indent),
+                1,
+            ),
+            text,
+            artist,
+            artist_key,
         );
-
-        let footer = format!("{}/{}", selected_idx + 1, total);
-        let footer_area = Rect::new(
-            popup_area.x + popup_area.width.saturating_sub(footer.len() as u16 + 2),
-            popup_area.y + popup_area.height.saturating_sub(1),
+        let heading = if suffix.is_empty() {
+            format!(" {title}")
+        } else {
+            let pad = " ".repeat(title_width.saturating_sub(title.width()));
+            format!(" {title}{pad} {suffix}")
+        };
+        let (fg, secondary, style) = if index == selected {
+            (
+                t.colors.selection_text,
+                t.colors.selection_text,
+                t.library_row(index).bg(t.colors.selection_bar_bg),
+            )
+        } else {
+            (t.colors.fg_primary, t.colors.fg_muted, t.library_row(index))
+        };
+        ListItem::new(vec![
+            Line::styled(heading, Style::default().fg(fg)),
+            Line::styled(format!("     {subtitle}"), Style::default().fg(secondary)),
+        ])
+        .style(style)
+    });
+    frame.render_widget(List::new(rows), inner);
+    if total > visible {
+        crate::ui::widgets::render_scrollbar(frame, outer, total, visible, offset, None);
+        let footer = format!("{}/{}", selected + 1, total);
+        let area = Rect::new(
+            outer.x + outer.width.saturating_sub(footer.len() as u16 + 2),
+            outer.bottom().saturating_sub(1),
             footer.len() as u16 + 1,
             1,
         );
         frame.render_widget(
             Paragraph::new(footer).style(Style::default().fg(t.colors.fg_muted)),
-            footer_area,
+            area,
         );
     }
 }

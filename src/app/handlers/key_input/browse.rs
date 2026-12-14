@@ -10,10 +10,7 @@
 //! - Common navigation keys for BrowseNavigationState
 
 use crate::app::action::*;
-use crate::app::browse_drill::{
-    drill_actions_for_focused_artist_item, drill_actions_for_focused_genre_item,
-    drill_actions_for_focused_playlist_item,
-};
+use crate::app::browse_drill::{Drill, drill_selection};
 pub use crate::app::browse_drill::{
     get_filter_drilldown_actions, truncate_filter_right_columns, update_filter_column_selection,
 };
@@ -21,7 +18,7 @@ use crossterm::event::{self, KeyCode, KeyModifiers};
 
 use crate::app::Action;
 use crate::app::AppState;
-use crate::app::state::{BrowseCategory, Focus, RightPanelMode, View};
+use crate::app::state::{BrowseCategory, Focus, View};
 
 fn handle_column_header(key: event::KeyEvent, state: &mut AppState) -> Option<Vec<Action>> {
     if state.desktop_frontend {
@@ -185,10 +182,7 @@ fn album_page_key(key: KeyCode, state: &mut AppState) -> Option<Vec<Action>> {
         .iter()
         .find(|r| r.col_idx == index)?;
     let width = if view_options::library_grid(state, index) {
-        view_options::terminal_album_grid_columns(
-            region.inner.width,
-            crate::app::view_options::artwork_size(state, index),
-        )
+        state.hit_regions.album_grid_columns(index)
     } else {
         view_options::terminal_grid_columns(region.inner.width)
     };
@@ -289,6 +283,11 @@ fn album_page_key(key: KeyCode, state: &mut AppState) -> Option<Vec<Action>> {
         .unwrap_or_default();
     let lengths = [albums.len(), artists.len()];
     let next = if let Some((section, item)) = col.recommendation_focus {
+        let width = if section == 1 {
+            view_options::terminal_grid_columns(region.inner.width)
+        } else {
+            width
+        };
         let len = lengths[section];
         let item = item.min(len.saturating_sub(1));
         match key {
@@ -519,73 +518,8 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
                 }
                 return vec![SearchAction::FilteredListDown.into()];
             }
-            // Commit the highlighted filter match before drilling: synchronize
-            // selection, discard right-side children, then release text focus.
             KeyCode::Enter if focused_on_filter_column => {
-                let item_idx = state
-                    .list_filter
-                    .results
-                    .as_ref()
-                    .and_then(|r| r.matched_indices.get(state.list_filter.selected).copied())
-                    .or_else(|| match state.list_filter.category {
-                        BrowseCategory::Library => {
-                            state.artist_nav.focused().map(|c| c.selected_index)
-                        }
-                        BrowseCategory::Playlists => {
-                            state.playlist_nav.focused().map(|c| c.selected_index)
-                        }
-                        cat if cat.is_tag_section() => {
-                            state.tag_nav.focused().map(|c| c.selected_index)
-                        }
-                        BrowseCategory::Folders => state.folder_state.as_ref().and_then(|fs| {
-                            fs.columns.get(fs.focused_column).map(|c| c.selected_index)
-                        }),
-                        _ => None,
-                    });
-                let Some(idx) = item_idx else {
-                    state.list_filter.deactivate();
-                    return vec![];
-                };
-                update_filter_column_selection(state, idx);
-                let filter_col = state.list_filter.column;
-                let filter_cat = state.list_filter.category;
-                match filter_cat {
-                    BrowseCategory::Library => {
-                        state.artist_nav.focused_column = filter_col;
-                        state.artist_nav.columns.truncate(filter_col + 1);
-                    }
-                    BrowseCategory::Playlists => {
-                        state.playlist_nav.focused_column = filter_col;
-                        state.playlist_nav.columns.truncate(filter_col + 1);
-                    }
-                    cat if cat.is_tag_section() => {
-                        state.tag_nav.focused_column = filter_col;
-                        state.tag_nav.columns.truncate(filter_col + 1);
-                    }
-                    BrowseCategory::Folders => {
-                        if let Some(ref mut fs) = state.folder_state {
-                            fs.focused_column = filter_col;
-                            fs.columns.truncate(filter_col + 1);
-                        }
-                    }
-                    _ => {}
-                }
-                state.list_filter.deactivate();
-                state.miller_scroll_manual = false;
-                // Clear every transient "focus is somewhere other
-                // than the nav stack" flag. In scrolling Miller
-                // layout the renderer's `ribbon_focused` calc
-                // short-circuits on any of these to a fixed slot
-                // (sections / artists / pane), which leaves the
-                // viewport anchored on the parent columns and
-                // hides the freshly-drilled child column off the
-                // right edge of the visible ribbon. The user
-                // explicitly committed a filter match — focus
-                // belongs on the new column.
-                state.category_column_focused = false;
-                state.alphabet_strip_focused = false;
-                state.track_pane_focused = false;
-                return get_filter_drilldown_actions(state);
+                return crate::app::browse_drill::confirm_filter(state);
             }
             // Typing appends to filter query (only unmodified chars)
             KeyCode::Char(c)
@@ -725,17 +659,15 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
     if let KeyCode::Char(letter) = key.code
         && letter.is_alphabetic()
         && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-        && state.alphabet_strip_visible()
+        && (state.browse_nav().is_some() || state.browse_category == BrowseCategory::Folders)
     {
         let column = crate::app::alphabet::focused_column(state);
-        if let Some(position) = crate::app::alphabet::letter_position(
+        crate::app::alphabet::jump(
             state,
             column,
             letter,
-            key.modifiers == KeyModifiers::SHIFT,
-        ) {
-            state.scroll.browse = Some((column, position));
-        }
+            key.modifiers == KeyModifiers::SHIFT || letter.is_uppercase(),
+        );
         return vec![];
     }
 
@@ -744,19 +676,10 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
         return handle_folder_browse_keys(key, state);
     }
 
-    // Handle Artists category with Miller columns when artist_nav is populated
-    if state.browse_category == BrowseCategory::Library && !state.artist_nav.is_empty() {
-        return handle_artist_browse_keys(key, state);
-    }
-
-    // Handle Playlists category with Miller columns when playlist_nav is populated
-    if state.browse_category == BrowseCategory::Playlists && !state.playlist_nav.is_empty() {
-        return handle_playlist_browse_keys(key, state);
-    }
-
-    // Handle Genres category with Miller columns (Genre | Albums | Tracks)
-    if state.browse_category.is_tag_section() {
-        return handle_genre_browse_keys(key, state);
+    if state.browse_category.is_tag_section()
+        || state.browse_nav().is_some_and(|nav| !nav.is_empty())
+    {
+        return handle_column_keys(key, state);
     }
 
     match key.code {
@@ -775,85 +698,15 @@ pub(super) fn handle_browse_keys(key: event::KeyEvent, state: &mut AppState) -> 
         KeyCode::End => vec![DataAction::ListBottom.into()],
 
         // Selection/Action - depends on focus and current mode
-        KeyCode::Enter | KeyCode::Right => {
-            if state.focus == Focus::Left {
-                // Left panel: depends on category
-                match state.browse_category {
-                    BrowseCategory::Library => {
-                        vec![DataAction::LoadArtistAlbums.into()]
-                    }
-                    BrowseCategory::Playlists => {
-                        vec![DataAction::LoadCategoryTracks.into()]
-                    }
-                    BrowseCategory::Folders => {
-                        vec![FolderAction::LoadFolderRoot.into()]
-                    }
-                    cat if cat.is_tag_section() => {
-                        vec![
-                            BrowseAction::LoadTagAlbums {
-                                replace_child: false,
-                            }
-                            .into(),
-                        ]
-                    }
-                    _ => vec![],
-                }
-            } else {
-                // Right panel: depends on mode
-                match state.library.right_panel_mode {
-                    RightPanelMode::ArtistAlbums => {
-                        // Index 0 = "All Tracks", otherwise album
-                        if state.list_state.right_albums_index == 0 {
-                            vec![DataAction::LoadArtistAllTracks.into()]
-                        } else {
-                            vec![DataAction::LoadSelectedAlbumTracks.into()]
-                        }
-                    }
-                    RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => {
-                        vec![BrowseAction::OpenTrackDetails.into()]
-                    }
-                    RightPanelMode::CategoryAlbums => {
-                        // Album selected in genre view -> load album tracks
-                        if let Some(album) = state
-                            .library
-                            .tag_albums
-                            .get(state.library.tag_albums_index)
-                            .cloned()
-                        {
-                            state.library.selected_album_title = album.title.clone();
-                            state.search.pending_album_key = Some(album.rating_key.clone());
-                            vec![
-                                DataAction::LoadAlbumTracks {
-                                    rating_key: album.rating_key,
-                                }
-                                .into(),
-                            ]
-                        } else {
-                            vec![]
-                        }
-                    }
-                    RightPanelMode::Empty => vec![],
-                }
+        KeyCode::Enter | KeyCode::Right if state.focus == Focus::Left => {
+            match state.browse_category {
+                BrowseCategory::Library => vec![DataAction::LoadArtistAlbums.into()],
+                BrowseCategory::Playlists => vec![DataAction::LoadCategoryTracks.into()],
+                _ => vec![],
             }
         }
-        KeyCode::Left | KeyCode::Backspace | KeyCode::Esc => {
-            if state.focus == Focus::Right {
-                // Check if we should go back to album list (from tracks view)
-                if state.library.right_panel_mode == RightPanelMode::AlbumTracks {
-                    // If we came from a genre album, go back to CategoryAlbums
-                    if state.browse_category.is_tag_section() {
-                        state.library.right_panel_mode = RightPanelMode::CategoryAlbums;
-                        state.library.selected_album_tracks.clear();
-                        vec![]
-                    } else {
-                        vec![DataAction::GoBackInRightPanel.into()]
-                    }
-                } else {
-                    vec![NavigationAction::ToggleFocus.into()]
-                }
-            } else {
-                vec![]
-            }
+        KeyCode::Left | KeyCode::Backspace | KeyCode::Esc if state.focus == Focus::Right => {
+            vec![NavigationAction::ToggleFocus.into()]
         }
 
         // Alphabet jumping - jump to first item starting with letter
@@ -1395,68 +1248,25 @@ pub(super) fn handle_folder_browse_keys(key: event::KeyEvent, state: &mut AppSta
             vec![]
         }
 
-        // Alphabet jumping in current column
-        // Plain letter: jump to first item starting with that letter
-        // Shift+letter: jump to first item where first char matches current item's first char
-        //               AND second char matches the pressed letter
-        KeyCode::Char(c)
-            if c.is_ascii_alphabetic() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            let letter_lower = c.to_ascii_lowercase();
-            let use_second_char = key.modifiers.contains(KeyModifiers::SHIFT);
-            if let Some(ref mut folder_state) = state.folder_state {
-                if let Some(col) = folder_state.focused_mut() {
-                    if use_second_char {
-                        // Get the first letter of the currently selected item
-                        let first_letter = col
-                            .items
-                            .get(col.selected_index)
-                            .and_then(|item| item.title.chars().next())
-                            .map(|ch| ch.to_ascii_lowercase());
-
-                        if let Some(first_letter) = first_letter {
-                            // Find first item starting with that letter AND having pressed letter as second char
-                            if let Some(idx) = col.items.iter().position(|item| {
-                                let mut chars = item.title.chars();
-                                let first = chars.next().map(|ch| ch.to_ascii_lowercase());
-                                let second = chars.next().map(|ch| ch.to_ascii_lowercase());
-                                first == Some(first_letter) && second == Some(letter_lower)
-                            }) {
-                                col.selected_index = idx;
-                            }
-                        }
-                    } else {
-                        // Normal first-letter jump
-                        if let Some(idx) = col.items.iter().position(|item| {
-                            item.title
-                                .chars()
-                                .next()
-                                .map(|ch| ch.to_ascii_lowercase() == letter_lower)
-                                .unwrap_or(false)
-                        }) {
-                            col.selected_index = idx;
-                        }
-                    }
-                }
-                // Clear columns to the right since selection changed
-                folder_state.truncate_right();
-            }
-            vec![]
-        }
-
         _ => vec![],
     }
 }
 
-/// Handle Artist browsing with dynamic Miller columns.
-/// Routes the key through `intercept_play_row` first so the
-/// synthetic play row absorbs Enter/Up/Down before they reach the
-/// nav handler. Common to artist, genre, and playlist browse views.
-pub(super) fn handle_artist_browse_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
+fn note_motion_for_lazy_art(state: &mut AppState) {
+    state.artwork.navigation = crate::app::state::ArtworkNavigation::Moving {
+        last_motion: std::time::Instant::now(),
+    };
+}
+
+/// All catalog columns share selection, child refresh, and lazy artwork loading.
+fn handle_column_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
+    let category = state.browse_category;
+    let Some(nav) = state.browse_nav() else {
+        return vec![];
+    };
     if key.code == KeyCode::Delete
         && key.modifiers.is_empty()
-        && let Some(crate::app::state::BrowseItem::Description { query }) =
-            state.artist_nav.selected_item()
+        && let Some(crate::app::state::BrowseItem::Description { query }) = nav.selected_item()
     {
         return vec![
             crate::app::sources::audiomuse::Command::RemoveDescription {
@@ -1465,167 +1275,47 @@ pub(super) fn handle_artist_browse_keys(key: event::KeyEvent, state: &mut AppSta
             .into(),
         ];
     }
-    if let Some(actions) = intercept_play_row(
-        key,
-        &mut state.artist_nav,
-        state.hit_regions.miller_columns.as_ref(),
-    ) {
+    let max_scroll = state
+        .hit_regions
+        .miller_columns
+        .as_ref()
+        .and_then(|regions| {
+            regions
+                .columns
+                .iter()
+                .find(|r| r.col_idx == nav.focused_column)
+        })
+        .and_then(|r| r.details_max_scroll);
+    let nav = state.browse_nav_mut().expect("catalog column");
+    if let Some(actions) = intercept_play_row(key, nav, max_scroll) {
         return actions;
     }
-    // Handle common navigation keys
-    let is_up_down = matches!(key.code, KeyCode::Up | KeyCode::Down);
-    let is_letter_jump = matches!(key.code, KeyCode::Char(c) if c.is_ascii_alphabetic())
-        && !key.modifiers.contains(KeyModifiers::CONTROL);
-    if matches!(key.code, KeyCode::Left | KeyCode::Backspace) && !state.artist_nav.can_go_left() {
+    if matches!(key.code, KeyCode::Left | KeyCode::Backspace) && !nav.can_go_left() {
         state.focus_category_column();
         return vec![];
     }
-
-    let had_child = had_open_dependent(state, &state.artist_nav);
-    if let Some(mut actions) = handle_browse_nav_keys(key, &mut state.artist_nav) {
-        // Auto-drill: if a child column / track-pane was already open
-        // when the user pressed Up/Down, re-target it at the new
-        // selection without stealing focus. Same content update as a
-        // click would do.
-        if (is_up_down || is_letter_jump) && had_child {
+    let moved = matches!(key.code, KeyCode::Up | KeyCode::Down)
+        || (matches!(key.code, KeyCode::Char(c) if c.is_ascii_alphabetic())
+            && !key.modifiers.contains(KeyModifiers::CONTROL));
+    let has_child = nav.columns.len() > nav.focused_column + 1;
+    if let Some(mut actions) = handle_browse_nav_keys(key, nav) {
+        if moved && has_child {
             note_motion_for_lazy_art(state);
-            let mut drill = drill_actions_for_focused_artist_item(state, false, true);
-            actions.append(&mut drill);
+            actions.extend(drill_selection(state, category, Drill::FollowSelection));
             return actions;
         }
-        // No dependent open → just selection change; truncate stale
-        // children so the column stack stays coherent.
-        if is_up_down || is_letter_jump {
-            state.artist_nav.truncate_right();
+        if moved {
+            nav.truncate_right();
         }
-        let art_batch = super::super::dispatch_miller::collect_viewport_art(state);
-        if !art_batch.is_empty() {
-            actions.push(SystemAction::LoadAlbumArt(art_batch).into());
+        let art = super::super::dispatch_miller::collect_viewport_art(state);
+        if !art.is_empty() {
+            actions.push(SystemAction::LoadAlbumArt(art).into());
         }
         return actions;
     }
-
     if key.code == KeyCode::Enter {
-        let allow_radio = key.code == KeyCode::Enter;
-        return drill_actions_for_focused_artist_item(state, allow_radio, false);
+        return drill_selection(state, category, Drill::Enter);
     }
-
-    vec![]
-}
-
-/// Mark that a rapid-navigation gesture just happened — raises the
-/// lazy-art gate so artwork fetches are deferred until the user pauses
-/// for `ART_LOAD_PAUSE_MS`. Both front-ends' settle ticks reopen the
-/// gate and dispatch one batched fetch for the visible viewport.
-fn note_motion_for_lazy_art(state: &mut AppState) {
-    state.artwork.navigation = crate::app::state::ArtworkNavigation::Moving {
-        last_motion: std::time::Instant::now(),
-    };
-}
-
-/// Whether a Miller child column is open to the right of the focused
-/// column. This is the trigger for keyboard auto-drill on Up/Down:
-/// when true at the start of the keypress, the handler re-targets
-/// that child at the newly highlighted row instead of truncating it.
-///
-/// The track-details pane is deliberately *not* checked here. The
-/// pane is a derived view of `focused_track()` and re-renders itself
-/// every frame from the current selection, so arrowing through a
-/// tracks column updates the pane automatically — no auto-drill
-/// action needed, and emitting one would wrongly steal focus into
-/// the pane.
-fn had_open_dependent(_state: &AppState, nav: &crate::app::state::BrowseNavigationState) -> bool {
-    nav.columns.len() > nav.focused_column + 1
-}
-
-/// Handle Genre browsing with dynamic Miller columns
-pub(super) fn handle_genre_browse_keys(key: event::KeyEvent, state: &mut AppState) -> Vec<Action> {
-    if let Some(actions) = intercept_play_row(
-        key,
-        &mut state.tag_nav,
-        state.hit_regions.miller_columns.as_ref(),
-    ) {
-        return actions;
-    }
-    // Left/Backspace at root column → return to category column
-    if matches!(key.code, KeyCode::Left | KeyCode::Backspace) && !state.tag_nav.can_go_left() {
-        state.focus_category_column();
-        return vec![];
-    }
-
-    // Handle common navigation keys
-    let is_up_down = matches!(key.code, KeyCode::Up | KeyCode::Down);
-    let is_letter_jump = matches!(key.code, KeyCode::Char(c) if c.is_ascii_alphabetic())
-        && !key.modifiers.contains(KeyModifiers::CONTROL);
-    let had_child = had_open_dependent(state, &state.tag_nav);
-    if let Some(mut actions) = handle_browse_nav_keys(key, &mut state.tag_nav) {
-        if (is_up_down || is_letter_jump) && had_child {
-            note_motion_for_lazy_art(state);
-            let mut drill = drill_actions_for_focused_genre_item(state, true);
-            actions.append(&mut drill);
-            return actions;
-        }
-        if is_up_down || is_letter_jump {
-            state.tag_nav.truncate_right();
-        }
-        let art_batch = super::super::dispatch_miller::collect_viewport_art(state);
-        if !art_batch.is_empty() {
-            actions.push(SystemAction::LoadAlbumArt(art_batch).into());
-        }
-        return actions;
-    }
-
-    if key.code == KeyCode::Enter {
-        return drill_actions_for_focused_genre_item(state, false);
-    }
-
-    vec![]
-}
-
-/// Handle Playlist browsing with dynamic Miller columns
-pub(super) fn handle_playlist_browse_keys(
-    key: event::KeyEvent,
-    state: &mut AppState,
-) -> Vec<Action> {
-    if let Some(actions) = intercept_play_row(
-        key,
-        &mut state.playlist_nav,
-        state.hit_regions.miller_columns.as_ref(),
-    ) {
-        return actions;
-    }
-    // Left/Backspace at root column → return to category column
-    if matches!(key.code, KeyCode::Left | KeyCode::Backspace) && !state.playlist_nav.can_go_left() {
-        state.focus_category_column();
-        return vec![];
-    }
-
-    // Handle common navigation keys
-    let is_up_down = matches!(key.code, KeyCode::Up | KeyCode::Down);
-    let is_letter_jump = matches!(key.code, KeyCode::Char(c) if c.is_ascii_alphabetic())
-        && !key.modifiers.contains(KeyModifiers::CONTROL);
-    let had_child = had_open_dependent(state, &state.playlist_nav);
-    if let Some(mut actions) = handle_browse_nav_keys(key, &mut state.playlist_nav) {
-        if (is_up_down || is_letter_jump) && had_child {
-            note_motion_for_lazy_art(state);
-            let mut drill = drill_actions_for_focused_playlist_item(state, true);
-            actions.append(&mut drill);
-            return actions;
-        }
-        if is_up_down || is_letter_jump {
-            state.playlist_nav.truncate_right();
-        }
-        let art_batch = super::super::dispatch_miller::collect_viewport_art(state);
-        if !art_batch.is_empty() {
-            actions.push(SystemAction::LoadAlbumArt(art_batch).into());
-        }
-        return actions;
-    }
-
-    if key.code == KeyCode::Enter {
-        return drill_actions_for_focused_playlist_item(state, false);
-    }
-
     vec![]
 }
 
@@ -1634,16 +1324,8 @@ pub(super) fn handle_playlist_browse_keys(
 fn intercept_play_row(
     key: event::KeyEvent,
     nav: &mut crate::app::state::BrowseNavigationState,
-    regions: Option<&crate::app::presentation::MillerRegions>,
+    max_scroll: Option<usize>,
 ) -> Option<Vec<Action>> {
-    let max_scroll = regions
-        .and_then(|regions| {
-            regions
-                .columns
-                .iter()
-                .find(|r| r.col_idx == nav.focused_column)
-        })
-        .and_then(|r| r.details_max_scroll);
     let col = nav.focused_mut()?;
     use crate::app::state::ColumnHeaderSelection as Header;
     if let Some(lines) = col.detail_lines() {
@@ -1785,35 +1467,6 @@ pub fn handle_browse_nav_keys(
 
         // Pane traversal is handled before item navigation.
         // (Artists → Playlists → Genres → Folders → Now Playing)
-
-        // Alphabet jumping in current column
-        // Plain letter: jump to first item starting with that letter
-        // Shift+letter: jump to first item where first char matches current item's first char
-        //               AND second char matches the pressed letter
-        KeyCode::Char(c)
-            if c.is_ascii_alphabetic() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            use crate::app::handlers::helpers::sort_letter;
-            if let Some(col) = nav.focused_mut() {
-                let second = key.modifiers.contains(KeyModifiers::SHIFT);
-                let anchor = if second {
-                    col.selected_item()
-                        .and_then(|item| sort_letter(item.title(), 0))
-                } else {
-                    None
-                };
-                if let Some(index) = col.items.iter().position(|item| {
-                    (!second
-                        || anchor.is_some_and(|first| sort_letter(item.title(), 0) == Some(first)))
-                        && sort_letter(item.title(), usize::from(second))
-                            .is_some_and(|letter| letter.eq_ignore_ascii_case(&c))
-                }) {
-                    col.selected_index = index;
-                }
-            }
-            nav.truncate_right();
-            Some(vec![])
-        }
 
         // Not handled by common navigation
         _ => None,

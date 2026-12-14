@@ -79,6 +79,8 @@ pub struct Song {
     pub album_id: Option<String>,
     pub artist: Option<String>,
     pub artist_id: Option<String>,
+    #[serde(default)]
+    pub album_artists: Vec<NamedCredit>,
     pub album_artist: Option<String>,
     pub display_album_artist: Option<String>,
     pub cover_art: Option<String>,

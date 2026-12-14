@@ -1,9 +1,9 @@
 //! Read-only, bounded production-server check. --add explicitly saves an account;
 //! otherwise uses saved credentials. Never starts scans or modifies server metadata.
 use anyhow::{Context, Result};
+use presa::navidrome::{Client, Source};
 use serde_json::Value;
 use std::{collections::BTreeSet, io::BufRead, time::Duration};
-use textamp::navidrome::{Client, Source};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,7 +14,7 @@ async fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut config = textamp::config::load_config()?;
+    let mut config = presa::config::load_config()?;
     let add = args.first().is_some_and(|s| s == "--add");
     let mut source = if add {
         anyhow::ensure!(args.len() >= 3, "Usage: --add URL USERNAME [--audio]");
@@ -46,11 +46,11 @@ async fn run() -> Result<()> {
         eprintln!("Password on stdin (disable terminal echo before running):");
         let mut line = zeroize::Zeroizing::new(String::new());
         std::io::stdin().lock().read_line(&mut line)?;
-        textamp::util::SecretString::from(line.trim_end_matches(['\r', '\n']))
+        presa::util::SecretString::from(line.trim_end_matches(['\r', '\n']))
     } else {
-        let secret = textamp::library::credentials::load_source("navidrome", &source.id)?
+        let secret = presa::library::credentials::load_source("navidrome", &source.id)?
             .context("Saved password missing")?;
-        textamp::util::SecretString::from(secret.as_str())
+        presa::util::SecretString::from(secret.as_str())
     };
     let client = Client::new(&source, password.clone(), None)?;
     let ping = client.call("ping", &[]).await?;
@@ -61,15 +61,15 @@ async fn run() -> Result<()> {
     source.libraries = client.folders().await?;
     println!("PASS: {} music libraries", source.libraries.len());
     if add {
-        textamp::library::credentials::save_source("navidrome", &source.id, password)?;
+        presa::library::credentials::save_source("navidrome", &source.id, password)?;
         config.navidrome_sources.retain(|s| s.id != source.id);
         config.navidrome_sources.push(source.clone());
-        config.default_navidrome = Some(textamp::navidrome::Selection {
+        config.default_navidrome = Some(presa::navidrome::Selection {
             source_id: source.id.clone(),
             folder: None,
         });
         config.default_folder_source = None;
-        textamp::config::save_config(&config)?;
+        presa::config::save_config(&config)?;
         println!("PASS: account saved with private credentials; other sources preserved");
     }
     let extensions = client.call("getOpenSubsonicExtensions", &[]).await?;
@@ -80,8 +80,8 @@ async fn run() -> Result<()> {
             &[("type", "alphabeticalByName".into()), ("size", "50".into())],
         )
         .await?;
-    let albums: Vec<textamp::navidrome::Album> =
-        textamp::navidrome::array(&response["albumList2"], "album")?;
+    let albums: Vec<presa::navidrome::Album> =
+        presa::navidrome::array(&response["albumList2"], "album")?;
     println!("PASS: {} sampled albums", albums.len());
     let raw_albums = response["albumList2"]["album"]
         .as_array()
@@ -117,7 +117,7 @@ async fn run() -> Result<()> {
     }
     let genres_response = client.call("getGenres", &[]).await?;
     let genres: Vec<serde_json::Value> =
-        textamp::navidrome::array(&genres_response["genres"], "genre")?;
+        presa::navidrome::array(&genres_response["genres"], "genre")?;
     println!("PASS: {} server genres", genres.len());
     let folded: BTreeSet<_> = genres
         .iter()
@@ -162,8 +162,8 @@ async fn run() -> Result<()> {
             ],
         )
         .await?;
-    let songs: Vec<textamp::navidrome::Song> =
-        textamp::navidrome::array(&results["searchResult3"], "song")?;
+    let songs: Vec<presa::navidrome::Song> =
+        presa::navidrome::array(&results["searchResult3"], "song")?;
     println!("PASS: search ({} tracks)", songs.len());
     if args.iter().any(|s| s == "--sonic" || s == "--sonic-id") {
         let sonic_id = args
@@ -184,7 +184,7 @@ async fn run() -> Result<()> {
         {
             Ok(response) => {
                 let matches: Vec<serde_json::Value> =
-                    textamp::navidrome::array(&response, "sonicMatch")?;
+                    presa::navidrome::array(&response, "sonicMatch")?;
                 println!("Sonic probe: {} matches through Navidrome", matches.len());
                 if let Some(end) = matches
                     .iter()
@@ -201,7 +201,7 @@ async fn run() -> Result<()> {
                             ],
                         )
                         .await?;
-                    let path: Vec<Value> = textamp::navidrome::array(&path, "sonicMatch")?;
+                    let path: Vec<Value> = presa::navidrome::array(&path, "sonicMatch")?;
                     anyhow::ensure!(
                         path.len() <= 5
                             && path.first().is_some_and(|p| p["entry"]["id"] == sonic_id)
@@ -266,11 +266,11 @@ async fn run() -> Result<()> {
                 ],
             )
             .await?;
-        let matches: Vec<textamp::navidrome::Album> =
-            textamp::navidrome::array(&result["albumList2"], "album")?;
+        let matches: Vec<presa::navidrome::Album> =
+            presa::navidrome::array(&result["albumList2"], "album")?;
         println!(
             "PASS: genre {} ({} sampled albums)",
-            textamp::util::sanitize_display_text(genre),
+            presa::util::sanitize_display_text(genre),
             matches.len()
         );
     }
@@ -292,7 +292,7 @@ async fn run() -> Result<()> {
         );
     }
     if args.iter().any(|s| s == "--audio") {
-        let mut player = textamp::audio::AudioPlayer::new()?;
+        let mut player = presa::audio::AudioPlayer::new()?;
         player.set_volume(0.0);
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
         player.play_url_with_headers(
@@ -341,11 +341,11 @@ async fn run() -> Result<()> {
 async fn check_catalog(
     source: Source,
     client: Client,
-    mut config: textamp::config::Config,
+    mut config: presa::config::Config,
     server_genres: &[serde_json::Value],
 ) -> Result<()> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use textamp::app::{
+    use presa::app::{
         AppState,
         action::*,
         dispatch::{dispatch_action, handle_core_event},
@@ -353,16 +353,19 @@ async fn check_catalog(
         state::{BrowseCategory, BrowseItem, RefreshCategory, View},
     };
     let mut state = AppState::new();
-    state.active_library = Some(format!("navidrome:{}:all", source.id));
+    state.active_library = Some(source.library_key());
     state.sources.active = ActiveSource::Navidrome(Box::new(Session {
         source,
         client,
         extensions: Default::default(),
     }));
     state.view = View::Browse;
-    state.artwork.default_visible = false;
+    // This probe exercises metadata navigation without fetching covers for those columns.
+    for key in ["type:albums", "type:artist-details", "type:album-details"] {
+        state.artwork.column_visibility.insert(key.into(), false);
+    }
 
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, mut rx) = tokio::sync::mpsc::channel(100);
     println!("Loading full catalog through the application (bounded metadata requests only)…");
     let started = std::time::Instant::now();
@@ -444,7 +447,7 @@ async fn check_catalog(
         .context("No multi-genre album")?;
     let album_key = multi_album.rating_key.clone();
     let secondary_genre = multi_album.genre[1].tag.clone();
-    for action in textamp::app::handlers::key_input::handle_key(
+    for action in presa::app::handlers::key_input::handle_key(
         KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         &mut state,
         &config,
@@ -506,7 +509,7 @@ async fn check_catalog(
     );
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40))?;
     terminal.draw(|frame| {
-        textamp::ui::render(frame, &state);
+        presa::ui::render(frame, &state);
     })?;
     println!(
         "PASS: real Ctrl+G, secondary genre → album → {} ordered tracks, and headless rendering",

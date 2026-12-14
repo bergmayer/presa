@@ -209,7 +209,7 @@ pub(super) async fn import(
         );
     for listen in listens {
         // A listen may be submitted once to each current library. A receipt from
-        // another Textamp library on the same player must not suppress it.
+        // another Presa library on the same player must not suppress it.
         let mut receipt_hash = md5::Context::new();
         receipt_hash.consume(receipt_source.as_bytes());
         receipt_hash.consume([0]);

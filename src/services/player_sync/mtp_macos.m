@@ -173,7 +173,7 @@ static id execute(ICCameraDevice *device, NSDictionary *command) {
     }];
 }
 @end
-int textamp_mtp_worker(uint32_t location) {
+int presa_mtp_worker(uint32_t location) {
     @autoreleasepool {
         ICDeviceBrowser *browser = [ICDeviceBrowser new];
         MTPWorker *worker = [MTPWorker new];

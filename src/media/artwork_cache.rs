@@ -50,7 +50,7 @@ impl ArtworkCache {
 
     /// Open the cache belonging to an exact library identity.
     pub fn for_library(library_key: &str) -> Self {
-        let root = get_artwork_cache_dir().unwrap_or_else(|| PathBuf::from("/tmp/textamp_images"));
+        let root = get_artwork_cache_dir().unwrap_or_else(|| PathBuf::from("/tmp/presa_images"));
         Self::new(root.join("by-library").join(Self::hash(library_key)))
     }
 
@@ -101,10 +101,10 @@ impl ArtworkCache {
             .ok()
             .and_then(|mtime| mtime.elapsed().ok());
         if ttl_secs > 0 && age.is_some_and(|age| age.as_secs() > ttl_secs) {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if std::fs::remove_file(&path).is_ok() {
-                state.bytes = None;
-            }
+            // Replacement may already have changed the path since this file was opened.
+            return None;
+        }
+        if metadata.len() > 16 * 1024 * 1024 {
             return None;
         }
         let mut data = Vec::with_capacity(metadata.len().try_into().ok()?);
@@ -432,31 +432,13 @@ impl ArtworkCache {
 
 impl Default for ArtworkCache {
     fn default() -> Self {
-        Self::new(get_artwork_cache_dir().unwrap_or_else(|| PathBuf::from("/tmp/textamp_images")))
+        Self::new(get_artwork_cache_dir().unwrap_or_else(|| PathBuf::from("/tmp/presa_images")))
     }
 }
 
 /// Get the artwork cache directory path.
 fn get_artwork_cache_dir() -> Option<PathBuf> {
-    // Check XDG env var first
-    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg_cache).join("textamp/images"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        dirs::home_dir().map(|h| h.join(".cache/textamp/images"))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        dirs::cache_dir().map(|p| p.join("textamp/images"))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        dirs::cache_dir().map(|p| p.join("textamp/images"))
-    }
+    crate::util::paths::get_cache_dir("presa").map(|dir| dir.join("images"))
 }
 
 #[cfg(test)]
@@ -571,7 +553,7 @@ mod tests {
 
     #[test]
     fn clearing_artwork_fences_old_writers_and_preserves_other_libraries() {
-        let root = std::env::temp_dir().join(format!("textamp-art-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("presa-art-{}", uuid::Uuid::new_v4()));
         let first = ArtworkCache::new(root.join("first"));
         let pending = first.clone();
         let second = ArtworkCache::new(root.join("second"));

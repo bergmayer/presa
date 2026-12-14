@@ -12,6 +12,8 @@ pub enum ColumnControl {
     Next,
     Play,
     Add,
+    FavoriteAlbum,
+    RemoveAlbumDownload,
     DownloadAlbum,
     PlaylistEdit,
     SavePlaylist,
@@ -42,6 +44,14 @@ pub(crate) fn artist_mix(
             title: artist.artist_name.clone(),
         },
     ))
+}
+
+pub(crate) fn album_favorite(state: &AppState, key: &str) -> Option<bool> {
+    use super::sources::navidrome::commands::{FavoriteItem, favorite_status};
+    if state.downloads.is_offline() || state.sources.nav_tasks.contains_key("metadata-write") {
+        return None;
+    }
+    favorite_status(state, &FavoriteItem::Album(key.to_owned()))
 }
 
 /// Controls available for a column, in visual order.
@@ -79,7 +89,20 @@ pub fn controls(state: &AppState, index: usize) -> Vec<ColumnControl> {
             result.push(ColumnControl::SavePlaylist);
         }
         if column.has_album_details() {
-            result.push(ColumnControl::DownloadAlbum);
+            if let Some(PlayAllRow::Album { rating_key, .. }) = &column.play_all_row {
+                result.push(ColumnControl::FavoriteAlbum);
+                let tracks = column
+                    .compilation_tracks
+                    .as_deref()
+                    .unwrap_or(&column.tracks);
+                result.push(
+                    if super::downloads::album_download_complete(state, rating_key, tracks) {
+                        ColumnControl::RemoveAlbumDownload
+                    } else {
+                        ColumnControl::DownloadAlbum
+                    },
+                );
+            }
             result.push(ColumnControl::Details);
         }
         if state.column_options_type(index).is_some() {
@@ -168,7 +191,9 @@ pub fn activate(
         ColumnControl::SavePlaylist => {
             vec![super::sources::audiomuse::Command::PromptSavePlaylist.into()]
         }
-        ColumnControl::DownloadAlbum => {
+        ColumnControl::FavoriteAlbum
+        | ColumnControl::RemoveAlbumDownload
+        | ColumnControl::DownloadAlbum => {
             let Some(PlayAllRow::Album { rating_key, .. }) = state
                 .browse_nav()
                 .and_then(|nav| nav.columns.get(index))
@@ -176,6 +201,32 @@ pub fn activate(
             else {
                 return vec![];
             };
+            if control == ColumnControl::FavoriteAlbum {
+                return album_favorite(state, rating_key)
+                    .map(|starred| {
+                        super::sources::navidrome::NavAction::Command(
+                            super::sources::navidrome::commands::Command::StarAlbum {
+                                key: rating_key.clone(),
+                                starred: !starred,
+                            },
+                        )
+                        .into()
+                    })
+                    .into_iter()
+                    .collect();
+            }
+            if control == ColumnControl::RemoveAlbumDownload {
+                state.popups.set_confirm_dialog(Some(ConfirmDialog {
+                    title: "Remove Download".into(),
+                    message: "Remove the downloaded copy of this album?".into(),
+                    selected_yes: false,
+                    on_confirm: ConfirmAction::RemoveAlbumDownload {
+                        generation: state.library_generation,
+                        key: rating_key.clone(),
+                    },
+                }));
+                return vec![];
+            }
             vec![super::downloads::Command::Album(rating_key.clone()).into()]
         }
         ColumnControl::ArtistBio => state
@@ -225,7 +276,7 @@ pub fn activate(
                 .map(|c| c.actions.as_ref().clone())
                 .unwrap_or_default()
         }
-        ColumnControl::Options => super::view_options::open_for_input(state),
+        ColumnControl::Options => super::view_options::open_for_input(),
         ColumnControl::Close => {
             state.tui_column_header = None;
             crate::app::browse_drill::close_browse_column_at(state, index);
@@ -239,8 +290,7 @@ pub fn activate(
             let Some(row) = column.play_all_row.as_ref() else {
                 return vec![];
             };
-            let controls =
-                super::playback_controls::for_column(row, column);
+            let controls = super::playback_controls::for_column(row, column);
             let selected = if control == ColumnControl::Add {
                 2
             } else if next {

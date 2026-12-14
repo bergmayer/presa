@@ -1,14 +1,14 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::action::{DataAction, QueueAction, RadioAction, SearchAction};
-use textamp::app::handlers::{key_input, mouse_input};
-use textamp::app::sources::{
+use presa::app::action::{DataAction, QueueAction, RadioAction, SearchAction};
+use presa::app::handlers::{key_input, mouse_input};
+use presa::app::sources::{
     self, ActiveSource, LibraryChoice, SourceAction, manager, navidrome::Session, sonic,
 };
-use textamp::app::state::{SettingsFocus, SettingsSection, View};
-use textamp::app::{Action, AppState};
-use textamp::config::Config;
-use textamp::navidrome::{Client, Source};
+use presa::app::state::{SettingsFocus, SettingsSection, View};
+use presa::app::{Action, AppState};
+use presa::config::Config;
+use presa::navidrome::{Client, Source};
+use ratatui::{Terminal, backend::TestBackend};
 
 fn source() -> Source {
     Source {
@@ -44,21 +44,21 @@ fn single_folder_migration_preserves_disabled_sonic_and_default_selection() {
         serde_json::to_string(&("navidrome", "nav", "http://127.0.0.1:1", "fixture", "one"))
             .unwrap();
     let mut source = source();
-    source.libraries.push(textamp::navidrome::MusicFolder {
+    source.libraries.push(presa::navidrome::MusicFolder {
         id: "one".into(),
         name: "Music Library".into(),
     });
     let mut config = Config {
         navidrome_sources: vec![source.clone()],
         sonic_disabled_libraries: [legacy_key].into(),
-        default_navidrome: Some(textamp::navidrome::Selection {
+        default_navidrome: Some(presa::navidrome::Selection {
             source_id: source.id.clone(),
             folder: Some("one".into()),
         }),
         ..Default::default()
     };
-    assert!(textamp::config::canonicalize_navidrome(&mut config).unwrap());
-    assert!(!textamp::config::canonicalize_navidrome(&mut config).unwrap());
+    assert!(presa::config::canonicalize_navidrome(&mut config).unwrap());
+    assert!(!presa::config::canonicalize_navidrome(&mut config).unwrap());
     assert_eq!(
         config.default_navidrome.as_ref().unwrap().folder.as_deref(),
         None
@@ -80,7 +80,7 @@ fn last_selected_folder_preserves_analysis_connection_and_credentials_across_res
     source.id = uuid::Uuid::new_v4().to_string();
     source.libraries = ["a", "b"]
         .into_iter()
-        .map(|s| textamp::navidrome::MusicFolder {
+        .map(|s| presa::navidrome::MusicFolder {
             id: s.into(),
             name: s.into(),
         })
@@ -97,7 +97,7 @@ fn last_selected_folder_preserves_analysis_connection_and_credentials_across_res
     };
     let mut config = Config {
         navidrome_sources: vec![source.clone()],
-        default_navidrome: Some(textamp::navidrome::Selection {
+        default_navidrome: Some(presa::navidrome::Selection {
             source_id: source.id.clone(),
             folder: Some("b".into()),
         }),
@@ -107,25 +107,25 @@ fn last_selected_folder_preserves_analysis_connection_and_credentials_across_res
         let key = key(Some(id));
         config.audiomuse_connections.insert(
             key.clone(),
-            textamp::audiomuse::Connection {
+            presa::audiomuse::Connection {
                 url: source.url.clone(),
                 username: "fixture".into(),
                 server: id.into(),
             },
         );
-        textamp::library::credentials::save_source("audiomuse", &key, id.into()).unwrap();
+        presa::library::credentials::save_source("audiomuse", &key, id.into()).unwrap();
     }
     let before = config.clone();
-    assert!(textamp::config::canonicalize_navidrome(&mut config).unwrap());
+    assert!(presa::config::canonicalize_navidrome(&mut config).unwrap());
     // Replaying the old config models an interrupted save after the credential move.
     let mut retry = before;
-    assert!(textamp::config::canonicalize_navidrome(&mut retry).unwrap());
-    assert!(!textamp::config::canonicalize_navidrome(&mut retry).unwrap());
+    assert!(presa::config::canonicalize_navidrome(&mut retry).unwrap());
+    assert!(!presa::config::canonicalize_navidrome(&mut retry).unwrap());
     let account = key(None);
     assert_eq!(retry.audiomuse_connections.len(), 1);
     assert_eq!(retry.audiomuse_connections[&account].server, "b");
     assert_eq!(
-        textamp::library::credentials::load_source("audiomuse", &account)
+        presa::library::credentials::load_source("audiomuse", &account)
             .unwrap()
             .unwrap()
             .as_str(),
@@ -133,7 +133,7 @@ fn last_selected_folder_preserves_analysis_connection_and_credentials_across_res
     );
     for id in ["a", "b"] {
         assert!(
-            textamp::library::credentials::load_source("audiomuse", &key(Some(id)))
+            presa::library::credentials::load_source("audiomuse", &key(Some(id)))
                 .unwrap()
                 .is_none()
         );
@@ -143,7 +143,7 @@ fn last_selected_folder_preserves_analysis_connection_and_credentials_across_res
 fn load_stations(state: &mut AppState) {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     sources::navidrome::intercept(
-        &textamp::app::action::BrowseAction::LoadStations.into(),
+        &presa::app::action::BrowseAction::LoadStations.into(),
         state,
         &tx,
     );
@@ -181,7 +181,7 @@ fn preferences_survive_config_round_trip_and_are_library_scoped() {
 async fn disabled_commands_neither_start_requests_nor_change_the_queue() {
     let (mut state, choice) = nav_state(None);
     disable(&mut state, &choice);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     for action in [
@@ -200,7 +200,7 @@ async fn disabled_commands_neither_start_requests_nor_change_the_queue() {
         RadioAction::StartSonicRadio(Box::default()).into(),
         QueueAction::RemixStretch.into(),
     ] {
-        textamp::app::dispatch::dispatch_action(
+        presa::app::dispatch::dispatch_action(
             action,
             &mut state,
             &mut audio,
@@ -228,8 +228,8 @@ fn disabled_sonic_tools_cannot_run_and_sonic_stations_are_hidden() {
     let (mut state, choice) = nav_state(None);
     state.view = View::Queue;
     // The stations under test require a catalog with enough playable artists.
-    use textamp::library::models::{Album, Track};
-    use textamp::services::radio::{Availability, MIN_RANDOM_ARTIST_TRACKS, MIN_STATION_ARTISTS};
+    use presa::library::models::{Album, Track};
+    use presa::services::radio::{Availability, MIN_RANDOM_ARTIST_TRACKS, MIN_STATION_ARTISTS};
     let albums: Vec<_> = (0..MIN_STATION_ARTISTS)
         .map(|i| Album {
             rating_key: format!("album-{i}"),
@@ -278,8 +278,8 @@ fn disabled_sonic_tools_cannot_run_and_sonic_stations_are_hidden() {
             .flat_map(|c| c.stations())
             .any(sonic::station_requires_sonic)
     );
-    let entries = textamp::app::command_palette::materialize_entries(&state);
-    use textamp::app::state::PaletteCommandKind;
+    let entries = presa::app::command_palette::materialize_entries(&state);
+    use presa::app::state::PaletteCommandKind;
     let disabled: Vec<_> = entries
         .into_iter()
         .filter(|entry| {
@@ -293,11 +293,11 @@ fn disabled_sonic_tools_cannot_run_and_sonic_stations_are_hidden() {
         .collect();
     assert!(!disabled.is_empty());
     for entry in disabled {
-        assert!(textamp::app::command_catalog::disabled_reason(&state, &entry.command).is_some());
-        assert!(textamp::app::command_palette::run(entry.command, &mut state).is_empty());
+        assert!(presa::app::command_catalog::disabled_reason(&state, &entry.command).is_some());
+        assert!(presa::app::command_palette::run(entry.command, &mut state).is_empty());
     }
     let contexts =
-        textamp::app::track_context::track_context_entries(&state, &Default::default(), false);
+        presa::app::track_context::track_context_entries(&state, &Default::default(), false);
     assert!(
         !contexts
             .iter()
@@ -319,25 +319,25 @@ fn settings_checkbox_uses_the_highlighted_library_and_is_not_on_accounts_or_fold
     state.view = View::Settings;
     state.settings_state.section = SettingsSection::Libraries;
     state.settings_state.focus = SettingsFocus::Content;
-    let choice = textamp::app::sources::choices(&state)[state.popups.library_picker_index].clone();
-    textamp::app::sources::options::open(choice, &mut state);
-    if let Some(textamp::app::sources::dialogs::Dialog::Library(options)) =
+    let choice = presa::app::sources::choices(&state)[state.popups.library_picker_index].clone();
+    presa::app::sources::options::open(choice, &mut state);
+    if let Some(presa::app::sources::dialogs::Dialog::Library(options)) =
         state.popups.library_dialog_mut()
     {
-        options.set_page(textamp::app::sources::options::OptionsPage::Analysis);
+        options.set_page(presa::app::sources::options::OptionsPage::Analysis);
     }
     let option_index = match state.popups.library_dialog() {
-        Some(textamp::app::sources::dialogs::Dialog::Library(options)) => options
+        Some(presa::app::sources::dialogs::Dialog::Library(options)) => options
             .items(&state)
             .iter()
-            .position(|(action, _)| *action == textamp::app::sources::options::OptionAction::Sonic)
+            .position(|(action, _)| *action == presa::app::sources::options::OptionAction::Sonic)
             .unwrap(),
         _ => panic!("Expected library options"),
     };
     let mut terminal = Terminal::new(TestBackend::new(130, 35)).unwrap();
     let mut feedback = None;
     terminal
-        .draw(|f| feedback = Some(textamp::ui::render(f, &state)))
+        .draw(|f| feedback = Some(presa::ui::render(f, &state)))
         .unwrap();
     state.hit_regions = feedback.unwrap().hit_regions;
     let rect = state.hit_regions.library_dialog[option_index];
@@ -366,21 +366,21 @@ fn settings_checkbox_uses_the_highlighted_library_and_is_not_on_accounts_or_fold
         keys.as_slice(),
         [Action::Source(SourceAction::ToggleSonic(_))]
     ));
-    state.popups.library_picker_index = textamp::app::sources::choices(&state).len() - 1;
+    state.popups.library_picker_index = presa::app::sources::choices(&state).len() - 1;
     terminal
         .draw(|f| {
             assert!(
-                textamp::ui::render(f, &state)
+                presa::ui::render(f, &state)
                     .hit_regions
                     .library_dialog
                     .is_empty()
             )
         })
         .unwrap();
-    let folder = LibraryChoice::Folder(textamp::library::FolderSource {
+    let folder = LibraryChoice::Folder(presa::library::FolderSource {
         id: "folder".into(),
         name: "Folder".into(),
-        location: textamp::library::FolderLocation::Local {
+        location: presa::library::FolderLocation::Local {
             path: "/fixture".into(),
         },
     });
@@ -392,7 +392,7 @@ fn settings_checkbox_uses_the_highlighted_library_and_is_not_on_accounts_or_fold
 #[tokio::test]
 async fn disabling_cancels_work_without_stopping_current_music() {
     let (mut state, choice) = nav_state(None);
-    let track = textamp::library::models::Track {
+    let track = presa::library::models::Track {
         rating_key: "current".into(),
         ..Default::default()
     };
@@ -402,7 +402,7 @@ async fn disabling_cancels_work_without_stopping_current_music() {
     state
         .sources
         .nav_tasks
-        .insert("remix", (1, textamp::app::tasks::TaskLease::new(&task)));
+        .insert("remix", (1, presa::app::tasks::TaskLease::new(&task)));
     let epoch = state.radio_generation;
     disable(&mut state, &choice);
     sonic::cancel_pending(&mut state);
@@ -412,28 +412,25 @@ async fn disabling_cancels_work_without_stopping_current_music() {
     // A queue undo may restore an old sonic station after the preference changed.
     state.radio.tracks = state.queue.tracks.clone();
     state.radio.track_index = Some(0);
-    state.radio.active_station = Some(textamp::app::state::ActiveStation {
-        source: textamp::library::models::RadioSource::Station("nav-radio/sonic".into()),
+    state.radio.active_station = Some(presa::app::state::ActiveStation {
+        source: presa::library::models::RadioSource::Station("nav-radio/sonic".into()),
         title: "Sonic Mix".into(),
     });
-    state.playback_mode = textamp::app::state::PlaybackMode::Radio;
+    state.playback_mode = presa::app::state::PlaybackMode::Radio;
     assert!(sonic::radio_blocked(&state));
     sonic::reconcile(&mut state);
-    assert_eq!(
-        state.playback_mode,
-        textamp::app::state::PlaybackMode::Queue
-    );
+    assert_eq!(state.playback_mode, presa::app::state::PlaybackMode::Queue);
     assert_eq!(state.current_track().unwrap().rating_key, "current");
 }
 
 #[tokio::test]
 async fn journey_preview_preserves_queue_until_play_and_cancel_rejects_completion() {
-    use textamp::app::{action::SettingsAction, dispatch::dispatch_action, state::JourneyStage};
-    use textamp::library::models::Track;
+    use presa::app::{action::SettingsAction, dispatch::dispatch_action, state::JourneyStage};
+    use presa::library::models::Track;
     for desktop in [false, true] {
         let (mut state, _) = nav_state(None);
         state.desktop_frontend = desktop;
-        let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+        let mut audio = presa::audio::AudioPlayer::new_without_audio();
         let mut config = Config::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(32);
         let original = Track {
@@ -553,17 +550,17 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
     let (mut state, _) = nav_state(None);
     state.library.artists = std::sync::Arc::new(
         (0..75)
-            .map(|index| textamp::library::models::Artist {
+            .map(|index| presa::library::models::Artist {
                 rating_key: format!("artist-{index}"),
                 title: format!("Artist {index}"),
                 ..Default::default()
             })
             .collect(),
     );
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let mut config = Config::default();
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SearchAction::OpenArtistRadioPicker.into(),
         &mut state,
         &mut audio,
@@ -583,7 +580,7 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
     );
     for index in 0..12 {
         state.popups.artist_radio_picker_mut().unwrap().item_index = index;
-        textamp::app::dispatch::dispatch_action(
+        presa::app::dispatch::dispatch_action(
             SearchAction::ArtistRadioPickerToggleArtist.into(),
             &mut state,
             &mut audio,
@@ -606,7 +603,7 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
     assert!(state.radio_task.is_none());
     assert!(state.queue.tracks.is_empty());
     state.popups.artist_radio_picker_mut().unwrap().item_index = 0;
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SearchAction::ArtistRadioPickerToggleArtist.into(),
         &mut state,
         &mut audio,
@@ -624,9 +621,9 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
             .len(),
         11
     );
-    let press = |state: &mut textamp::app::AppState, code| {
+    let press = |state: &mut presa::app::AppState, code| {
         use crossterm::event::{KeyEvent, KeyModifiers};
-        textamp::app::handlers::key_input::handle_key(
+        presa::app::handlers::key_input::handle_key(
             KeyEvent::new(code, KeyModifiers::NONE),
             state,
             &config,
@@ -636,7 +633,7 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
     assert!(press(&mut state, KeyCode::Right).is_empty());
     assert!(matches!(
         press(&mut state, KeyCode::Enter).as_slice(),
-        [textamp::app::Action::Search(
+        [presa::app::Action::Search(
             SearchAction::ArtistRadioPickerLaunch
         )]
     ));
@@ -644,12 +641,12 @@ async fn artist_radio_is_one_explicit_chooser_without_automatic_playback() {
 
 #[tokio::test]
 async fn endpoint_search_edits_invalidate_only_the_edited_selection_without_playing() {
-    use textamp::app::state::AdventureStep;
+    use presa::app::state::AdventureStep;
     let (mut state, _) = nav_state(None);
     let mut config = Config::default();
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SearchAction::OpenAdventureLauncher.into(),
         &mut state,
         &mut audio,
@@ -658,12 +655,12 @@ async fn endpoint_search_edits_invalidate_only_the_edited_selection_without_play
     )
     .await
     .unwrap();
-    let start = textamp::library::models::Track {
+    let start = presa::library::models::Track {
         rating_key: "start".into(),
         title: "Start".into(),
         ..Default::default()
     };
-    let end = textamp::library::models::Track {
+    let end = presa::library::models::Track {
         rating_key: "end".into(),
         title: "End".into(),
         ..Default::default()
@@ -671,7 +668,7 @@ async fn endpoint_search_edits_invalidate_only_the_edited_selection_without_play
     let launcher = state.popups.adventure_launcher_mut().unwrap();
     launcher.start_track = Some(start);
     launcher.end_track = Some(end);
-    textamp::app::dispatch::dispatch_action(
+    presa::app::dispatch::dispatch_action(
         SearchAction::AdventureLauncherSetEndpointQuery {
             step: AdventureStep::FindEndTrack,
             query: "New endpoint".into(),
@@ -690,7 +687,7 @@ async fn endpoint_search_edits_invalidate_only_the_edited_selection_without_play
     assert_eq!(launcher.query, "New endpoint");
     assert!(matches!(
         launcher.stage,
-        textamp::app::state::JourneyStage::Choosing
+        presa::app::state::JourneyStage::Choosing
     ));
     assert!(state.queue.tracks.is_empty());
 }

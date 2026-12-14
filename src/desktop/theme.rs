@@ -1,4 +1,4 @@
-//! Translate every Textamp palette into Kit's shared semantic control tokens.
+//! Translate every Presa palette into Kit's shared semantic control tokens.
 use crate::app::theme::ThemeName;
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
 use gpui_kit::{App, Hsla, Window, black, rgb, white};
@@ -20,10 +20,8 @@ pub(super) fn aluminum_surface() -> gpui_kit::Img {
     static MATERIAL: LazyLock<Arc<Image>> = LazyLock::new(|| {
         Arc::new(Image::from_bytes(
             ImageFormat::Png,
-            include_bytes!(
-                "../../ios/Textamp/Assets.xcassets/BrushedAluminum.imageset/aluminum.png"
-            )
-            .to_vec(),
+            include_bytes!("../../ios/Presa/Assets.xcassets/BrushedAluminum.imageset/aluminum.png")
+                .to_vec(),
         ))
     });
     img(MATERIAL.clone())
@@ -66,6 +64,13 @@ pub(super) fn aluminum_frame(content: gpui_kit::AnyElement) -> gpui_kit::AnyElem
 pub(super) const COLUMN_HEADER_HEIGHT: gpui_kit::Pixels = gpui_kit::px(36.);
 pub(super) const COLUMN_HEADER_FONT_SIZE: gpui_kit::Pixels = gpui_kit::px(12.);
 pub(super) const COLUMN_HEADER_LINE_HEIGHT: gpui_kit::Pixels = gpui_kit::px(16.);
+
+pub(super) fn column_header_background(cx: &App) -> Hsla {
+    use gpui_kit::component::ActiveTheme;
+    cx.theme()
+        .background
+        .blend(cx.theme().foreground.opacity(0.16))
+}
 
 pub(super) fn library_row_background(
     name: ThemeName,
@@ -285,13 +290,13 @@ fn system_colors(dark: bool) -> ThemeColor {
     let c = {
         let mut c = c;
         unsafe extern "C" {
-            fn textamp_system_theme_colors(rgba: *mut f32) -> u32;
+            fn presa_system_theme_colors(rgba: *mut f32) -> u32;
         }
         let mut rgba = [0_f32; 56];
         // # Safety
         // AppKit runs on the app thread. The function writes at most 14 RGBA
         // colors into this 56-float buffer and retains no pointer.
-        if unsafe { textamp_system_theme_colors(rgba.as_mut_ptr()) } == 14 {
+        if unsafe { presa_system_theme_colors(rgba.as_mut_ptr()) } == 14 {
             let color = |index: usize| {
                 gpui_kit::Rgba {
                     r: rgba[index * 4],

@@ -1,7 +1,7 @@
-use textamp::app::AppState;
-use textamp::app::action::SearchAction;
-use textamp::app::handlers::dispatch_search;
-use textamp::app::state::{RefreshCategory, SearchTab, View};
+use presa::app::AppState;
+use presa::app::action::SearchAction;
+use presa::app::handlers::dispatch_search;
+use presa::app::state::{RefreshCategory, View};
 
 use tokio::sync::mpsc;
 mod common;
@@ -9,13 +9,13 @@ mod common;
 #[tokio::test]
 async fn search_and_reopened_adventure_use_current_cached_tracks() {
     let mut state = common::navidrome_state();
-    state.library.all_tracks = std::sync::Arc::new(vec![textamp::library::models::Track {
+    state.library.all_tracks = std::sync::Arc::new(vec![presa::library::models::Track {
         rating_key: "fixture".into(),
         title: "Music".into(),
         ..Default::default()
     }]);
     let (tx, mut rx) = mpsc::channel(8);
-    state.search.tab = SearchTab::Tracks;
+
     state.search.query = "music".into();
     dispatch_search::dispatch(&tx, SearchAction::ExecuteLocalSearch, &mut state).unwrap();
     assert_eq!(state.search.results.as_ref().unwrap().tracks.len(), 1);
@@ -25,8 +25,24 @@ async fn search_and_reopened_adventure_use_current_cached_tracks() {
 
     for query in ["music", "no match"] {
         dispatch_search::dispatch(&tx, SearchAction::OpenAdventureLauncher, &mut state).unwrap();
-        state.popups.adventure_launcher_mut().unwrap().query = query.into();
-        dispatch_search::dispatch(&tx, SearchAction::AdventureLauncherSearch, &mut state).unwrap();
+        dispatch_search::dispatch(
+            &tx,
+            SearchAction::AdventureLauncherSetQuery(query.into()),
+            &mut state,
+        )
+        .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let actions = presa::app::dispatch::handle_core_event(event, &mut state, &tx);
+        let mut audio = presa::audio::AudioPlayer::new_without_audio();
+        let mut config = presa::config::Config::default();
+        for action in actions {
+            presa::app::dispatch::dispatch_action(action, &mut state, &mut audio, &mut config, &tx)
+                .await
+                .unwrap();
+        }
         let launcher = state.popups.adventure_launcher().unwrap();
         assert!(!launcher.loading);
         assert_eq!(
@@ -58,7 +74,7 @@ fn principal_views_render_at_small_and_normal_terminal_sizes() {
             state.view = view;
             terminal
                 .draw(|frame| {
-                    let _ = textamp::ui::render(frame, &state);
+                    let _ = presa::ui::render(frame, &state);
                 })
                 .unwrap();
         }
@@ -67,7 +83,7 @@ fn principal_views_render_at_small_and_normal_terminal_sizes() {
 
 #[tokio::test]
 async fn absent_audio_device_returns_failure_without_starting_playback() {
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let (tx, _rx) = mpsc::channel(1);
     let error = audio
         .play_url("http://127.0.0.1:1/audio", tx, reqwest::Client::new())
@@ -87,7 +103,7 @@ async fn changing_library_cancels_owned_work_and_discards_old_progress() {
     state
         .sources
         .nav_tasks
-        .insert("remix", (1, textamp::app::tasks::TaskLease::new(&task)));
+        .insert("remix", (1, presa::app::tasks::TaskLease::new(&task)));
     state.advance_library_generation();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(state.cache_mgmt.background_refresh.is_empty());
@@ -95,19 +111,19 @@ async fn changing_library_cancels_owned_work_and_discards_old_progress() {
 
 #[tokio::test]
 async fn queue_edit_progress_lasts_for_the_task_lease() {
-    let mut state = textamp::app::AppState::new();
+    let mut state = presa::app::AppState::new();
     let task = tokio::spawn(std::future::pending::<()>());
     state
         .sources
         .nav_tasks
-        .insert("remix", (1, textamp::app::tasks::TaskLease::new(&task)));
+        .insert("remix", (1, presa::app::tasks::TaskLease::new(&task)));
     state.set_status("A short-lived message".into());
     assert_eq!(state.operation_progress(), Some("Generating queue edit…"));
     let notification = state.current_notification().unwrap();
     assert_eq!(notification.message, "Generating queue edit…");
     assert!(matches!(
         notification.notification_type,
-        textamp::app::state::NotificationType::Ongoing
+        presa::app::state::NotificationType::Ongoing
     ));
     state.sources.nav_tasks.remove("remix");
     assert_eq!(state.operation_progress(), None);

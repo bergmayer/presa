@@ -1,11 +1,11 @@
 mod common;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend};
-use textamp::app::{
+use presa::app::{
     AppState,
     handlers::mouse_input,
     state::{BrowseColumn, BrowseItem, Focus},
 };
+use ratatui::{Terminal, backend::TestBackend};
 
 fn fixture() -> AppState {
     let mut state = AppState::new();
@@ -37,6 +37,16 @@ fn fixture() -> AppState {
     state.artist_nav.focused_column = 1;
     state
 }
+fn open_options(state: &mut AppState, actions: Vec<presa::app::Action>) {
+    use presa::app::{Action, action::SearchAction, handlers::dispatch_search};
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Search(SearchAction::OpenSortPopup)]
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    dispatch_search::dispatch(&tx, SearchAction::OpenSortPopup, state).unwrap();
+    assert!(!state.palette.open);
+}
 #[test]
 fn view_options_header_targets_clicked_column_without_sorting_or_playing() {
     let mut state = fixture();
@@ -45,7 +55,7 @@ fn view_options_header_targets_clicked_column_without_sorting_or_playing() {
     state.terminal_height = 40;
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let regions = state.hit_regions.miller_columns.clone().unwrap();
     for region in &regions.columns {
@@ -66,66 +76,61 @@ fn view_options_header_targets_clicked_column_without_sorting_or_playing() {
             },
             &mut state,
         );
-        assert!(actions.is_empty());
-        assert!(state.palette.open);
-        assert_eq!(state.palette.path, ["View", "View Options"]);
+        open_options(&mut state, actions);
+        assert_eq!(state.popups.sort().unwrap().column_idx, region.col_idx);
         assert_eq!(state.artist_nav.focused_column, region.col_idx);
         assert_eq!(state.artist_nav.columns.len(), 2);
         assert!(state.queue.tracks.is_empty());
-        let grid = textamp::app::state::PaletteCommandKind::SetAlbumLayout(true);
-        assert!(state.palette.matches.iter().any(|&i| matches!(
-            state.palette.entries[i].command,
-            textamp::app::state::PaletteCommandKind::SetAlbumLayout(true)
-        )));
-        assert!(textamp::app::command_catalog::disabled_reason(&state, &grid).is_none());
-        assert!(state.popups.sort().is_none());
-        state.palette.open = false;
+        state.popups.set_sort(None);
     }
 }
 
 #[test]
 fn view_options_shortcuts_open_the_album_layout_choices() {
     use crossterm::event::{KeyCode, KeyEvent};
-    use textamp::app::{command_palette, handlers::key_input, state::PaletteCommandKind};
+    use presa::app::{
+        Action, action::SettingsAction, handlers::key_input, state::SortPopupOption, view_options,
+    };
     let mut state = fixture();
     for (code, modifiers) in [
         (KeyCode::F(6), KeyModifiers::NONE),
         (KeyCode::Char('v'), KeyModifiers::CONTROL),
     ] {
-        key_input::handle_key(
+        let actions = key_input::handle_key(
             KeyEvent::new(code, modifiers),
             &mut state,
             &Default::default(),
         );
-        assert_eq!(state.palette.path, ["View", "View Options"]);
-        let choices = &state.palette.matches;
-        assert!(choices.iter().any(|&i| matches!(
-            state.palette.entries[i].command,
-            PaletteCommandKind::SetAlbumLayout(true)
-        ) && state.palette.entries[i].hint == "✓"));
-        state.palette.selected = choices
+        open_options(&mut state, actions);
+        let popup = state.popups.sort().unwrap();
+        assert_eq!(popup.column_idx, 1);
+        let choices = view_options::choices(&state, popup);
+        assert!(
+            choices
+                .iter()
+                .any(|c| c.id == SortPopupOption::AlbumGrid && c.checked)
+        );
+        let list = choices
             .iter()
-            .position(|&i| {
-                matches!(
-                    state.palette.entries[i].command,
-                    PaletteCommandKind::SetAlbumLayout(false)
-                )
-            })
+            .position(|c| c.id == SortPopupOption::AlbumList && !c.checked)
             .unwrap();
+        state.popups.sort_mut().unwrap().selected_index = list;
+        let actions = key_input::handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &Default::default(),
+        );
         assert!(matches!(
-            command_palette::handle_key(
-                &mut state,
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-            ),
-            command_palette::PaletteOutcome::Execute(PaletteCommandKind::SetAlbumLayout(false))
+            actions.as_slice(),
+            [Action::Settings(SettingsAction::SetAlbumGrid(false))]
         ));
-        state.palette.open = false;
+        state.popups.set_sort(None);
     }
 }
 
 #[test]
 fn options_eligibility_matches_tracks_and_non_sortable_columns() {
-    use textamp::app::state::SortColumnType;
+    use presa::app::state::SortColumnType;
     let mut state = fixture();
     state.artist_nav.columns = vec![BrowseColumn::new(
         "genres",
@@ -149,7 +154,7 @@ fn options_eligibility_matches_tracks_and_non_sortable_columns() {
             duration_ms: 60_000,
             track_number: Some(1),
         }],
-        vec![textamp::library::models::Track {
+        vec![presa::library::models::Track {
             rating_key: "track".into(),
             title: "Track".into(),
             ..Default::default()
@@ -166,7 +171,7 @@ fn album_track_header_omits_sort_control() {
     let mut state = fixture();
     let tracks: Vec<_> = ["First", "Second"]
         .into_iter()
-        .map(|title| textamp::library::models::Track {
+        .map(|title| presa::library::models::Track {
             rating_key: title.into(),
             title: title.into(),
             ..Default::default()
@@ -174,7 +179,7 @@ fn album_track_header_omits_sort_control() {
         .collect();
     let mut album =
         BrowseColumn::new_with_tracks("Album", BrowseItem::from_tracks(&tracks), tracks);
-    album.play_all_row = Some(textamp::app::state::PlayAllRow::Album {
+    album.play_all_row = Some(presa::app::state::PlayAllRow::Album {
         rating_key: "album".into(),
         title: "Album".into(),
     });
@@ -184,7 +189,7 @@ fn album_track_header_omits_sort_control() {
     state.terminal_height = 30;
     Terminal::new(TestBackend::new(100, 30))
         .unwrap()
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let regions = state.hit_regions.miller_columns.unwrap();
     assert_eq!(regions.columns.len(), 1);
@@ -193,7 +198,7 @@ fn album_track_header_omits_sort_control() {
 
 #[test]
 fn artist_mix_header_targets_the_artist_shown_in_that_column() {
-    use textamp::app::{
+    use presa::app::{
         Action, action::RadioAction, column_controls::ColumnControl, state::ArtistInfoDetails,
     };
     let mut state = fixture();
@@ -206,11 +211,9 @@ fn artist_mix_header_targets_the_artist_shown_in_that_column() {
         task: None,
         image_index: 0,
     });
-    assert!(
-        !textamp::app::column_controls::controls(&state, 1).contains(&ColumnControl::ArtistMix)
-    );
+    assert!(!presa::app::column_controls::controls(&state, 1).contains(&ColumnControl::ArtistMix));
     let albums: Vec<_> = (0..20)
-        .map(|i| textamp::library::models::Album {
+        .map(|i| presa::library::models::Album {
             rating_key: format!("album-{i}"),
             parent_rating_key: Some(format!("artist-{i}")),
             ..Default::default()
@@ -218,19 +221,19 @@ fn artist_mix_header_targets_the_artist_shown_in_that_column() {
         .collect();
     let tracks: Vec<_> = albums
         .iter()
-        .map(|album| textamp::library::models::Track {
+        .map(|album| presa::library::models::Track {
             rating_key: format!("track-{}", album.rating_key),
             parent_rating_key: Some(album.rating_key.clone()),
             ..Default::default()
         })
         .collect();
     state.library.radio_availability =
-        textamp::services::radio::Availability::build(&tracks, &albums).into();
+        presa::services::radio::Availability::build(&tracks, &albums).into();
     state.terminal_width = 120;
     state.terminal_height = 40;
     Terminal::new(TestBackend::new(120, 40))
         .unwrap()
-        .draw(|frame| state.apply_render_feedback(textamp::ui::render(frame, &state)))
+        .draw(|frame| state.apply_render_feedback(presa::ui::render(frame, &state)))
         .unwrap();
     let column = &state.hit_regions.miller_columns.as_ref().unwrap().columns[1];
     let (button, _) = column

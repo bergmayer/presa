@@ -1,19 +1,19 @@
+use presa::app::action::{FolderAction, SettingsAction};
+use presa::app::dispatch::{dispatch_action, handle_core_event};
+use presa::app::sources::{self, ActiveSource};
+use presa::app::state::{BrowseCategory, View};
+use presa::app::{AppState, Event};
+use presa::audio::AudioPlayer;
+use presa::config::Config;
+use presa::library::{FolderEntry, FolderLocation, FolderSource, cache::Store};
 use std::time::Duration;
-use textamp::app::action::{FolderAction, SettingsAction};
-use textamp::app::dispatch::{dispatch_action, handle_core_event};
-use textamp::app::sources::{self, ActiveSource};
-use textamp::app::state::{BrowseCategory, View};
-use textamp::app::{AppState, Event};
-use textamp::audio::AudioPlayer;
-use textamp::config::Config;
-use textamp::library::{FolderEntry, FolderLocation, FolderSource, cache::Store};
 
 use tokio::sync::mpsc;
 
 #[test]
 fn settings_have_one_library_account_home_and_cache_controls_for_each_provider() {
+    use presa::app::state::{SettingsFocus, SettingsSection};
     use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::state::{SettingsFocus, SettingsSection};
     assert_eq!(SettingsSection::default(), SettingsSection::Libraries);
     assert_eq!(SettingsSection::all().len(), 3);
     for (index, section) in SettingsSection::all().iter().enumerate() {
@@ -27,8 +27,8 @@ fn settings_have_one_library_account_home_and_cache_controls_for_each_provider()
         state.view = View::Settings;
         state.settings_state.section = SettingsSection::Libraries;
         state.settings_state.focus = SettingsFocus::Content;
-        textamp::app::sources::options::open(
-            textamp::app::sources::LibraryChoice::Folder(FolderSource {
+        presa::app::sources::options::open(
+            presa::app::sources::LibraryChoice::Folder(FolderSource {
                 id: "fixture".into(),
                 name: "Fixture".into(),
                 location: FolderLocation::Local {
@@ -40,20 +40,20 @@ fn settings_have_one_library_account_home_and_cache_controls_for_each_provider()
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains("Clear downloaded artwork"));
-        if let Some(textamp::app::sources::dialogs::Dialog::Library(options)) =
+        if let Some(presa::app::sources::dialogs::Dialog::Library(options)) =
             state.popups.library_dialog_mut()
         {
-            options.set_page(textamp::app::sources::options::OptionsPage::Cache);
+            options.set_page(presa::app::sources::options::OptionsPage::Cache);
         }
         terminal
             .draw(|frame| {
-                textamp::ui::render(frame, &state);
+                presa::ui::render(frame, &state);
             })
             .unwrap();
         let storage: String = terminal
@@ -206,7 +206,7 @@ async fn root_f5_forces_a_read_and_successful_empty_refresh_replaces_cache() {
 
     let mut audio = AudioPlayer::new_without_audio();
     let (tx, mut rx) = mpsc::channel(16);
-    let actions = textamp::app::handlers::key_input::handle_key(
+    let actions = presa::app::handlers::key_input::handle_key(
         crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::F(5),
             crossterm::event::KeyModifiers::NONE,
@@ -240,7 +240,7 @@ async fn root_f5_forces_a_read_and_successful_empty_refresh_replaces_cache() {
             .value
             .is_empty()
     );
-    let choice = textamp::app::sources::LibraryChoice::Folder(state.sources.folders[0].clone());
+    let choice = presa::app::sources::LibraryChoice::Folder(state.sources.folders[0].clone());
     dispatch_action(
         SettingsAction::ClearSourceCache(choice).into(),
         &mut state,
@@ -268,16 +268,16 @@ async fn root_f5_forces_a_read_and_successful_empty_refresh_replaces_cache() {
 }
 
 #[test]
-fn cache_settings_are_available_for_folder_sources_without_plex_login() {
+fn cache_settings_are_available_for_folder_sources() {
+    use presa::app::state::{SettingsFocus, SettingsSection};
     use ratatui::{Terminal, backend::TestBackend};
-    use textamp::app::state::{SettingsFocus, SettingsSection};
     let mut state = AppState::new();
     state.view = View::Settings;
     state.sources.active = ActiveSource::Folder("local".into());
     state.settings_state.section = SettingsSection::Libraries;
     state.settings_state.focus = SettingsFocus::Content;
     state.settings_state.cache_entries = vec![(
-        textamp::app::sources::LibraryChoice::Folder(FolderSource {
+        presa::app::sources::LibraryChoice::Folder(FolderSource {
             id: "local".into(),
             name: "My music".into(),
             location: FolderLocation::Local {
@@ -286,17 +286,14 @@ fn cache_settings_are_available_for_folder_sources_without_plex_login() {
         }),
         Ok(2048),
     )];
-    textamp::app::sources::options::open(
-        state.settings_state.cache_entries[0].0.clone(),
-        &mut state,
-    );
+    presa::app::sources::options::open(state.settings_state.cache_entries[0].0.clone(), &mut state);
     if let Some(sources::dialogs::Dialog::Library(options)) = state.popups.library_dialog_mut() {
         options.set_page(sources::options::OptionsPage::Cache);
     }
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     terminal
         .draw(|frame| {
-            textamp::ui::render(frame, &state);
+            presa::ui::render(frame, &state);
         })
         .unwrap();
     let text: String = terminal
@@ -309,7 +306,7 @@ fn cache_settings_are_available_for_folder_sources_without_plex_login() {
     assert!(text.contains("Clear metadata cache…"));
     assert!(text.contains("My music"));
     assert!(!text.contains("signed out"));
-    let actions = textamp::app::handlers::key_input::handle_key(
+    let actions = presa::app::handlers::key_input::handle_key(
         crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::F(5),
             crossterm::event::KeyModifiers::NONE,
@@ -319,7 +316,7 @@ fn cache_settings_are_available_for_folder_sources_without_plex_login() {
     );
     assert!(matches!(
         actions.as_slice(),
-        [textamp::app::Action::Settings(
+        [presa::app::Action::Settings(
             SettingsAction::RescanSourceCache(_)
         )]
     ));
@@ -327,7 +324,7 @@ fn cache_settings_are_available_for_folder_sources_without_plex_login() {
 
 #[tokio::test]
 async fn cache_sizes_are_request_scoped_and_clear_confirmation_names_the_library() {
-    use textamp::app::{
+    use presa::app::{
         action::SettingsAction,
         state::{ConfirmAction, SettingsFocus, SettingsSection},
     };
@@ -336,7 +333,7 @@ async fn cache_sizes_are_request_scoped_and_clear_confirmation_names_the_library
     state.settings_state.section = SettingsSection::Libraries;
     state.settings_state.focus = SettingsFocus::Content;
     state.settings_state.cache_request = 2;
-    let choice = textamp::app::sources::LibraryChoice::Folder(FolderSource {
+    let choice = presa::app::sources::LibraryChoice::Folder(FolderSource {
         id: "fixture-target".into(),
         name: "Target library".into(),
         location: FolderLocation::Local {
@@ -344,10 +341,10 @@ async fn cache_sizes_are_request_scoped_and_clear_confirmation_names_the_library
         },
     });
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let mut audio = textamp::audio::AudioPlayer::new_without_audio();
+    let mut audio = presa::audio::AudioPlayer::new_without_audio();
     let mut config = Config::default();
     for request in [1, 2] {
-        textamp::app::dispatch::dispatch_action(
+        presa::app::dispatch::dispatch_action(
             SettingsAction::CacheSizes {
                 catalog_sync_times: Default::default(),
                 request,
@@ -367,14 +364,14 @@ async fn cache_sizes_are_request_scoped_and_clear_confirmation_names_the_library
             if request == 2 { 1 } else { 0 }
         );
     }
-    use textamp::app::sources::{
+    use presa::app::sources::{
         dialogs::Dialog,
         options::{OptionAction, Options},
     };
     let mut options = Options {
         choice,
         selected: 0,
-        page: textamp::app::sources::options::OptionsPage::Cache,
+        page: presa::app::sources::options::OptionsPage::Cache,
         scroll_pin: None,
     };
     options.selected = options
@@ -385,10 +382,10 @@ async fn cache_sizes_are_request_scoped_and_clear_confirmation_names_the_library
     state
         .popups
         .set_library_dialog(Some(Dialog::Library(options)));
-    textamp::app::sources::options::activate(&mut state);
+    presa::app::sources::options::activate(&mut state);
     let dialog = state.popups.confirm_dialog().unwrap();
     assert!(!dialog.selected_yes);
     assert!(
-        matches!(&dialog.on_confirm, ConfirmAction::ClearSourceCache(textamp::app::sources::LibraryChoice::Folder(s)) if s.id == "fixture-target")
+        matches!(&dialog.on_confirm, ConfirmAction::ClearSourceCache(presa::app::sources::LibraryChoice::Folder(s)) if s.id == "fixture-target")
     );
 }

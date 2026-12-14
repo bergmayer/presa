@@ -27,8 +27,7 @@ pub fn dispatch(
             if state.playback_mode == crate::app::state::PlaybackMode::Radio {
                 state.queue.tracks = state.radio.tracks.clone();
                 state.queue.index = state.radio.track_index;
-                state.queue.original.clear();
-                state.queue.sort_mode = crate::app::state::QueueSortMode::QueueOrder;
+                state.queue.shuffle = crate::app::state::QueueShuffle::Original;
                 state.set_playback_mode(crate::app::state::PlaybackMode::Queue);
                 state.radio.clear();
                 state.set_status("Station stopped. Queued tracks will keep playing.".into());

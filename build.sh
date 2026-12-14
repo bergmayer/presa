@@ -1,13 +1,13 @@
 #!/bin/bash
-# Build script for textamp (macOS and Linux).
+# Build script for presa (macOS and Linux).
 # Usage: ./build.sh [--makepackage | --clean | --help]
 
 set -e
 
-PKG_NAME="textamp"
+PKG_NAME="presa"
 PKG_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-PKG_DESC="A terminal music player with built-in AirPlay"
-PKG_LICENSE="GPL-3.0-only"
+PKG_DESC=$(awk -F'"' '/^description =/ {print $2; exit}' Cargo.toml)
+PKG_LICENSE=$(awk -F'"' '/^license =/ {print $2; exit}' Cargo.toml)
 PKG_AUTHOR="John Bergmayer"
 PKG_MAINTAINER="John Bergmayer"
 BINARY="target/release/$PKG_NAME"
@@ -15,7 +15,7 @@ BINARY="target/release/$PKG_NAME"
 print_usage() {
     echo "Usage: ./build.sh [OPTIONS]"
     echo ""
-    echo "Builds the textamp binary."
+    echo "Builds the presa binary."
     echo ""
     echo "Options:"
     echo "  --makepackage       Build and create platform-native package"
@@ -47,6 +47,14 @@ detect_linux_distro() {
     fi
 }
 
+source_archive() {
+    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+        echo "Create source packages from a clean release checkout." >&2
+        return 1
+    fi
+    git archive --format=tar.gz --output="$1" HEAD
+}
+
 build_binary() {
     if ! command -v cargo &>/dev/null; then
         echo "Error: cargo is not installed."
@@ -55,7 +63,7 @@ build_binary() {
     fi
 
     echo "Building $PKG_NAME $PKG_VERSION (release)..."
-    cargo build --release --bin textamp
+    cargo build --release --bin presa
 
     echo ""
     echo "Build complete!"
@@ -86,17 +94,17 @@ make_homebrew_formula() {
     echo "Creating Homebrew formula..."
     mkdir -p dist/homebrew
     local tarball="dist/homebrew/${PKG_NAME}-${PKG_VERSION}.tar.gz"
-    tar czf "$tarball" --exclude='target' --exclude='dist' --exclude='.git' --exclude='.DS_Store' .
+    source_archive "$tarball"
     local tarball_path
     tarball_path="$(cd "$(dirname "$tarball")" && pwd)/$(basename "$tarball")"
     local sha256
     sha256=$(shasum -a 256 "$tarball" | awk '{print $1}')
 
     cat > dist/homebrew/${PKG_NAME}.rb <<FORMULA
-class Textamp < Formula
+class Presa < Formula
   desc "$PKG_DESC"
-  homepage "https://github.com/bergmayer/textamp"
-  url "https://github.com/bergmayer/textamp/releases/download/v$PKG_VERSION/${PKG_NAME}-${PKG_VERSION}.tar.gz"
+  homepage "https://github.com/bergmayer/presa"
+  url "https://github.com/bergmayer/presa/releases/download/v$PKG_VERSION/${PKG_NAME}-${PKG_VERSION}.tar.gz"
   sha256 "$sha256"
   license "$PKG_LICENSE"
   version "$PKG_VERSION"
@@ -104,10 +112,9 @@ class Textamp < Formula
   depends_on "rust" => :build
 
   def install
-    system "cargo", "build", "--release", "--bin", "textamp"
+    system "cargo", "build", "--release", "--bin", "presa"
     bin.install "target/release/$PKG_NAME"
     doc.install "LICENSE"
-    doc.install "vendor/airplay"
     doc.install "config.example.toml"
   end
 
@@ -129,8 +136,7 @@ make_arch_package() {
     echo "Creating Arch Linux package..."
     local build_dir="dist/arch"
     mkdir -p "$build_dir"
-    tar czf "$build_dir/${PKG_NAME}-${PKG_VERSION}.tar.gz" \
-        --exclude='target' --exclude='dist' --exclude='.git' --exclude='.DS_Store' .
+    source_archive "$build_dir/${PKG_NAME}-${PKG_VERSION}.tar.gz"
 
     cat > "$build_dir/PKGBUILD" <<'PKGBUILD_HEADER'
 # Maintainer: John Bergmayer
@@ -150,7 +156,7 @@ sha256sums=('SKIP')
 
 build() {
     cd "\$srcdir"
-    cargo build --release --bin textamp
+    cargo build --release --bin presa
 }
 
 package() {
@@ -220,7 +226,7 @@ Version:        $PKG_VERSION
 Release:        1%{?dist}
 Summary:        $PKG_DESC
 License:        $PKG_LICENSE
-URL:            https://github.com/bergmayer/textamp
+URL:            https://github.com/bergmayer/presa
 Requires:       alsa-lib
 
 %description

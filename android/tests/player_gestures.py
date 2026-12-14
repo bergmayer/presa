@@ -32,9 +32,9 @@ def wait_for(label):
 
 if shell("getprop", "ro.kernel.qemu").strip() != "1":
     raise SystemExit("Use a fixture emulator.")
-dump_path = f"/data/local/tmp/textamp-{uuid.uuid4().hex}.xml"
+dump_path = f"/data/local/tmp/presa-{uuid.uuid4().hex}.xml"
 atexit.register(shell, "rm", "-f", dump_path)
-shell("am", "start", "-W", "-n", "org.textamp.mobile/.PhoneActivity")
+shell("am", "start", "-W", "-n", "org.textamp.mobile/org.presa.mobile.PhoneActivity")
 a, b, c, d = wait_for("Next Track")
 x, y = a // 2, (b + d) // 2
 shell("input", "swipe", x, y, x, y // 2, 380)

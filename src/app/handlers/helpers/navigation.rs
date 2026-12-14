@@ -1,163 +1,43 @@
 //! List navigation, scrolling, pagination, and filter selection.
 
 use crate::app::AppState;
-use crate::app::state::{Focus, RightPanelMode, View};
+use crate::app::state::{Focus, View};
 
 /// Calculate the scroll offset to keep the selected item centered.
 pub fn calc_scroll_offset(selected: usize, viewport_height: usize, total_items: usize) -> usize {
-    if total_items == 0 || viewport_height == 0 {
-        return 0;
-    }
-    let half_height = viewport_height / 2;
-    if selected < half_height {
-        0
-    } else if selected + half_height >= total_items {
-        total_items.saturating_sub(viewport_height)
-    } else {
-        selected.saturating_sub(half_height)
-    }
+    crate::services::NavigationService::calc_scroll_offset(selected, viewport_height, total_items)
 }
 
-/// Adjust a list index by a delta (relative movement).
 pub fn adjust_list_index(state: &mut AppState, delta: isize) {
-    match state.view {
-        View::Browse => {
-            if state.focus == Focus::Left {
-                let len = state.category_len();
-                if len > 0 {
-                    let idx = state.category_index() as isize + delta;
-                    state.set_category_index(idx.clamp(0, len as isize - 1) as usize);
-                }
-            } else {
-                match state.library.right_panel_mode {
-                    RightPanelMode::ArtistAlbums => {
-                        let len = state.library.selected_artist_albums.len() + 1;
-                        if len > 0 {
-                            let idx = state.list_state.right_albums_index as isize + delta;
-                            state.list_state.right_albums_index =
-                                idx.clamp(0, len as isize - 1) as usize;
-                        }
-                    }
-                    RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => {
-                        let len = state.library.selected_album_tracks.len();
-                        if len > 0 {
-                            let idx = state.list_state.tracks_index as isize + delta;
-                            state.list_state.tracks_index = idx.clamp(0, len as isize - 1) as usize;
-                        }
-                    }
-                    RightPanelMode::CategoryAlbums => {
-                        let len = state.library.tag_albums.len();
-                        if len > 0 {
-                            let idx = state.library.tag_albums_index as isize + delta;
-                            state.library.tag_albums_index =
-                                idx.clamp(0, len as isize - 1) as usize;
-                        }
-                    }
-                    RightPanelMode::Empty => {}
-                }
-            }
-        }
-        View::NowPlaying => {
-            let len = state.queue.tracks.len();
-            if len > 0 {
-                let idx = state.list_state.queue_index as isize + delta;
-                state.list_state.queue_index = idx.clamp(0, len as isize - 1) as usize;
-            }
-        }
-        View::Similar => {
-            let len = match state.similar.mode {
-                crate::app::state::SimilarMode::Albums => state.similar.albums.len(),
-                crate::app::state::SimilarMode::Tracks => state.similar.tracks.len(),
-                crate::app::state::SimilarMode::Artists => state.similar.artists.len(),
-            };
-            if len > 0 {
-                let idx = state.list_state.similar_index as isize + delta;
-                state.list_state.similar_index = idx.clamp(0, len as isize - 1) as usize;
-            }
-        }
-        View::Related => {
-            let len = related_flat_count(&state.related.groups);
-            if len > 0 {
-                let idx = state.list_state.related_index as isize + delta;
-                state.list_state.related_index = idx.clamp(0, len as isize - 1) as usize;
-            }
-        }
-        View::Search => {
-            // Search results navigation handled in search key handler
-        }
-        _ => {}
-    }
+    update_list_index(state, |current, len| {
+        crate::services::NavigationService::adjust_index(current, delta, len)
+    });
 }
 
-/// Set a list index to an absolute position.
-pub fn set_list_index(state: &mut AppState, index: isize) {
+pub fn set_list_index(state: &mut AppState, target: isize) {
+    update_list_index(state, |_, len| {
+        crate::services::NavigationService::set_index(target, len)
+    });
+}
+
+fn update_list_index(state: &mut AppState, update: impl FnOnce(usize, usize) -> usize) {
     match state.view {
-        View::Browse => {
-            if state.focus == Focus::Left {
-                let len = state.category_len();
-                let idx = if index == isize::MAX {
-                    len.saturating_sub(1)
-                } else {
-                    (index as usize).min(len.saturating_sub(1))
-                };
-                state.set_category_index(idx);
-            } else {
-                match state.library.right_panel_mode {
-                    RightPanelMode::ArtistAlbums => {
-                        let len = state.library.selected_artist_albums.len() + 1;
-                        state.list_state.right_albums_index = if index == isize::MAX {
-                            len.saturating_sub(1)
-                        } else {
-                            (index as usize).min(len.saturating_sub(1))
-                        };
-                    }
-                    RightPanelMode::AlbumTracks | RightPanelMode::CategoryTracks => {
-                        let len = state.library.selected_album_tracks.len();
-                        state.list_state.tracks_index = if index == isize::MAX {
-                            len.saturating_sub(1)
-                        } else {
-                            (index as usize).min(len.saturating_sub(1))
-                        };
-                    }
-                    RightPanelMode::CategoryAlbums => {
-                        let len = state.library.tag_albums.len();
-                        state.library.tag_albums_index = if index == isize::MAX {
-                            len.saturating_sub(1)
-                        } else {
-                            (index as usize).min(len.saturating_sub(1))
-                        };
-                    }
-                    RightPanelMode::Empty => {}
-                }
-            }
+        View::Browse if state.focus == Focus::Left => {
+            state.set_category_index(update(state.category_index(), state.category_len()));
         }
         View::NowPlaying => {
-            let len = state.queue.tracks.len();
-            state.list_state.queue_index = if index == isize::MAX {
-                len.saturating_sub(1)
-            } else {
-                (index as usize).min(len.saturating_sub(1))
-            };
+            state.list_state.queue_index =
+                update(state.list_state.queue_index, state.playback_tracks().len());
         }
         View::Similar => {
-            let len = match state.similar.mode {
-                crate::app::state::SimilarMode::Albums => state.similar.albums.len(),
-                crate::app::state::SimilarMode::Tracks => state.similar.tracks.len(),
-                crate::app::state::SimilarMode::Artists => state.similar.artists.len(),
-            };
-            state.list_state.similar_index = if index == isize::MAX {
-                len.saturating_sub(1)
-            } else {
-                (index as usize).min(len.saturating_sub(1))
-            };
+            let len = state.similar.item_count();
+            state.list_state.similar_index = update(state.list_state.similar_index, len);
         }
         View::Related => {
-            let len = related_flat_count(&state.related.groups);
-            state.list_state.related_index = if index == isize::MAX {
-                len.saturating_sub(1)
-            } else {
-                (index as usize).min(len.saturating_sub(1))
-            };
+            state.list_state.related_index = update(
+                state.list_state.related_index,
+                related_flat_count(&state.related.groups),
+            );
         }
         _ => {}
     }
@@ -189,66 +69,11 @@ pub fn related_flat_resolve(
     None
 }
 
-/// Merge `new_items` into an already-sorted vec, maintaining sort order.
-///
-/// More efficient than extend + re-sort for appending small pages to large lists:
-/// O(m log m + n + m) vs O((n+m) log(n+m)), where n = existing, m = new items.
-/// Each sort key is computed exactly once.
-pub fn sorted_merge<T>(
-    existing: &mut Vec<T>,
-    mut new_items: Vec<T>,
-    key_fn: impl Fn(&T) -> String,
-) {
-    if new_items.is_empty() {
-        return;
-    }
-
-    // Sort the new page
-    new_items.sort_by_key(|a| key_fn(a));
-
-    // Pre-compute all sort keys (each computed once)
-    let old = std::mem::take(existing);
-    let old_keys: Vec<String> = old.iter().map(&key_fn).collect();
-    let new_keys: Vec<String> = new_items.iter().map(key_fn).collect();
-
-    // Merge both sorted sequences
-    *existing = Vec::with_capacity(old.len() + new_items.len());
-    let mut old_iter = old.into_iter().enumerate();
-    let mut new_iter = new_items.into_iter().enumerate();
-    let mut old_next = old_iter.next();
-    let mut new_next = new_iter.next();
-
-    loop {
-        match (&old_next, &new_next) {
-            (Some((oi, _)), Some((ni, _))) => {
-                if old_keys[*oi] <= new_keys[*ni] {
-                    existing.push(old_next.take().unwrap().1);
-                    old_next = old_iter.next();
-                } else {
-                    existing.push(new_next.take().unwrap().1);
-                    new_next = new_iter.next();
-                }
-            }
-            (Some(_), None) => {
-                existing.push(old_next.take().unwrap().1);
-                existing.extend(old_iter.map(|(_, item)| item));
-                break;
-            }
-            (None, Some(_)) => {
-                existing.push(new_next.take().unwrap().1);
-                existing.extend(new_iter.map(|(_, item)| item));
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::state::BrowseCategory;
-    use crate::app::state::{RelatedArtistGroup, RelatedSource, SimilarMode};
+    use crate::app::state::{RelatedArtistGroup, SimilarMode};
     use crate::library::models::{Album, Artist, Track};
 
     fn make_track(key: &str, title: &str) -> Track {
@@ -388,7 +213,7 @@ mod tests {
     // --- set_list_index tests ---
 
     #[test]
-    fn set_queue_index_absolute() {
+    fn set_list_index_routes_to_the_queue_and_clamps_to_its_ends() {
         let mut state = AppState::new();
         state.view = View::NowPlaying;
         state.queue.tracks = vec![
@@ -397,37 +222,10 @@ mod tests {
             make_track("3", "C"),
         ];
         state.list_state.queue_index = 0;
-
         set_list_index(&mut state, 2);
         assert_eq!(state.list_state.queue_index, 2);
-    }
-
-    #[test]
-    fn set_queue_index_max_jumps_to_end() {
-        let mut state = AppState::new();
-        state.view = View::NowPlaying;
-        state.queue.tracks = vec![
-            make_track("1", "A"),
-            make_track("2", "B"),
-            make_track("3", "C"),
-        ];
-        state.list_state.queue_index = 0;
-
         set_list_index(&mut state, isize::MAX);
         assert_eq!(state.list_state.queue_index, 2);
-    }
-
-    #[test]
-    fn set_queue_index_zero_jumps_to_start() {
-        let mut state = AppState::new();
-        state.view = View::NowPlaying;
-        state.queue.tracks = vec![
-            make_track("1", "A"),
-            make_track("2", "B"),
-            make_track("3", "C"),
-        ];
-        state.list_state.queue_index = 2;
-
         set_list_index(&mut state, 0);
         assert_eq!(state.list_state.queue_index, 0);
     }
@@ -439,12 +237,10 @@ mod tests {
             RelatedArtistGroup {
                 artist: make_artist("a1", "Artist 1"),
                 albums: vec![make_album("al1", "Album 1"), make_album("al2", "Album 2")],
-                source: RelatedSource::Navidrome,
             },
             RelatedArtistGroup {
                 artist: make_artist("a2", "Artist 2"),
                 albums: vec![make_album("al3", "Album 3")],
-                source: RelatedSource::Navidrome,
             },
         ]
     }
@@ -480,59 +276,5 @@ mod tests {
         let groups: Vec<RelatedArtistGroup> = vec![];
         assert_eq!(related_flat_count(&groups), 0);
         assert_eq!(related_flat_resolve(&groups, 0), None);
-    }
-
-    // --- calc_scroll_offset tests ---
-
-    #[test]
-    fn scroll_offset_near_top() {
-        assert_eq!(calc_scroll_offset(2, 20, 100), 0);
-    }
-
-    #[test]
-    fn scroll_offset_middle() {
-        // selected=50, viewport=20, half=10 → offset = 50 - 10 = 40
-        assert_eq!(calc_scroll_offset(50, 20, 100), 40);
-    }
-
-    #[test]
-    fn scroll_offset_near_bottom() {
-        // selected=95, viewport=20, half=10
-        // 95 + 10 >= 100, so offset = 100 - 20 = 80
-        assert_eq!(calc_scroll_offset(95, 20, 100), 80);
-    }
-
-    #[test]
-    fn scroll_offset_empty_or_zero() {
-        assert_eq!(calc_scroll_offset(0, 0, 0), 0);
-        assert_eq!(calc_scroll_offset(0, 20, 0), 0);
-        assert_eq!(calc_scroll_offset(5, 0, 100), 0);
-    }
-
-    // --- sorted_merge tests ---
-
-    #[test]
-    fn sorted_merge_basic() {
-        let mut existing = vec!["apple", "cherry", "elephant"];
-        let new_items = vec!["banana", "dog"];
-        sorted_merge(&mut existing, new_items, |s| s.to_string());
-        assert_eq!(
-            existing,
-            vec!["apple", "banana", "cherry", "dog", "elephant"]
-        );
-    }
-
-    #[test]
-    fn sorted_merge_empty_new() {
-        let mut existing = vec!["a", "b"];
-        sorted_merge(&mut existing, vec![], |s| s.to_string());
-        assert_eq!(existing, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn sorted_merge_empty_existing() {
-        let mut existing: Vec<&str> = vec![];
-        sorted_merge(&mut existing, vec!["x", "y"], |s| s.to_string());
-        assert_eq!(existing, vec!["x", "y"]);
     }
 }

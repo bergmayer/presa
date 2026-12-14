@@ -96,7 +96,6 @@ pub fn dispatch(
             if state.active_library.as_ref() != Some(&library_key) {
                 return Ok(follow_ups);
             }
-            set_tag_loading(state, section, false);
             match result {
                 Ok(items) => {
                     store_tag_list(state, section, items);
@@ -171,7 +170,7 @@ pub fn dispatch(
                 return Ok(follow_ups);
             }
             let list_empty = state.tag_list_for(section).is_empty();
-            if list_empty && !is_tag_loading(state, section) {
+            if list_empty {
                 follow_ups.push(BrowseAction::LoadTagList(section).into());
                 state.tag_nav.loading = true;
                 return Ok(follow_ups);
@@ -275,10 +274,6 @@ pub fn dispatch(
                 }
             }
         }
-        BrowseAction::CloseTrackDetails => {
-            state.sonic_details = None;
-            state.track_pane_open = false;
-        }
         BrowseAction::OpenInLibrary {
             artist_key,
             artist_name,
@@ -293,7 +288,6 @@ pub fn dispatch(
                         .library
                         .albums
                         .iter()
-                        .chain(&state.library.selected_artist_albums)
                         .chain(&state.library.tag_albums)
                         .find(|album| &album.rating_key == key)
                 })
@@ -357,7 +351,7 @@ pub fn dispatch(
             state.miller_scroll_manual = false;
             state.revealed_compilation_artist = (album_key.is_none()
                 && !state.show_compilation_only_artists
-                && state.library.compilations.artist_keys.contains(&artist_key))
+                && state.library.compilations.excluded_artist(&artist_key))
             .then(|| artist_key.clone());
             state.popups.close_all();
             state.palette.close();
@@ -447,7 +441,6 @@ pub fn dispatch(
                 );
             }
             if inspect_artist {
-                state.search.pending_track_key = None;
                 crate::app::library_details::wait_for_columns(
                     state,
                     Default::default(),
@@ -458,40 +451,6 @@ pub fn dispatch(
         _ => anyhow::bail!("Unsupported library operation reached shared handler"),
     }
     Ok(follow_ups)
-}
-
-fn set_tag_loading(state: &mut AppState, section: BrowseCategory, val: bool) {
-    match section {
-        BrowseCategory::AlbumGenres => state.library.album_genres_loading = val,
-        BrowseCategory::ArtistGenres => state.library.artist_genres_loading = val,
-        BrowseCategory::Moods => state.library.moods_loading = val,
-        BrowseCategory::Styles => state.library.styles_loading = val,
-        BrowseCategory::Decades => state.library.decades_loading = val,
-        BrowseCategory::Years => state.library.years_loading = val,
-        BrowseCategory::Collections => state.library.collections_loading = val,
-        BrowseCategory::Countries => state.library.countries_loading = val,
-        BrowseCategory::Labels => state.library.labels_loading = val,
-        BrowseCategory::Formats => state.library.formats_loading = val,
-        BrowseCategory::Studios => state.library.studios_loading = val,
-        _ => {}
-    }
-}
-
-fn is_tag_loading(state: &AppState, section: BrowseCategory) -> bool {
-    match section {
-        BrowseCategory::AlbumGenres => state.library.album_genres_loading,
-        BrowseCategory::ArtistGenres => state.library.artist_genres_loading,
-        BrowseCategory::Moods => state.library.moods_loading,
-        BrowseCategory::Styles => state.library.styles_loading,
-        BrowseCategory::Decades => state.library.decades_loading,
-        BrowseCategory::Years => state.library.years_loading,
-        BrowseCategory::Collections => state.library.collections_loading,
-        BrowseCategory::Countries => state.library.countries_loading,
-        BrowseCategory::Labels => state.library.labels_loading,
-        BrowseCategory::Formats => state.library.formats_loading,
-        BrowseCategory::Studios => state.library.studios_loading,
-        _ => false,
-    }
 }
 
 fn store_tag_list(

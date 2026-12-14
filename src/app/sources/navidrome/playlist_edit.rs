@@ -478,7 +478,7 @@ pub async fn save(
         Ok::<Vec<_>, anyhow::Error>(before.entry.into_iter().map(|song| song.id).collect())
     };
     let mut selection = None;
-    let mut conflict = false;
+    let mut conflict_snapshot = None;
     let order = match change {
         Change::Append(addition) => {
             let (mut order, added) = tokio::try_join!(read_order, addition.song_ids(&session))?;
@@ -494,9 +494,10 @@ pub async fn save(
             index,
             edit,
         } => {
-            let mut order = read_order.await?;
+            let before = read_complete(&session, &id).await?;
+            let mut order: Vec<_> = before.entry.iter().map(|song| song.id.clone()).collect();
             if order.iter().map(|song| session.key(song)).ne(expected) {
-                conflict = true;
+                conflict_snapshot = Some(before);
             } else {
                 anyhow::ensure!(
                     indices.contains(&index)
@@ -551,10 +552,15 @@ pub async fn save(
             order
         }
     };
-    let mut remote = read_complete(&session, &id).await.map_err(|e| {
-        anyhow::anyhow!("Could not verify playlist contents. Refresh before retrying: {e}")
-    })?;
-    conflict |= remote.entry.iter().map(|song| &song.id).ne(&order);
+    let (mut remote, conflict) = if let Some(before) = conflict_snapshot {
+        (before, true)
+    } else {
+        let verified = read_complete(&session, &id).await.map_err(|error| {
+            anyhow::anyhow!("Could not verify playlist contents. Refresh before retrying: {error}")
+        })?;
+        let conflict = verified.entry.iter().map(|song| &song.id).ne(&order);
+        (verified, conflict)
+    };
     let tracks = std::mem::take(&mut remote.entry)
         .into_iter()
         .map(|song| session.track(song))

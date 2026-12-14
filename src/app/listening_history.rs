@@ -97,7 +97,7 @@ impl Writer {
 }
 const LIMIT: usize = 512;
 fn directory() -> Result<std::path::PathBuf> {
-    crate::util::paths::get_data_dir("textamp").context("Missing listening history directory")
+    crate::util::paths::get_data_dir("presa").context("Missing listening history directory")
 }
 fn read(path: &Path) -> Result<Vec<Play>> {
     match fs::File::open(path) {

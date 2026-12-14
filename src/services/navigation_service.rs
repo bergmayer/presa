@@ -21,7 +21,7 @@ impl NavigationService {
     ///
     /// # Examples
     /// ```
-    /// use textamp::services::NavigationService;
+    /// use presa::services::NavigationService;
     ///
     /// // Move down in a list of 10 items
     /// assert_eq!(NavigationService::adjust_index(0, 1, 10), 1);
@@ -35,8 +35,7 @@ impl NavigationService {
         if len == 0 {
             return 0;
         }
-        let new_index = current as isize + delta;
-        new_index.clamp(0, len as isize - 1) as usize
+        current.saturating_add_signed(delta).min(len - 1)
     }
 
     /// Set index to a specific target value with bounds checking.
@@ -48,7 +47,7 @@ impl NavigationService {
     ///
     /// # Examples
     /// ```
-    /// use textamp::services::NavigationService;
+    /// use presa::services::NavigationService;
     ///
     /// // Jump to specific index
     /// assert_eq!(NavigationService::set_index(5, 10), 5);
@@ -65,7 +64,7 @@ impl NavigationService {
         if target == isize::MAX || target == -1 {
             len.saturating_sub(1)
         } else {
-            (target as usize).min(len.saturating_sub(1))
+            (target.max(0) as usize).min(len - 1)
         }
     }
 
@@ -76,7 +75,7 @@ impl NavigationService {
     ///
     /// # Examples
     /// ```
-    /// use textamp::services::NavigationService;
+    /// use presa::services::NavigationService;
     ///
     /// // At start of list, no scroll
     /// assert_eq!(NavigationService::calc_scroll_offset(0, 10, 100), 0);
@@ -91,15 +90,9 @@ impl NavigationService {
             return 0;
         }
 
-        let half_height = viewport_height / 2;
-
-        if selected < half_height {
-            0
-        } else if selected + half_height >= total {
-            total.saturating_sub(viewport_height)
-        } else {
-            selected.saturating_sub(half_height)
-        }
+        selected
+            .saturating_sub(viewport_height / 2)
+            .min(total.saturating_sub(viewport_height))
     }
 
     /// Find the index of the first item starting with a given letter.
@@ -108,7 +101,7 @@ impl NavigationService {
     ///
     /// # Examples
     /// ```
-    /// use textamp::services::NavigationService;
+    /// use presa::services::NavigationService;
     ///
     /// let items = vec!["Alice", "Bob", "The Beatles", "Charlie"];
     /// assert_eq!(NavigationService::jump_to_letter(&items, 'b', |s| s.to_string()), Some(1));
@@ -141,38 +134,18 @@ impl NavigationService {
             title
         }
     }
-
-    /// Page up/down navigation.
-    ///
-    /// Moves the selection by `page_size` items, respecting bounds.
-    ///
-    /// # Examples
-    /// ```
-    /// use textamp::services::NavigationService;
-    ///
-    /// // Page down
-    /// assert_eq!(NavigationService::page_navigate(0, 10, 100, true), 10);
-    /// // Page up
-    /// assert_eq!(NavigationService::page_navigate(50, 10, 100, false), 40);
-    /// // Don't go past end
-    /// assert_eq!(NavigationService::page_navigate(95, 10, 100, true), 99);
-    /// ```
-    #[inline]
-    pub fn page_navigate(current: usize, page_size: usize, total: usize, down: bool) -> usize {
-        if total == 0 {
-            return 0;
-        }
-        if down {
-            (current + page_size).min(total.saturating_sub(1))
-        } else {
-            current.saturating_sub(page_size)
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_and_extreme_navigation_inputs_stay_in_bounds() {
+        assert_eq!(NavigationService::set_index(-2, 4), 0);
+        assert_eq!(NavigationService::adjust_index(usize::MAX, 1, 4), 3);
+        assert_eq!(NavigationService::calc_scroll_offset(usize::MAX, 3, 6), 3);
+    }
 
     #[test]
     fn test_adjust_index_basic() {
@@ -254,13 +227,5 @@ mod tests {
             NavigationService::jump_to_letter(&items, 'b', |s| s.to_string()),
             Some(1)
         );
-    }
-
-    #[test]
-    fn test_page_navigate() {
-        assert_eq!(NavigationService::page_navigate(0, 10, 100, true), 10);
-        assert_eq!(NavigationService::page_navigate(50, 10, 100, false), 40);
-        assert_eq!(NavigationService::page_navigate(95, 10, 100, true), 99);
-        assert_eq!(NavigationService::page_navigate(5, 10, 100, false), 0);
     }
 }

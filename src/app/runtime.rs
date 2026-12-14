@@ -269,10 +269,9 @@ impl PlaybackClock {
             state.sources.next_waveform = crate::app::sources::NextWaveform::Idle;
         }
         if (state.playback_waveform_available || state.visualizers_available)
-            && (!state.downloads.is_offline()
-                || state
-                    .next_track()
-                    .is_some_and(|track| state.downloads.store.find(track).is_some()))
+            && (state
+                .next_track()
+                .is_some_and(|track| state.downloads.store.find(track).is_some()))
             && state.sources.active.navidrome().is_some()
             && matches!(
                 state.playback.status,
@@ -301,15 +300,8 @@ impl PlaybackClock {
                     phase: PlaybackPhase::Monitoring,
                 };
             }
-            if let Some(position) = audio.position() {
+            if let Some(position) = audio.confirmed_position() {
                 state.playback.position_ms = position.as_millis() as u64;
-            }
-            if state.consecutive_playback_errors > 0
-                && attempt
-                    .started
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-            {
-                state.consecutive_playback_errors = 0;
             }
             if attempt.phase == PlaybackPhase::Monitoring
                 && state.playback.auto_mix
@@ -337,7 +329,7 @@ impl PlaybackClock {
             {
                 attempt.phase = PlaybackPhase::Ended;
                 let pos = audio
-                    .position()
+                    .confirmed_position()
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(state.playback.position_ms);
                 let duration = state.playback.duration_ms;
@@ -537,6 +529,37 @@ mod tests {
         let mut audio = AudioPlayer::new_without_audio();
         let events = PlaybackClock::default().poll(&mut state, &mut audio);
         assert!(matches!(events.as_slice(), [Event::Tick]));
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_beyond_five_seconds_exhaust_the_retry_budget() {
+        let mut state = AppState::new();
+        let mut audio = AudioPlayer::new_without_audio();
+        let mut clock = PlaybackClock::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        for id in 1..=6 {
+            state.playback.status = PlayStatus::Playing;
+            state.playback.request_id = id;
+            state.playback.playback_started_at = Some(Instant::now() - Duration::from_secs(6));
+            clock.poll(&mut state, &mut audio);
+            let actions = crate::app::dispatch::handle_core_event(
+                PlaybackEvent::PlaybackError {
+                    playback_id: Some(id),
+                    message: "Transfer stalled".into(),
+                }
+                .into(),
+                &mut state,
+                &tx,
+            );
+            if id == 6 {
+                assert!(matches!(
+                    actions.as_slice(),
+                    [crate::app::Action::Playback(
+                        crate::app::action::PlaybackAction::Next
+                    )]
+                ));
+            }
+        }
     }
 
     #[test]

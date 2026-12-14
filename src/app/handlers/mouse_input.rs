@@ -8,7 +8,7 @@ use crate::app::command_palette;
 use crate::app::scrollbar::{calc_thumb, scroll_offset_from_y};
 use crate::app::state::{
     BrowseCategory, BrowseItem, BrowseNavigationState, PlaybackMode, ScrollbarDrag, ScrollbarView,
-    SearchTab, View,
+    View,
 };
 use crossterm::event::KeyModifiers;
 use ratatui::layout::Rect;
@@ -61,6 +61,7 @@ fn handle_filtered_column_click(
 /// Handle mouse events.
 pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -> Vec<Action> {
     if matches!(event.kind, MouseEventKind::Down(_)) {
+        state.scroll.artwork_slider_drag = false;
         state.tui_sidebar_header = None;
         state.tui_rail_focus = None;
         state.tui_overlay_close = None;
@@ -810,6 +811,23 @@ pub fn handle_mouse(event: crossterm::event::MouseEvent, state: &mut AppState) -
 
     // Sort popup intercepts mouse clicks when active
     if state.popups.sort().is_some() {
+        if event.kind == MouseEventKind::Up(MouseButton::Left) {
+            state.scroll.artwork_slider_drag = false;
+        }
+        if event.kind == MouseEventKind::Drag(MouseButton::Left)
+            && state.scroll.artwork_slider_drag
+            && let Some(slider) = state
+                .hit_regions
+                .sort_popup
+                .as_ref()
+                .and_then(|r| r.artwork_slider)
+        {
+            return handle_sort_popup_click(
+                slider.y,
+                click_col.clamp(slider.x, slider.right() - 1),
+                state,
+            );
+        }
         if let crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) =
             event.kind
         {
@@ -1177,37 +1195,6 @@ fn handle_library_picker_mouse(
     vec![]
 }
 
-/// Shared: handle a click in the search tab bar area.
-/// Returns actions if a tab was clicked, or empty vec otherwise.
-fn handle_search_tab_click(rel_col: u16, state: &mut AppState) -> Vec<Action> {
-    if state.sources.active.folder().is_some() {
-        return vec![];
-    }
-    let tab_labels = [
-        " all ",
-        " artists ",
-        " albums ",
-        " playlists ",
-        " tracks ",
-        " genres ",
-    ];
-    if let Some(tab_idx) = tab_hit_test(rel_col, &tab_labels) {
-        let new_tab = match tab_idx {
-            0 => SearchTab::Global,
-            1 => SearchTab::Artists,
-            2 => SearchTab::Albums,
-            3 => SearchTab::Playlists,
-            4 => SearchTab::Tracks,
-            _ => SearchTab::Genres,
-        };
-        state.search.tab = new_tab;
-        state.search.focus = crate::app::state::SearchFocus::Input;
-        state.list_state.search_item_index = 0;
-        state.scroll.search = None;
-    }
-    vec![]
-}
-
 /// Shared: handle a click in the search results area.
 /// Click highlights item. Click on already-highlighted item (if not a rapid double-click) opens in library.
 fn handle_search_result_click(
@@ -1215,28 +1202,22 @@ fn handle_search_result_click(
     results_height: usize,
     state: &mut AppState,
 ) -> Vec<Action> {
-    use crate::services::NavigationService;
-
     if visual_row >= results_height {
         return vec![];
     }
-
-    if state.search.query.is_empty() && !state.search.recent.is_empty() {
-        let offset = NavigationService::calc_scroll_offset(
-            state.list_state.search_item_index,
-            results_height,
-            state.search.recent.len(),
-        );
-        return state
-            .search
-            .recent
-            .get(offset + visual_row)
-            .map(|result| vec![result.open()])
-            .unwrap_or_default();
-    }
-    let Some(ref results) = state.search.results else {
+    let Some(actual_idx) = state
+        .hit_regions
+        .search_popup
+        .as_ref()
+        .and_then(|r| r.hits.get(visual_row))
+        .and_then(|hit| hit.resolve(state))
+    else {
         return vec![];
     };
+    if state.search.query.is_empty() {
+        return vec![state.search.recent[actual_idx].open()];
+    }
+    let scroll_offset = actual_idx.saturating_sub(visual_row);
     let prev_idx = state.list_state.search_item_index;
     let was_focused = matches!(state.search.focus, crate::app::state::SearchFocus::Results);
 
@@ -1247,24 +1228,7 @@ fn handle_search_result_click(
         .map(|t| t.elapsed().as_millis() < 500)
         .unwrap_or(false);
 
-    let total = match state.search.tab {
-        SearchTab::Artists => results.artists.len(),
-        SearchTab::Albums => results.albums.len(),
-        SearchTab::Playlists => results.playlists.len(),
-        SearchTab::Tracks => results.tracks.len(),
-        SearchTab::Genres => results.genres.len(),
-        SearchTab::Global => results.total_count(),
-    };
-    let scroll_offset = match state.scroll.search {
-        Some(pinned) => pinned,
-        None => NavigationService::calc_scroll_offset(
-            state.list_state.search_item_index,
-            results_height,
-            total,
-        ),
-    };
-    let actual_idx = scroll_offset + visual_row;
-    if actual_idx < total {
+    {
         let already_selected = was_focused && actual_idx == prev_idx;
         state.search.focus = crate::app::state::SearchFocus::Results;
         state.list_state.search_item_index = actual_idx;
@@ -1299,16 +1263,6 @@ fn handle_search_popup_click(click_row: u16, click_col: u16, state: &mut AppStat
         state.search.results = None;
         state.search.focus = crate::app::state::SearchFocus::Input;
         return vec![SearchAction::CloseSearchPopup.into()];
-    }
-
-    // Tab area
-    if click_row >= regions.tab_area.y && click_row < regions.tab_area.bottom() {
-        let rel_col = click_col.saturating_sub(regions.tab_area.x);
-        let actions = handle_search_tab_click(rel_col, state);
-        if !actions.is_empty() {
-            return actions;
-        }
-        return vec![];
     }
 
     // Search input area
@@ -1503,27 +1457,6 @@ fn visualizer_click(column: u16, row: u16, state: &mut AppState) -> Option<Vec<A
 // ============================================================================
 // Miller Column Hit-Testing
 // ============================================================================
-
-/// Compute the full-width Miller column area for the Browse view.
-/// Must replicate the layout from AppLayout (30 + remaining = full width).
-/// Hit-test a click against a tab bar.
-/// Returns Some(tab_index) if the click maps to a tab label.
-/// Tab labels should include padding (e.g., " Playlists ").
-fn tab_hit_test(click_col: u16, labels: &[&str]) -> Option<usize> {
-    let mut x = 0u16;
-    let divider_width = 3u16; // " │ "
-    for (i, label) in labels.iter().enumerate() {
-        let label_width = label.len() as u16;
-        if click_col >= x && click_col < x + label_width {
-            return Some(i);
-        }
-        x += label_width;
-        if i < labels.len() - 1 {
-            x += divider_width;
-        }
-    }
-    None
-}
 
 /// Hit-test a click against the title bar (top border row) of Miller columns.
 /// Returns Some(col_idx) if the click is on a column's title row.
@@ -2154,19 +2087,24 @@ fn handle_browse_click(
         }
     }
 
-    // Check scrollbar click first (before item selection)
-    match state.browse_category {
-        BrowseCategory::Folders => {
-            if let Some(actions) = try_folder_scrollbar_click(click_col, click_row, state) {
-                return actions;
-            }
-        }
-        cat if !matches!(cat, BrowseCategory::Folders) => {
-            if let Some(actions) = try_browse_scrollbar_click(click_col, click_row, state) {
-                return actions;
-            }
-        }
-        _ => {}
+    if let Some(actions) = try_browse_scrollbar_click(click_col, click_row, state) {
+        return actions;
+    }
+    let close = state
+        .hit_regions
+        .miller_columns
+        .as_ref()
+        .and_then(|regions| {
+            regions.columns.iter().find(|col| {
+                col.close_x
+                    .is_some_and(|rect| rect.contains((click_col, click_row).into()))
+            })
+        });
+    if let Some(column) = close {
+        let index = column.col_idx;
+        crate::app::browse_drill::close_browse_column_at(state, index);
+        crate::app::tui_navigation::focus_root_after_close(state);
+        return vec![];
     }
 
     match state.browse_category {
@@ -2181,32 +2119,6 @@ fn handle_browse_click(
                 BrowseCategory::Playlists => &state.playlist_nav,
                 _ => unreachable!(),
             };
-
-            // Check if click is on the column's "x" close glyph
-            // (top-right corner). Closes the column and every column
-            // to its right.
-            {
-                let close_target = state.hit_regions.miller_columns.as_ref().and_then(|m| {
-                    m.columns
-                        .iter()
-                        .find(|c| {
-                            c.close_x
-                                .map(|r| {
-                                    click_col >= r.x
-                                        && click_col < r.x + r.width
-                                        && click_row >= r.y
-                                        && click_row < r.y + r.height
-                                })
-                                .unwrap_or(false)
-                        })
-                        .map(|c| c.col_idx)
-                });
-                if let Some(col_idx) = close_target {
-                    crate::app::handlers::key_input::close_browse_column_at(state, col_idx);
-                    crate::app::tui_navigation::focus_root_after_close(state);
-                    return vec![];
-                }
-            }
 
             if let Some(col_idx) = state.hit_regions.miller_columns.as_ref().and_then(|m| {
                 m.columns
@@ -2223,7 +2135,7 @@ fn handle_browse_click(
                 }
                 state.category_column_focused = false;
                 state.track_pane_focused = false;
-                return crate::app::view_options::open_for_input(state);
+                return crate::app::view_options::open_for_input();
             }
 
             // Check if click is on a column title bar (border row)
@@ -2491,31 +2403,6 @@ fn browse_double_click_action(item: &BrowseItem, _state: &mut AppState) -> Optio
 fn handle_folder_click(click_row: u16, click_col: u16, state: &mut AppState) -> Vec<Action> {
     use crate::services::FolderItemType;
 
-    // "x" close-column glyph (top-right corner of every drilled-in
-    // column). Closes the column and every column to its right.
-    {
-        let close_target = state.hit_regions.miller_columns.as_ref().and_then(|m| {
-            m.columns
-                .iter()
-                .find(|c| {
-                    c.close_x
-                        .map(|r| {
-                            click_col >= r.x
-                                && click_col < r.x + r.width
-                                && click_row >= r.y
-                                && click_row < r.y + r.height
-                        })
-                        .unwrap_or(false)
-                })
-                .map(|c| c.col_idx)
-        });
-        if let Some(col_idx) = close_target {
-            crate::app::handlers::key_input::close_browse_column_at(state, col_idx);
-            crate::app::tui_navigation::focus_root_after_close(state);
-            return vec![];
-        }
-    }
-
     if let Some((col_idx, item_idx, scroll_offset)) = folder_hit_test(click_col, click_row, state) {
         // Double-click detection (before column-focus changes)
         let is_double_click = state.scroll.browse_last_click == Some((col_idx, item_idx))
@@ -2526,24 +2413,15 @@ fn handle_folder_click(click_row: u16, click_col: u16, state: &mut AppState) -> 
                 .unwrap_or(false);
 
         if is_double_click
-            && let Some(item) = state
+            && state
                 .folder_state
                 .as_ref()
-                .and_then(|fs| fs.columns.get(col_idx))
-                .and_then(|c| c.items.get(item_idx))
-                .cloned()
+                .and_then(|nav| nav.columns.get(col_idx))
+                .and_then(|col| col.items.get(item_idx))
+                .is_some()
         {
             state.scroll.browse_last_click = None;
-            match item.item_type {
-                FolderItemType::Folder => {
-                    // Double-click folder → play all tracks in it
-                    return vec![FolderAction::PlayFolderTracks.into()];
-                }
-                FolderItemType::Track => {
-                    // Double-click track → play track + following (matches library behavior)
-                    return vec![FolderAction::PlayFolderTracks.into()];
-                }
-            }
+            return vec![FolderAction::PlayFolderTracks.into()];
         }
 
         state.scroll.browse_last_click = Some((col_idx, item_idx));
@@ -2766,16 +2644,6 @@ fn handle_search_click(click_row: u16, click_col: u16, state: &mut AppState) -> 
         return vec![];
     }
 
-    // Tabs area
-    if click_row >= sp.tab_area.y && click_row < sp.tab_area.bottom() {
-        let inner_col = click_col.saturating_sub(sp.tab_area.x);
-        let actions = handle_search_tab_click(inner_col, state);
-        if !actions.is_empty() {
-            return actions;
-        }
-        return vec![];
-    }
-
     // Results area
     if click_row >= sp.results_area.y && click_row < sp.results_area.bottom() {
         let visual_row = (click_row - sp.results_area.y) as usize;
@@ -2854,22 +2722,22 @@ fn handle_settings_click(click_row: u16, click_col: u16, state: &mut AppState) -
     if let Some(index) = category {
         if index != state.settings_state.category_index() {
             state.settings_state.select_category(index);
-            state.scroll.settings_textamp = None;
+            state.scroll.settings_presa = None;
         }
         state.settings_state.focus = SettingsFocus::Content;
         return vec![];
     }
-    if state.settings_state.section == SettingsSection::Textamp
-        && let Some(region) = &state.hit_regions.settings_textamp
+    if state.settings_state.section == SettingsSection::Presa
+        && let Some(region) = &state.hit_regions.settings_presa
         && let Some((_, index)) = region.rows.iter().find(|(rect, _)| rect.contains(point))
     {
         let highlighted = state.settings_state.focus == SettingsFocus::Content
             && state.settings_state.item_index == *index;
         let theme = matches!(
-            state.textamp_settings().get(*index),
-            Some(crate::app::state::TextampSetting::Theme(_))
+            state.presa_settings().get(*index),
+            Some(crate::app::state::PresaSetting::Theme(_))
         );
-        state.scroll.settings_textamp = Some(region.scroll_offset);
+        state.scroll.settings_presa = Some(region.scroll_offset);
         state.settings_state.item_index = *index;
         state.settings_state.focus = SettingsFocus::Content;
         return if theme && !highlighted {
@@ -2893,8 +2761,6 @@ fn handle_help_click(click_row: u16, click_col: u16, state: &mut AppState) -> Ve
 
 /// Handle click in Similar view (popup overlay).
 fn handle_similar_click(click_row: u16, click_col: u16, state: &mut AppState) -> Vec<Action> {
-    use crate::app::state::SimilarMode;
-
     // Read registered regions (drop borrow before mutating state)
     let regions = {
         let hr = &state.hit_regions;
@@ -2952,13 +2818,9 @@ fn handle_similar_click(click_row: u16, click_col: u16, state: &mut AppState) ->
     let inner_height = (content_bottom - regions.inner.y) as usize;
     let visible_item_count = inner_height / rows_per_item;
 
-    let total = match state.similar.mode {
-        SimilarMode::Albums => state.similar.albums.len(),
-        SimilarMode::Tracks => state.similar.tracks.len(),
-        SimilarMode::Artists => state.similar.artists.len(),
-    };
+    let total = state.similar.item_count();
 
-    if total == 0 {
+    if inner_row / rows_per_item >= visible_item_count || total == 0 {
         return vec![];
     }
 
@@ -3094,7 +2956,7 @@ fn handle_scroll(up: bool, click_row: u16, click_col: u16, state: &mut AppState)
                 };
                 state.settings_state.select_category(next);
                 state.settings_state.focus = crate::app::state::SettingsFocus::Sections;
-                state.scroll.settings_textamp = None;
+                state.scroll.settings_presa = None;
                 return vec![];
             }
 
@@ -3111,13 +2973,13 @@ fn handle_scroll(up: bool, click_row: u16, click_col: u16, state: &mut AppState)
                         .min(region.max_scroll())
                 };
             }
-            if let Some(region) = &state.hit_regions.settings_textamp
+            if let Some(region) = &state.hit_regions.settings_presa
                 && region.inner.contains((click_col, click_row).into())
             {
                 let max = region
                     .total_lines
                     .saturating_sub(region.inner.height as usize);
-                state.scroll.settings_textamp = Some(if up {
+                state.scroll.settings_presa = Some(if up {
                     region.scroll_offset.saturating_sub(3)
                 } else {
                     region.scroll_offset.saturating_add(3).min(max)
@@ -3150,9 +3012,6 @@ fn handle_scroll(up: bool, click_row: u16, click_col: u16, state: &mut AppState)
                 (state.list_state.queue_index as i32 + delta).clamp(0, max as i32) as usize;
             state.list_state.queue_index = new_idx;
         }
-        View::Search => {
-            // Search scrolling handled via keyboard for now
-        }
         View::Help => {
             // Scroll help content
             let delta: i32 = if up { -1 } else { 1 };
@@ -3166,11 +3025,7 @@ fn handle_scroll(up: bool, click_row: u16, click_col: u16, state: &mut AppState)
         View::Similar => {
             state.scroll.similar = None;
             let delta: i32 = if up { -1 } else { 1 };
-            let total = match state.similar.mode {
-                crate::app::state::SimilarMode::Albums => state.similar.albums.len(),
-                crate::app::state::SimilarMode::Tracks => state.similar.tracks.len(),
-                crate::app::state::SimilarMode::Artists => state.similar.artists.len(),
-            };
+            let total = state.similar.item_count();
             let max = total.saturating_sub(1);
             let new_idx =
                 (state.list_state.similar_index as i32 + delta).clamp(0, max as i32) as usize;
@@ -3273,22 +3128,34 @@ fn handle_browse_scroll(
             || crate::app::view_options::library_grid(state, region.col_idx))
     {
         let index = region.col_idx;
-        let neighbors = region
-            .album_scroll
-            .map(|scroll| {
-                (
-                    scroll.first.saturating_sub(1),
-                    (scroll.first + 1).min(scroll.max_first),
-                )
-            })
-            .or_else(|| {
-                state
-                    .hit_regions
-                    .grid_scroll_neighbors
-                    .iter()
-                    .find(|(col, _, _)| *col == index)
-                    .map(|&(_, previous, next)| (previous, next))
-            });
+        if let Some((_, scroll)) = state
+            .hit_regions
+            .grid_scroll
+            .iter()
+            .find(|(col, _)| *col == index)
+        {
+            let line = if state.scroll.browse.is_some_and(|(i, _)| i == index) {
+                scroll.first
+            } else {
+                column
+                    .grid_scroll_line
+                    .unwrap_or(scroll.first)
+                    .min(scroll.max_first)
+            };
+            let target = if up {
+                line.saturating_sub(1)
+            } else {
+                line.saturating_add(1).min(scroll.max_first)
+            };
+            set_grid_line(state, index, target);
+            return vec![];
+        }
+        let neighbors = region.album_scroll.map(|scroll| {
+            (
+                scroll.first.saturating_sub(1),
+                (scroll.first + 1).min(scroll.max_first),
+            )
+        });
         if let Some((previous, next)) = neighbors {
             if let Some(column) = state
                 .browse_nav_mut()
@@ -3333,10 +3200,7 @@ fn handle_browse_scroll(
                 .and_then(|p| filtered.map_or(Some(p), |f| f.matched_indices.get(p).copied()))
                 .and_then(|i| column.items.get(i));
             if previous.is_some_and(crate::app::view_options::grid_item) {
-                crate::app::view_options::terminal_album_grid_columns(
-                    region.inner.width,
-                    crate::app::view_options::artwork_size(state, index),
-                )
+                state.hit_regions.album_grid_columns(index)
             } else {
                 1
             }
@@ -3774,6 +3638,16 @@ fn start_scrollbar_drag(
     new_offset
 }
 
+fn set_grid_line(state: &mut AppState, index: usize, line: usize) {
+    if let Some(col) = state
+        .browse_nav_mut()
+        .and_then(|nav| nav.columns.get_mut(index))
+    {
+        col.grid_scroll_line = Some(line);
+        state.scroll.browse = None;
+    }
+}
+
 /// Handle scrollbar drag events (MouseDrag while scrollbar_drag is active).
 fn handle_scrollbar_drag(mouse_y: u16, state: &mut AppState) -> Vec<Action> {
     let drag = match state.scroll.scrollbar_drag.as_ref() {
@@ -3791,6 +3665,7 @@ fn handle_scrollbar_drag(mouse_y: u16, state: &mut AppState) -> Vec<Action> {
     );
 
     match drag.view {
+        ScrollbarView::ArtworkGrid => set_grid_line(state, drag.col_idx, new_offset),
         ScrollbarView::Album => {
             state.scroll.browse = Some((drag.col_idx, new_offset));
         }
@@ -3897,37 +3772,28 @@ fn try_browse_scrollbar_click(
     click_row: u16,
     state: &mut AppState,
 ) -> Option<Vec<Action>> {
-    let miller = {
-        let hr = &state.hit_regions;
-        hr.miller_columns.clone()
-    };
-    let mr = miller?;
-
-    let nav = match state.browse_category {
-        BrowseCategory::Library => &state.artist_nav,
-        cat if cat.is_tag_section() => &state.tag_nav,
-        BrowseCategory::Playlists => &state.playlist_nav,
-        _ => return None,
-    };
-
-    // Check if filter is active on a column in this category
-    let filter_on_col = if state.list_filter.active
-        && state.list_filter.category == state.browse_category
-        && state.list_filter.results.is_some()
-    {
-        Some(state.list_filter.column)
-    } else {
-        None
-    };
-
-    for col_reg in &mr.columns {
+    let regions = state.hit_regions.miller_columns.as_ref()?;
+    let folder = state.browse_category == BrowseCategory::Folders;
+    for col_reg in &regions.columns {
         let col_idx = col_reg.col_idx;
-        if col_idx >= nav.columns.len() {
-            continue;
-        }
-
-        let col = &nav.columns[col_idx];
-        if let Some(scroll) = col_reg.album_scroll {
+        let (count, selected) = if folder {
+            let Some(col) = state.folder_state.as_ref()?.columns.get(col_idx) else {
+                continue;
+            };
+            (col.items.len(), col.selected_index)
+        } else {
+            let Some(col) = state.browse_nav()?.columns.get(col_idx) else {
+                continue;
+            };
+            (col.items.len(), col.selected_index)
+        };
+        let grid = state
+            .hit_regions
+            .grid_scroll
+            .iter()
+            .find(|(i, _)| *i == col_idx)
+            .map(|(_, s)| *s);
+        if let Some(scroll) = grid.or(col_reg.album_scroll) {
             let visible = scroll.bands - scroll.max_first;
             if let Some(thumb) = scrollbar_hit_test_bordered(
                 click_col,
@@ -3937,41 +3803,54 @@ fn try_browse_scrollbar_click(
                 visible,
                 scroll.first,
             ) {
+                let relative = usize::from(click_row - thumb.track_y_start);
+                let grabbed_thumb =
+                    (thumb.thumb_pos..thumb.thumb_pos + thumb.thumb_size).contains(&relative);
                 let offset = start_scrollbar_drag(
                     click_row,
                     thumb,
                     scroll.bands,
                     visible,
-                    ScrollbarView::Album,
+                    if grid.is_some() {
+                        ScrollbarView::ArtworkGrid
+                    } else {
+                        ScrollbarView::Album
+                    },
                     col_idx,
                     state,
                 );
-                state.scroll.browse = Some((col_idx, offset));
+                if grid.is_some() {
+                    set_grid_line(
+                        state,
+                        col_idx,
+                        if grabbed_thumb { scroll.first } else { offset },
+                    );
+                } else {
+                    state.scroll.browse = Some((col_idx, offset));
+                }
                 return Some(vec![]);
             }
             continue;
         }
         let inner_height = col_reg.inner.height as usize;
 
-        // When filter is active on this column, use filtered item count
-        let (total_items, display_selected) = if filter_on_col == Some(col_idx) {
-            if let Some(ref results) = state.list_filter.results {
-                if results.matched_indices.is_empty() {
-                    continue;
-                }
-                let ds = results
-                    .matched_indices
+        let filter = &state.list_filter;
+        let (total_items, display_selected) = if filter.active
+            && filter.category == state.browse_category
+            && filter.column == col_idx
+            && let Some(results) = &filter.results
+        {
+            let matches = &results.matched_indices;
+            (
+                matches.len(),
+                matches
                     .iter()
-                    .position(|&idx| idx == col.selected_index)
-                    .unwrap_or(0);
-                (results.matched_indices.len(), ds)
-            } else {
-                continue;
-            }
+                    .position(|&index| index == selected)
+                    .unwrap_or(0),
+            )
         } else {
-            (col.items.len(), col.selected_index)
+            (count, selected)
         };
-
         if total_items == 0 {
             continue;
         }
@@ -3985,7 +3864,7 @@ fn try_browse_scrollbar_click(
                 .count()
                 .max(1)
         } else {
-            let rows_per_item = col_reg.rows_per_item as usize;
+            let rows_per_item = usize::from(col_reg.rows_per_item.max(1));
             inner_height / rows_per_item
         };
 
@@ -4021,98 +3900,11 @@ fn try_browse_scrollbar_click(
                 thumb,
                 total_items,
                 visible_items,
-                ScrollbarView::Browse,
-                col_idx,
-                state,
-            );
-            state.scroll.browse = Some((col_idx, new_offset));
-            state.scroll.browse_click_time = Some(std::time::Instant::now());
-            return Some(vec![]);
-        }
-    }
-
-    None
-}
-
-/// Try to handle a scrollbar click in a folder Miller column.
-fn try_folder_scrollbar_click(
-    click_col: u16,
-    click_row: u16,
-    state: &mut AppState,
-) -> Option<Vec<Action>> {
-    let folder_state = state.folder_state.as_ref()?;
-
-    let miller = {
-        let hr = &state.hit_regions;
-        hr.miller_columns.clone()
-    };
-    let mr = miller?;
-
-    // Check if filter is active on a folder column
-    let filter_on_col = if state.list_filter.active
-        && state.list_filter.category == BrowseCategory::Folders
-        && state.list_filter.results.is_some()
-    {
-        Some(state.list_filter.column)
-    } else {
-        None
-    };
-
-    for col_reg in &mr.columns {
-        let col_idx = col_reg.col_idx;
-        if col_idx >= folder_state.columns.len() {
-            continue;
-        }
-
-        let col = &folder_state.columns[col_idx];
-        let inner_height = col_reg.inner.height as usize;
-
-        // When filter is active on this column, use filtered item count
-        let (total_items, display_selected) = if filter_on_col == Some(col_idx) {
-            if let Some(ref results) = state.list_filter.results {
-                if results.matched_indices.is_empty() {
-                    continue;
-                }
-                let ds = results
-                    .matched_indices
-                    .iter()
-                    .position(|&idx| idx == col.selected_index)
-                    .unwrap_or(0);
-                (results.matched_indices.len(), ds)
-            } else {
-                continue;
-            }
-        } else {
-            (col.items.len(), col.selected_index)
-        };
-
-        if total_items == 0 {
-            continue;
-        }
-
-        let visible_items = inner_height;
-        let pinned = state
-            .scroll
-            .browse
-            .and_then(|(pc, po)| if pc == col_idx { Some(po) } else { None });
-        let scroll_offset = pinned.unwrap_or_else(|| {
-            helpers::calc_scroll_offset(display_selected, visible_items, total_items)
-        });
-
-        if let Some(thumb) = scrollbar_hit_test_bordered(
-            click_col,
-            click_row,
-            col_reg.area,
-            total_items,
-            visible_items,
-            scroll_offset,
-        ) {
-            let new_offset = start_scrollbar_drag(
-                click_row,
-                thumb,
-                total_items,
-                visible_items,
-                ScrollbarView::Folder,
+                if folder {
+                    ScrollbarView::Folder
+                } else {
+                    ScrollbarView::Browse
+                },
                 col_idx,
                 state,
             );
@@ -4186,18 +3978,12 @@ fn try_similar_scrollbar_click(
     click_row: u16,
     state: &mut AppState,
 ) -> Option<Vec<Action>> {
-    use crate::app::state::SimilarMode;
-
     let sr = {
         let hr = &state.hit_regions;
         hr.similar_content.clone()
     }?;
 
-    let total_items = match state.similar.mode {
-        SimilarMode::Albums => state.similar.albums.len(),
-        SimilarMode::Tracks => state.similar.tracks.len(),
-        SimilarMode::Artists => state.similar.artists.len(),
-    };
+    let total_items = state.similar.item_count();
     if total_items == 0 {
         return None;
     }
@@ -4338,23 +4124,28 @@ fn handle_sort_popup_click(click_row: u16, click_col: u16, state: &mut AppState)
         return vec![SearchAction::CloseSortPopup.into()];
     }
 
-    // Options occupy inner area minus footer (last row)
-    let options_end = regions.inner.y + regions.inner.height.saturating_sub(1);
-    if click_row >= regions.inner.y && click_row < options_end {
-        let option_idx = (click_row - regions.inner.y) as usize;
-        if option_idx < regions.option_count {
-            let already_selected = state
-                .popups
-                .sort()
-                .map(|p| p.selected_index == option_idx)
-                .unwrap_or(false);
-            if let Some(p) = state.popups.sort_mut() {
-                p.selected_index = option_idx;
-            }
-            if already_selected {
-                return super::key_input::sort_popup::apply_selected_option(state);
-            }
-        }
+    if let Some(slider) = regions.artwork_slider
+        && slider.contains((click_col, click_row).into())
+    {
+        let popup = state.popups.sort_mut().unwrap();
+        state.scroll.artwork_slider_drag = true;
+        popup.selected_index = popup.options.len();
+        let index = popup.column_idx;
+        return crate::app::view_options::artwork_size_action(
+            state,
+            index,
+            (click_col - slider.x) as u8,
+        )
+        .into_iter()
+        .collect();
+    }
+    if let Some((_, index)) = regions
+        .controls
+        .iter()
+        .find(|(rect, _)| rect.contains((click_col, click_row).into()))
+    {
+        state.popups.sort_mut().unwrap().selected_index = *index;
+        return super::key_input::sort_popup::apply_selected_option(state);
     }
 
     vec![]

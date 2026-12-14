@@ -126,13 +126,13 @@ struct PngImage {
 type PngDecoder =
     unsafe extern "C" fn(*mut c_void, *const c_void, *const u8, usize, *mut PngImage) -> bool;
 unsafe extern "C" {
-    fn textamp_vt_new(columns: u16, rows: u16, error: *mut i32) -> *mut c_void;
-    fn textamp_vt_free(vt: *mut c_void);
-    fn textamp_vt_write(vt: *mut c_void, bytes: *const u8, length: usize);
-    fn textamp_vt_resize(vt: *mut c_void, columns: u16, rows: u16, cw: u32, ch: u32) -> i32;
-    fn textamp_vt_update(vt: *mut c_void, dirty: *mut u8, cursor: *mut Cursor) -> i32;
-    fn textamp_vt_row(vt: *mut c_void, y: *mut i32, dirty: *mut u8) -> i32;
-    fn textamp_vt_cell(
+    fn presa_vt_new(columns: u16, rows: u16, error: *mut i32) -> *mut c_void;
+    fn presa_vt_free(vt: *mut c_void);
+    fn presa_vt_write(vt: *mut c_void, bytes: *const u8, length: usize);
+    fn presa_vt_resize(vt: *mut c_void, columns: u16, rows: u16, cw: u32, ch: u32) -> i32;
+    fn presa_vt_update(vt: *mut c_void, dirty: *mut u8, cursor: *mut Cursor) -> i32;
+    fn presa_vt_row(vt: *mut c_void, y: *mut i32, dirty: *mut u8) -> i32;
+    fn presa_vt_cell(
         vt: *mut c_void,
         x: u16,
         metadata: *mut CellMetadata,
@@ -140,11 +140,11 @@ unsafe extern "C" {
         capacity: usize,
         length: *mut usize,
     ) -> i32;
-    fn textamp_vt_finish(vt: *mut c_void);
-    fn textamp_vt_images_start(vt: *mut c_void) -> i32;
-    fn textamp_vt_image(vt: *mut c_void, out: *mut ImageMetadata) -> i32;
-    fn textamp_vt_png_decoder(decoder: PngDecoder) -> i32;
-    fn textamp_vt_image_alloc(allocator: *const c_void, length: usize) -> *mut u8;
+    fn presa_vt_finish(vt: *mut c_void);
+    fn presa_vt_images_start(vt: *mut c_void) -> i32;
+    fn presa_vt_image(vt: *mut c_void, out: *mut ImageMetadata) -> i32;
+    fn presa_vt_png_decoder(decoder: PngDecoder) -> i32;
+    fn presa_vt_image_alloc(allocator: *const c_void, length: usize) -> *mut u8;
 }
 fn check(code: i32, operation: &'static str) -> Result<(), Error> {
     if code == 0 {
@@ -183,7 +183,7 @@ unsafe extern "C" fn decode_png(
     // # Safety: allocator is valid for this callback; the result is either null or
     // writable for bytes.len(), and out points to Ghostty's initialized output.
     unsafe {
-        let allocation = textamp_vt_image_alloc(allocator, bytes.len());
+        let allocation = presa_vt_image_alloc(allocator, bytes.len());
         if allocation.is_null() {
             return false;
         }
@@ -213,11 +213,11 @@ impl Vt {
     pub fn new(columns: u16, rows: u16) -> Result<Self, Error> {
         static DECODER: OnceLock<i32> = OnceLock::new();
         // # Safety: the callback has static lifetime and honors Ghostty's allocator contract.
-        let code = *DECODER.get_or_init(|| unsafe { textamp_vt_png_decoder(decode_png) });
+        let code = *DECODER.get_or_init(|| unsafe { presa_vt_png_decoder(decode_png) });
         check(code, "PNG decoder initialization")?;
         let mut error = 0;
         // # Safety: dimensions are positive and error is a writable result slot.
-        let handle = unsafe { textamp_vt_new(columns.max(1), rows.max(1), &mut error) };
+        let handle = unsafe { presa_vt_new(columns.max(1), rows.max(1), &mut error) };
         let handle = NonNull::new(handle).ok_or(Error::Library {
             operation: "creation",
             code: error,
@@ -233,7 +233,7 @@ impl Vt {
     /// Feed the actual Ratatui VT output, including terminal graphics sequences.
     pub fn write(&mut self, bytes: &[u8]) {
         // # Safety: the handle is exclusively owned and bytes remains valid until return.
-        unsafe { textamp_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) };
+        unsafe { presa_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) };
     }
     /// Resize the cell grid and the physical cell dimensions used by image placements.
     /// # Errors
@@ -242,7 +242,7 @@ impl Vt {
         // # Safety: the live handle is exclusive; all dimensions are positive.
         check(
             unsafe {
-                textamp_vt_resize(
+                presa_vt_resize(
                     self.handle.as_ptr(),
                     columns.max(1),
                     rows.max(1),
@@ -265,7 +265,7 @@ impl Vt {
         let mut cursor = Cursor::default();
         // # Safety: all out parameters are initialized writable slots and the live handle is exclusive.
         check(
-            unsafe { textamp_vt_update(self.handle.as_ptr(), &mut dirty, &mut cursor) },
+            unsafe { presa_vt_update(self.handle.as_ptr(), &mut dirty, &mut cursor) },
             "render update",
         )?;
         let full = self.previous.len() != usize::from(self.rows);
@@ -277,7 +277,7 @@ impl Vt {
         let mut y = 0;
         let mut changed = 0;
         // # Safety: iterators are owned by the handle and are consumed before the next update.
-        while unsafe { textamp_vt_row(self.handle.as_ptr(), &mut y, &mut changed) } != 0 {
+        while unsafe { presa_vt_row(self.handle.as_ptr(), &mut y, &mut changed) } != 0 {
             let Ok(index) = usize::try_from(y) else {
                 continue;
             };
@@ -291,7 +291,7 @@ impl Vt {
                 let mut length = 0;
                 // # Safety: metadata, length and bytes are writable; the row iterator is current.
                 let mut result = unsafe {
-                    textamp_vt_cell(
+                    presa_vt_cell(
                         self.handle.as_ptr(),
                         x,
                         &mut metadata,
@@ -304,7 +304,7 @@ impl Vt {
                     bytes.resize(length, 0);
                     // # Safety: the same cell is still current and the resized buffer has the reported capacity.
                     result = unsafe {
-                        textamp_vt_cell(
+                        presa_vt_cell(
                             self.handle.as_ptr(),
                             x,
                             &mut metadata,
@@ -330,7 +330,7 @@ impl Vt {
         }
         let images = self.image_placements()?;
         // # Safety: all iterators are consumed; acknowledge this snapshot before the next update.
-        unsafe { textamp_vt_finish(self.handle.as_ptr()) };
+        unsafe { presa_vt_finish(self.handle.as_ptr()) };
         Ok(Frame {
             columns: self.columns,
             rows: self.rows,
@@ -343,7 +343,7 @@ impl Vt {
     fn image_placements(&mut self) -> Result<Vec<Image>, Error> {
         // # Safety: the render state is current and the image iterator is exclusively owned.
         check(
-            unsafe { textamp_vt_images_start(self.handle.as_ptr()) },
+            unsafe { presa_vt_images_start(self.handle.as_ptr()) },
             "image iterator",
         )?;
         let mut result = Vec::new();
@@ -351,7 +351,7 @@ impl Vt {
         loop {
             let mut image = ImageMetadata::default();
             // # Safety: image is a writable output and no terminal update occurs during iteration.
-            let status = unsafe { textamp_vt_image(self.handle.as_ptr(), &mut image) };
+            let status = unsafe { presa_vt_image(self.handle.as_ptr(), &mut image) };
             if status == 0 {
                 break;
             }
@@ -409,7 +409,7 @@ impl Vt {
 impl Drop for Vt {
     fn drop(&mut self) {
         // # Safety: this is the unique owning handle and all borrowed render data has been copied.
-        unsafe { textamp_vt_free(self.handle.as_ptr()) };
+        unsafe { presa_vt_free(self.handle.as_ptr()) };
     }
 }
 

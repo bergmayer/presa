@@ -1,7 +1,7 @@
 use super::super::recommendations::{self, Recommendations};
 use super::*;
 use crate::app::event::DataEvent;
-use crate::app::state::{AdventureDrillLevel, RelatedArtistGroup, RelatedSource, SimilarMode};
+use crate::app::state::{AdventureDrillLevel, RelatedArtistGroup, SimilarMode};
 use crate::navidrome::{Song, array, object};
 use std::collections::HashSet;
 
@@ -111,7 +111,6 @@ pub fn intercept(
                                 .cloned()
                                 .collect(),
                             artist,
-                            source: RelatedSource::Navidrome,
                         })
                         .collect())
                 }

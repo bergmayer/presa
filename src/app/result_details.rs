@@ -15,14 +15,10 @@ pub struct State {
 pub fn track_list(app: &AppState) -> Option<(&[Track], usize)> {
     let (tracks, index) = if app.popups.search_active() || app.view == View::Search {
         let results = app.search.results.as_ref()?;
-        let (section, index) = if app.search.tab == SearchTab::Global {
-            super::handlers::dispatch_search::resolve_global_index(
-                results,
-                app.list_state.search_item_index,
-            )
-        } else {
-            (app.search.tab, app.list_state.search_item_index)
-        };
+        let (section, index) = super::handlers::dispatch_search::resolve_global_index(
+            results,
+            app.list_state.search_item_index,
+        )?;
         if section != SearchTab::Tracks {
             return None;
         }
@@ -37,7 +33,6 @@ pub fn track_list(app: &AppState) -> Option<(&[Track], usize)> {
 }
 
 /// Playback controls share a horizontal row above the vertical recommendations.
-#[cfg(any(feature = "terminal-ui", test))]
 #[cfg(feature = "terminal-ui")]
 pub(crate) fn vertical_selection(index: usize, last: usize, down: bool) -> usize {
     if down && last >= 3 {

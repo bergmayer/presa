@@ -128,7 +128,7 @@ impl Client {
         });
         let output = updates.clone();
         let worker = std::thread::Builder::new()
-            .name("textamp-mobile".into())
+            .name("presa-mobile".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     tokio::runtime::Builder::new_multi_thread()
@@ -146,7 +146,7 @@ impl Client {
                 let failure = match result {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(error.to_string()),
-                    Err(_) => Some("The Textamp session stopped unexpectedly".into()),
+                    Err(_) => Some("The Presa session stopped unexpectedly".into()),
                 };
                 if let Some(error) = failure {
                     output.publish(|updates| {
@@ -208,6 +208,7 @@ impl Client {
         let mut columns = None;
         let mut retained = Vec::new();
         let mut revision = None;
+        let mut queue_updates = None;
         let mut base_revision = None;
         let model = model.and_then(|current| {
             let mut previous = self
@@ -229,20 +230,32 @@ impl Client {
             {
                 columns = column_changes(&old.body, &current.body);
             }
+            if !same_queue && let Some(old) = same_library {
+                queue_updates = changed_rows(
+                    old.queue.iter().map(Arc::as_ref),
+                    current.queue.iter().map(Arc::as_ref),
+                );
+            }
             let full = columns.is_none().then(|| {
                 let mut model = current.body.clone();
-                for (field, section, unchanged) in [
-                    ("queue", &current.queue, same_queue),
-                    ("history", &current.history, same_history),
-                ] {
-                    model[field] =
-                        if unchanged && section.as_array().is_some_and(|rows| !rows.is_empty()) {
-                            retained.push(field);
-                            json!([])
-                        } else {
-                            (**section).clone()
-                        };
-                }
+                model["queue"] =
+                    if (same_queue || queue_updates.is_some()) && !current.queue.is_empty() {
+                        retained.push("queue");
+                        json!([])
+                    } else {
+                        Value::Array(current.queue.iter().map(|row| (**row).clone()).collect())
+                    };
+                model["history"] = if same_history
+                    && current
+                        .history
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty())
+                {
+                    retained.push("history");
+                    json!([])
+                } else {
+                    (*current.history).clone()
+                };
                 model
             });
             let base = self
@@ -262,6 +275,7 @@ impl Client {
             ("modelRevision".into(), json!(revision)),
             ("baseRevision".into(), json!(base_revision)),
             ("columnUpdates".into(), columns.unwrap_or(Value::Null)),
+            ("queueUpdates".into(),queue_updates.unwrap_or(Value::Null)),
             ("retainedSections".into(), json!(retained)),
             ("player".into(), player.unwrap_or(Value::Null)),
             ("position".into(), json!(position)),
@@ -328,6 +342,28 @@ impl Drop for Client {
     }
 }
 
+fn changed_rows<'a>(
+    before: impl ExactSizeIterator<Item = &'a Value>,
+    after: impl ExactSizeIterator<Item = &'a Value>,
+) -> Option<Value> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (offset, (a, b)) in before.zip(after).enumerate() {
+        if std::ptr::eq(a, b) {
+            continue;
+        }
+        if a.get("id")?.as_str()? != b.get("id")?.as_str()? {
+            return None;
+        }
+        if a != b {
+            changed.push(json!({"offset":offset,"row":b}));
+        }
+    }
+    Some(Value::Array(changed))
+}
+
 /// A patch is relative to the last snapshot drained by this client. Changing the
 /// navigation root, column order or any other model field requires a full snapshot.
 fn column_changes(old: &Value, current: &Value) -> Option<Value> {
@@ -352,16 +388,10 @@ fn column_changes(old: &Value, current: &Value) -> Option<Value> {
         if a == b {
             continue;
         }
-        let rows = a["rows"].as_array()?.iter().zip(b["rows"].as_array()?);
         if same_except(a, b, "rows")
-            && a["rows"].as_array()?.len() == b["rows"].as_array()?.len()
-            && rows.clone().all(|(x, y)| x["id"] == y["id"])
+            && let Some(changed) =
+                changed_rows(a["rows"].as_array()?.iter(), b["rows"].as_array()?.iter())
         {
-            let changed: Vec<_> = rows
-                .enumerate()
-                .filter(|(_, (x, y))| x != y)
-                .map(|(offset, (_, row))| json!({"offset":offset,"row":row}))
-                .collect();
             changes.push(json!({"id":b["id"],"rows":changed}));
         } else {
             changes.push(json!({"id":b["id"],"column":b}));
@@ -396,7 +426,7 @@ mod column_update_tests {
         updates.publish(|pending| {
             pending.model = Some(projection::Model {
                 body: json!({"columns": []}),
-                queue: Arc::new(json!([])),
+                queue: Arc::default(),
                 history: Arc::new(json!([])),
             })
         });
@@ -429,11 +459,19 @@ mod column_update_tests {
         };
         let body = json!({"columns": [], "libraryGeneration": 1});
         let history = Arc::new(json!(["history"]));
-        let publish = |queue| {
+        let publish = |queue: Value| {
             updates.publish(|pending| {
                 pending.model = Some(projection::Model {
                     body: body.clone(),
-                    queue: Arc::new(queue),
+                    queue: Arc::new(
+                        queue
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .cloned()
+                            .map(Arc::new)
+                            .collect(),
+                    ),
                     history: history.clone(),
                 });
             })
@@ -454,6 +492,16 @@ mod column_update_tests {
         assert!(recovered["baseRevision"].is_null());
         assert_eq!(recovered["model"]["queue"], json!(["second"]));
         assert_eq!(recovered["model"]["history"], *history);
+        publish(json!([{"id":"song:0","selected":true},{"id":"song:1","selected":false}]));
+        let base = client.drain();
+        publish(json!([{"id":"song:0","selected":false},{"id":"song:1","selected":false}]));
+        let patch = client.drain();
+        assert_eq!(patch["baseRevision"], base["modelRevision"]);
+        assert_eq!(
+            patch["queueUpdates"],
+            json!([{"offset":0,"row":{"id":"song:0","selected":false}}])
+        );
+        assert_eq!(patch["model"]["queue"], json!([]));
     }
 
     #[test]

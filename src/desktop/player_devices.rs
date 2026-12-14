@@ -526,7 +526,7 @@ impl PlayerDevices {
                                 } else {
                                     format!("Sync {name}")
                                 })
-                                .mixed(webdav.mixed.contains(path))
+                                .indeterminate(webdav.mixed.contains(path))
                                 .checked(*checked)
                                 .tab_stop(false)
                                 .disabled(busy || webdav.inherited.contains(path))
@@ -644,7 +644,7 @@ impl PlayerDevices {
                         Checkbox::new("webdav-sync-current")
                             .small()
                             .accessibility_label(current_title)
-                            .mixed(webdav.mixed.contains(&webdav.path))
+                            .indeterminate(webdav.mixed.contains(&webdav.path))
                             .checked(webdav.current_checked)
                             .tab_stop(false)
                             .disabled(busy || webdav.inherited.contains(&webdav.path))
@@ -1079,7 +1079,7 @@ impl Render for PlayerDevices {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
-            .key_context("TextampPlayerDevices")
+            .key_context("PresaPlayerDevices")
             .on_action(super::keyboard::next_focus)
             .on_action(super::keyboard::previous_focus)
             .on_action(

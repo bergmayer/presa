@@ -922,11 +922,24 @@ pub fn search_with_ranking<T: Clone, F>(
 where
     F: Fn(&T) -> &str,
 {
+    search_with_ranking_until(items, query, get_title, max_results, || false)
+}
+
+pub(crate) fn search_with_ranking_until<T: Clone, F>(
+    items: &[T],
+    query: &str,
+    get_title: F,
+    max_results: usize,
+    cancelled: impl FnMut() -> bool,
+) -> Vec<T>
+where
+    F: Fn(&T) -> &str,
+{
     let Some(query) = SearchQuery::new(query) else {
         return vec![];
     };
     let records = items.iter().map(|item| SearchRecord::name(get_title(item)));
-    ranked_indices(records, &query, max_results, || false)
+    ranked_indices(records, &query, max_results, cancelled)
         .into_iter()
         .map(|index| items[index].clone())
         .collect()
@@ -941,11 +954,20 @@ pub fn search_albums_with_ranking(
     query: &str,
     max_results: usize,
 ) -> Vec<crate::library::models::Album> {
+    search_albums_with_ranking_until(albums, query, max_results, || false)
+}
+
+pub(crate) fn search_albums_with_ranking_until(
+    albums: &[crate::library::models::Album],
+    query: &str,
+    max_results: usize,
+    cancelled: impl FnMut() -> bool,
+) -> Vec<crate::library::models::Album> {
     let Some(query) = SearchQuery::new(query) else {
         return vec![];
     };
     let records = albums.iter().map(SearchRecord::album);
-    ranked_indices(records, &query, max_results, || false)
+    ranked_indices(records, &query, max_results, cancelled)
         .into_iter()
         .map(|index| albums[index].clone())
         .collect()

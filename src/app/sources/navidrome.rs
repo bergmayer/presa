@@ -8,9 +8,10 @@ use crate::util::SecretString;
 pub(super) mod catalog;
 pub(super) mod playlists;
 pub mod random_albums;
+pub(crate) use catalog::reload_saved;
 pub use catalog::{Catalog, check_staleness, load as reload, open};
 pub mod commands;
-mod download;
+
 pub(crate) mod effects;
 mod mapping;
 pub(super) mod observations;
@@ -27,6 +28,34 @@ pub struct Session {
     pub client: Client,
     pub extensions: std::collections::HashSet<String>,
 }
+#[derive(Debug)]
+struct IncompleteAlbumTracks {
+    expected: u32,
+    received: usize,
+}
+
+impl std::fmt::Display for IncompleteAlbumTracks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Server returned an incomplete album track list (expected {}, received {})",
+            self.expected, self.received
+        )
+    }
+}
+
+impl std::error::Error for IncompleteAlbumTracks {}
+
+const PORTRAIT_PREFIX: &str = "artist-portrait:";
+
+pub(crate) fn portrait_key(key: &str, name: &str) -> String {
+    format!(
+        "{PORTRAIT_PREFIX}{}:{}",
+        urlencoding::encode(key),
+        urlencoding::encode(name)
+    )
+}
+
 impl Session {
     /// Read the shared artwork cache or download a bounded cover image.
     pub async fn artwork(&self, key: &str, library: &str) -> anyhow::Result<Vec<u8>> {
@@ -62,17 +91,25 @@ impl Session {
         members: &[String],
         refresh_known_members: bool,
     ) -> anyhow::Result<Vec<Track>> {
-        let mut tracks = Vec::new();
-        for member in members {
-            let part = if refresh_known_members {
-                self.browse_album_tracks(member, true).await?
-            } else if members.len() == 1 {
-                self.album_tracks(member).await?
-            } else {
-                self.fetch_album_tracks(member).await?
-            };
-            tracks.extend(part);
-        }
+        use futures::{StreamExt, TryStreamExt, stream};
+        let single = !refresh_known_members && members.len() == 1;
+        let parts: Vec<Vec<Track>> = stream::iter(0..members.len())
+            .map(|index| {
+                let member = &members[index];
+                async move {
+                    if refresh_known_members {
+                        self.browse_album_tracks(member, true).await
+                    } else if single {
+                        self.album_tracks(member).await
+                    } else {
+                        self.fetch_album_tracks(member).await
+                    }
+                }
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        let mut tracks: Vec<Track> = parts.into_iter().flatten().collect();
         if members.len() > 1 {
             crate::services::compilations::order_release_tracks(&mut tracks);
         }
@@ -84,13 +121,14 @@ impl Session {
         key: &str,
         store: crate::library::cache::Store,
     ) -> anyhow::Result<Vec<Track>> {
-        if let Some(hit) = self.cached_album_listing(&store, key).await
+        let cached = self.cached_album_listing(&store, key).await;
+        if let Some(hit) = cached
             && !hit.stale
             && !hit.value.is_empty()
         {
             return Ok(hit.value);
         }
-        self.fetch_album_tracks_to(key, store).await
+        Ok(self.fetch_album_detail(key, store).await?.1)
     }
 
     async fn cached_album_listing(
@@ -174,36 +212,88 @@ impl Session {
     ) -> anyhow::Result<(crate::library::models::Album, Vec<Track>)> {
         let ticket = store.ticket(&format!("album-tracks:{key}"));
         let id = self.id(key)?;
-        let mut album = self.client.album(&id).await?;
+        let (mut album, listing) = self.client.album_detail(&id).await?;
         anyhow::ensure!(album.id == id, "Server returned a different album");
-        if album.song.is_empty() && album.song_count.is_some_and(|count| count > 0) {
-            album.song = self
-                .client
-                .songs(&album.name)
-                .await?
-                .into_iter()
-                .filter(|song| song.album_id.as_deref() == Some(id.as_str()))
-                .collect();
-            anyhow::ensure!(
-                !album.song.is_empty(),
-                "Album reports tracks but the server returned none"
-            );
-        }
         anyhow::ensure!(
-            album
-                .song_count
-                .is_none_or(|count| count as usize == album.song.len()),
-            "Server returned an incomplete album track list"
+            album.song_count.is_some()
+                || matches!(listing, crate::navidrome::AlbumListing::Supplied),
+            "Navidrome did not supply an album track list or count"
         );
+        if let Some(expected) = album.song_count.filter(|&count| count > 0)
+            && album.song.len() < expected as usize
+        {
+            // Confirm a short listing against this album ID when the count disagrees.
+            let search = self
+                .client
+                .song_pages(&album.name, |songs| {
+                    songs
+                        .into_iter()
+                        .filter(|song| song.album_id.as_deref() == Some(id.as_str()))
+                        .collect()
+                })
+                .await;
+            let listed = std::mem::take(&mut album.song);
+            album.song = search.unwrap_or_default();
+            let confirmed_short = !listed.is_empty() && album.song.len() == listed.len() && {
+                let ids: std::collections::HashSet<_> =
+                    listed.iter().map(|song| &song.id).collect();
+                ids.len() == listed.len() && album.song.iter().all(|song| ids.contains(&song.id))
+            };
+            let expected = if confirmed_short {
+                listed.len() as u32
+            } else {
+                expected
+            };
+            if album.song.len() != expected as usize
+                && let Ok(response) = self
+                    .client
+                    .call("getMusicDirectory", &[("id", id.clone())])
+                    .await
+                && response["directory"]["id"].as_str() == Some(id.as_str())
+                && let Some(children) = response["directory"]["child"].as_array()
+            {
+                let songs = children
+                    .iter()
+                    .filter(|child| {
+                        child["isDir"] != true && child["albumId"].as_str() == Some(id.as_str())
+                    })
+                    .map(|child| serde_json::from_value(child.clone()))
+                    .collect::<Result<Vec<_>, _>>();
+                if let Ok(songs) = songs
+                    && songs.len() == expected as usize
+                {
+                    album.song = songs;
+                }
+            }
+            if album.song.len() != expected as usize {
+                if let Some(hit) = self.cached_album_listing(&store, key).await
+                    && hit.value.len() == expected as usize
+                    && hit
+                        .value
+                        .iter()
+                        .all(|track| track.parent_rating_key.as_deref() == Some(key))
+                {
+                    return Ok((self.album(album), hit.value));
+                }
+                return Err(IncompleteAlbumTracks {
+                    expected,
+                    received: album.song.len(),
+                }
+                .into());
+            }
+        }
         let mut ids = std::collections::HashSet::new();
         anyhow::ensure!(
             album.song.iter().all(|song| song
                 .album_id
                 .as_deref()
                 .is_none_or(|parent| parent == id)
+                && !song.id.trim().is_empty()
                 && ids.insert(&song.id)),
             "Server returned an inconsistent album track list"
         );
+
+        album.song_count = Some(u32::try_from(album.song.len())?);
         album
             .song
             .sort_by(|a, b| a.album_order().cmp(&b.album_order()));
@@ -211,7 +301,11 @@ impl Session {
             .into_iter()
             .map(|mut song| {
                 song.album_id.get_or_insert_with(|| id.clone());
-                self.track(song)
+                let mut track = self.track(song);
+                if track.grandparent_title.is_none() {
+                    track.grandparent_title = album.artist.clone().map(mapping::clean);
+                }
+                track
             })
             .collect();
         let cached = tracks.clone();
@@ -221,6 +315,25 @@ impl Session {
             Err(error) => tracing::warn!(%error, "Album metadata cache worker failed"),
         }
         Ok((self.album(album), tracks))
+    }
+
+    /// Artist pages inferred from album or song credits can lack a current server ID.
+    pub(crate) async fn artist_record(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::navidrome::Artist>> {
+        if let Ok(id) = self.id(key) {
+            match self.client.artist(&id).await {
+                Ok(artist) => {
+                    anyhow::ensure!(artist.id == id, "Server returned a different artist");
+                    return Ok(Some(artist));
+                }
+                Err(error) if crate::navidrome::item_unavailable(&error, "getArtist") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.client.performer(name).await
     }
 
     pub async fn artist_tracks(&self, key: &str) -> anyhow::Result<Vec<Track>> {
@@ -270,7 +383,12 @@ pub enum NavAction {
         catalog: catalog::PreparedCatalog,
     },
     ReconcileObservations,
-    ObservedCatalog(catalog::PreparedMusic),
+    FinishArtistRefresh(String),
+    RefreshArtist {
+        key: String,
+        name: String,
+    },
+    ObservedCatalog(catalog::PreparedMusic, std::collections::HashSet<String>),
     SearchReady {
         query: String,
         catalog_id: u64,
@@ -323,6 +441,10 @@ pub enum NavAction {
         name: String,
     },
     Remove(String),
+    ReloadSavedCatalog {
+        generation: u64,
+        request_id: u64,
+    },
     Catalog {
         from_cache: bool,
         generation: u64,
@@ -360,9 +482,7 @@ impl From<SourceAction> for Action {
 pub async fn choose(
     choice: LibraryChoice,
     state: &mut AppState,
-
     audio: &mut AudioPlayer,
-    config: &mut Config,
     tx: &mpsc::Sender<Event>,
 ) -> anyhow::Result<Vec<Action>> {
     match choice {
@@ -429,7 +549,6 @@ pub async fn choose(
         }
         _ => unreachable!(),
     }
-    let _ = config;
     Ok(vec![])
 }
 
@@ -450,7 +569,15 @@ async fn discover(session: &mut Session) -> anyhow::Result<()> {
         client.call("ping", &[]),
         client.call("getOpenSubsonicExtensions", &[])
     );
-    ping?;
+    if let Err(error) = ping {
+        if crate::navidrome::interrupted_request(&error) {
+            return Err(error.context(format!(
+                "Could not reach {}. Check the server address, network, and any VPN it requires",
+                client.host()
+            )));
+        }
+        return Err(error);
+    }
     session.extensions = match extensions {
         Ok(response) => response["openSubsonicExtensions"]
             .as_array()
@@ -482,8 +609,15 @@ pub async fn dispatch(
                 *value = Some(starred);
             }
         }
+        NavAction::RefreshArtist { key, name } => {
+            observations::refresh_artist(state, tx, key, name);
+        }
+        NavAction::FinishArtistRefresh(status) => {
+            observations::reconcile_with_status(state, tx, Some(status))
+        }
         NavAction::ReconcileObservations => observations::reconcile(state, tx),
-        NavAction::ObservedCatalog(catalog) => {
+        NavAction::ObservedCatalog(catalog, removed) => {
+            catalog::remove_obsolete_album_rows(state, &removed);
             catalog::install_music(state, catalog);
             crate::app::handlers::dispatch_search::warm_catalog(state, tx);
             if !state.search.query.trim().is_empty()
@@ -650,7 +784,7 @@ pub async fn dispatch(
             state.queue.tracks = tracks;
             state.queue.index = (!state.queue.tracks.is_empty())
                 .then_some(index.min(state.queue.tracks.len().saturating_sub(1)));
-            state.queue.original.clear();
+            state.queue.shuffle = crate::app::state::QueueShuffle::Original;
             state.queue_play_request_id = state.queue_play_request_id.wrapping_add(1);
             state.radio.clear();
             state.set_playback_mode(super::super::state::PlaybackMode::Queue);
@@ -1000,8 +1134,16 @@ pub async fn dispatch(
             state.sources.navidrome = config.navidrome_sources.clone();
             dispatch_settings::save_config_in_background(tx, config, "remove Navidrome account");
         }
+        NavAction::ReloadSavedCatalog {
+            generation,
+            request_id,
+        } => {
+            if generation == state.library_generation && request_id == state.sources.list_id {
+                catalog::reload_saved(state, tx);
+            }
+        }
         NavAction::Catalog {
-            from_cache: _,
+            from_cache,
             generation,
             request_id,
             refreshing,
@@ -1016,7 +1158,6 @@ pub async fn dispatch(
             }
             state.library_loading = refreshing;
             state.library.artists_loading = false;
-            state.library.albums_loading = false;
             state.library.playlists_loading = false;
             match result {
                 Ok(catalog) => {
@@ -1029,20 +1170,29 @@ pub async fn dispatch(
                             .cache_mgmt
                             .failures
                             .remove(&super::super::state::RefreshCategory::Artists);
+                        if from_cache
+                            && crate::library::cache::refresh_due(
+                                timestamp,
+                                crate::library::cache::now(),
+                            )
+                        {
+                            catalog::schedule_retry(state);
+                        }
                     }
                     let pending = crate::app::catalog_loading::complete(state);
                     catalog::install(state, catalog);
                     observations::reconcile(state, tx);
                     if !refreshing {
                         super::cache::warm_catalog(state, tx);
+                        crate::app::handlers::dispatch_search::warm_catalog(state, tx);
                     }
-                    crate::app::handlers::dispatch_search::warm_catalog(state, tx);
                     let mut follow_ups: Vec<Action> = pending.into_iter().collect();
                     follow_ups.extend(crate::app::filtering::refresh_column(
                         state,
                         state.list_filter.column,
                     ));
                     if !refreshing
+                        && !from_cache
                         && let Some(library_key) = state.active_library.clone().filter(|key| {
                             config
                                 .ui
@@ -1106,18 +1256,20 @@ pub async fn dispatch(
                     {
                         state.artist_nav.loading = false;
                     }
-                    state.cache_mgmt.failures.insert(
-                        super::super::state::RefreshCategory::Artists,
-                        super::super::state::RefreshFailure {
-                            attempts: 1,
-                            retry_at: None,
-                        },
-                    );
+                    catalog::schedule_retry(state);
                     tracing::error!(%error, "Navidrome catalog load failed");
-                    state.set_recoverable_error(
+                    let message = if matches!(
+                        state.library.catalog_loading,
+                        crate::app::catalog_loading::State::Ready
+                    ) {
+                        format!("Navidrome refresh failed. Showing your saved library. {error}")
+                    } else {
                         format!(
                             "Could not load Navidrome: {error}. Existing library data is unchanged."
-                        ),
+                        )
+                    };
+                    state.set_recoverable_error(
+                        message,
                         super::super::state::NotificationTarget::RefreshLibrary,
                     );
                 }
@@ -1153,7 +1305,6 @@ pub async fn dispatch(
                 catalog::install(state, catalog);
                 crate::app::handlers::dispatch_search::warm_catalog(state, tx);
                 state.library.artists_loading = false;
-                state.library.albums_loading = false;
                 state.library.playlists_loading = false;
                 let mut actions = catalog::publish_preview(state);
                 observations::reconcile(state, tx);
@@ -1200,8 +1351,8 @@ pub async fn dispatch(
                 && related.generation == state.library_generation
                 && related.artist == artist
             {
-                state.artist_bios.insert(&artist, &document);
-                related.document = Some(document);
+                related.document = Some(document.clone());
+                crate::app::handlers::helpers::biography::publish(state, &artist, document);
             }
         }
         NavAction::AlbumNotes { key, info } => {
@@ -1388,6 +1539,104 @@ mod async_discovery_tests {
         assert_eq!(commands::favorite_status(&state, &item), Some(true));
         assert!(!state.sources.nav_tasks.contains_key(item.slot()));
         server.await.unwrap();
+    }
+
+    /// Answer one album per request. `until_requested` members are held back
+    /// until that many requests arrived, so a caller that reads them one at a
+    /// time never gets an answer. `failed` names the only member the server rejects.
+    async fn release_server(
+        until_requested: usize,
+        failed: &str,
+    ) -> (Source, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = Source {
+            id: "release-fixture".into(),
+            name: "Fixture".into(),
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            username: "fixture".into(),
+            libraries: vec![],
+        };
+        let held = Arc::new(tokio::sync::Barrier::new(until_requested));
+        let failed = failed.to_owned();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let held = held.clone();
+                let failed = failed.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let count = socket.read(&mut request).await.unwrap();
+                    let text = std::str::from_utf8(&request[..count]).unwrap();
+                    let id = text
+                        .split("&id=")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    held.wait().await;
+                    let body = if id == failed {
+                        r#"{"subsonic-response":{"status":"failed","error":{"code":70}}}"#
+                            .to_owned()
+                    } else {
+                        // Member "a" is disc 1, "b" disc 2 and "c" disc 3.
+                        let disc = id.bytes().next().unwrap() - b'a' + 1;
+                        format!(
+                            r#"{{"subsonic-response":{{"status":"ok","album":{{"id":"{id}","name":"{id}","songCount":1,"song":[{{"id":"{id}-1","title":"Track","albumId":"{id}","discNumber":{disc}}}]}}}}}}"#
+                        )
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (source, server)
+    }
+
+    #[tokio::test]
+    async fn release_members_are_read_concurrently_and_ordered_by_disc() {
+        let (source, server) = release_server(3, "").await;
+        let session = Session {
+            client: Client::new(&source, "fixture".into(), None).unwrap(),
+            source,
+            extensions: Default::default(),
+        };
+        let members: Vec<String> = ["c", "a", "b"].map(|id| session.key(id)).into();
+        let tracks = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.release_tracks(&members, false),
+        )
+        .await
+        .expect("release members are requested concurrently")
+        .unwrap();
+        let keys: Vec<String> = tracks.iter().map(|t| t.rating_key.clone()).collect();
+        assert_eq!(
+            keys,
+            ["a-1", "b-1", "c-1"].map(|id| session.key(id)),
+            "tracks follow release order whatever order the members arrive in"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_release_member_fails_the_whole_release() {
+        let (source, server) = release_server(1, "b").await;
+        let session = Session {
+            client: Client::new(&source, "fixture".into(), None).unwrap(),
+            source,
+            extensions: Default::default(),
+        };
+        let members: Vec<String> = ["a", "b", "c"].map(|id| session.key(id)).into();
+        let tracks = session.release_tracks(&members, false).await;
+        let error = tracks.expect_err("a partial release is never published");
+        assert!(
+            error.to_string().contains("no longer available"),
+            "the rejected member is the reason: {error:#}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

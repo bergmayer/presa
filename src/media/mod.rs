@@ -1,5 +1,6 @@
 //! Provider-independent artwork caching and audio visualization.
 pub mod analysis;
+mod analysis_cache;
 mod artwork_cache;
 pub mod mosaic;
 mod spectrogram;

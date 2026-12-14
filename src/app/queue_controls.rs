@@ -73,12 +73,7 @@ pub fn definition(state: &AppState, tool: Tool) -> Definition {
     let (description, active) = match tool {
         Tool::Shuffle => (
             "Shuffle the queue",
-            (state.queue.sort_mode == QueueSortMode::Shuffle && !state.queue.original.is_empty())
-                || state
-                    .queue
-                    .shuffle_undo_queue
-                    .as_ref()
-                    .is_some_and(|tracks| !tracks.is_empty()),
+            !matches!(state.queue.shuffle, QueueShuffle::Original),
         ),
         Tool::Repeat => (
             match state.queue.repeat {
@@ -195,18 +190,8 @@ pub fn activate(state: &mut AppState, tool: Tool) -> Vec<Action> {
     vec![match tool {
         Tool::AutoMix => PlaybackAction::ToggleAutoMix.into(),
         Tool::ClearQueue => QueueAction::ClearQueue.into(),
-        Tool::Shuffle
-            if state
-                .queue
-                .shuffle_undo_queue
-                .as_ref()
-                .is_some_and(|tracks| !tracks.is_empty()) =>
-        {
-            let mut actions = vec![QueueAction::RemixUndoShuffle.into()];
-            if state.queue.sort_mode == QueueSortMode::Shuffle && !state.queue.original.is_empty() {
-                actions.push(QueueAction::ToggleQueueShuffle.into());
-            }
-            return actions;
+        Tool::Shuffle if matches!(state.queue.shuffle, QueueShuffle::Remix(_)) => {
+            QueueAction::RemixUndoShuffle.into()
         }
         Tool::Shuffle => QueueAction::ToggleQueueShuffle.into(),
         Tool::Repeat if state.playback_tracks().is_empty() => {
